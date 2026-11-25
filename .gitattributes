@@ -1,0 +1,6 @@
+* text=auto eol=lf
+*.bin binary
+*.rsrc binary
+*.data binary
+*.hfv binary
+*.png binary

@@ -1,0 +1,138 @@
+.KEY IMAGE/A,TO/A,FOLDER,APP,CD/S,CDIMAGE/K
+.BRA {
+.KET }
+; InstallGame - set up a Mac game for Execintosh, from a CD or disk image (with MacBrowse) or
+; from a Mac folder that is already on the Amiga. Run it in the Execintosh drawer:
+;
+;   CD Work:Execintosh
+;   Execute InstallGame <image> <games drawer>                 lists what is on the image
+;   Execute InstallGame <image> <games drawer> FOLDER "<Mac folder>" APP "<application>" [CD]
+;   Execute InstallGame <Mac folder on the Amiga> <games drawer> APP "<application>" [CDIMAGE <image>]
+;
+; The game gets a new drawer in <games drawer> (made if needed) with the Mac folder's name, e.g.
+; Work:Games/Warcraft; a trailing " Folder" is left out ("Warcraft II Folder" gives Warcraft II).
+; The Mac folder is copied into it with its resource forks (AppleDouble:
+; "name" and "._name"); Execintosh with its icon, MacMount, MacHFS-Handler and a script "Play"
+; go beside it. The icon gets the APP, DIR (and CD) tool types, so a double-click on it starts
+; the game. CD: the game needs its CD while it runs - Play mounts the image read-only
+; (CD=<image>), so the image must stay where it is. CDIMAGE: the same for a game copied over
+; already. A Mac folder that is already in <games drawer> itself is moved, not copied. Mac names
+; may use #? for characters like the (R) sign: FOLDER "SimCity 2000#?". Give full paths.
+; (No Quit in here: it would end the scripts that Execute this one too.)
+FailAt 21
+If NOT EXISTS MacBrowse
+  Echo "InstallGame: run it in the Execintosh drawer (MacBrowse is not here)"
+  Skip END
+EndIf
+If NOT EXISTS "{IMAGE}"
+  Echo "InstallGame: there is no {IMAGE}"
+  Skip END
+EndIf
+If EXISTS "{TO}/InstallGame.tmp"
+  Echo "InstallGame: {TO}/InstallGame.tmp is left from an earlier try - delete it first"
+  Skip END
+EndIf
+; a drawer: Execintosh prints its own name; an image file: WARN
+Execintosh "{IMAGE}" DRAWERNAME >T:InstallGame.dir
+If NOT WARN
+  Set igame `Type T:InstallGame.dir`
+  ; the game's drawer: the folder's name without a trailing " Folder"
+  Execintosh "{IMAGE}" GAMENAME >T:InstallGame.dir
+  Set igdrw `Type T:InstallGame.dir`
+  Delete T:InstallGame.dir QUIET
+  ; --- a Mac folder already on the Amiga
+  If "{APP}" EQ ""
+    Echo "InstallGame: give APP *"<application name>*" - the Mac files in {IMAGE} are:"
+    List "{IMAGE}" FILES PAT ~(._#?|#?.info) LFORMAT "  %n"
+    Skip END
+  EndIf
+  If "{IMAGE}" EQ "{TO}/$igame"
+    If NOT "$igdrw" EQ "$igame"
+      If EXISTS "{TO}/$igdrw"
+        Echo "InstallGame: {TO}/$igdrw is there already - move it away or give another drawer"
+        Skip END
+      EndIf
+    EndIf
+    MakeDir "{TO}/InstallGame.tmp"
+    Rename "{IMAGE}" AS "{TO}/InstallGame.tmp/$igame" QUIET
+  Else
+    If EXISTS "{TO}/$igdrw"
+      Echo "InstallGame: {TO}/$igdrw is there already - move it away or give another drawer"
+      Skip END
+    EndIf
+    MakeDir "{TO}/InstallGame.tmp/$igame" ALL
+    Echo "Copying {IMAGE} to {TO}/$igdrw ..."
+    Copy "{IMAGE}" TO "{TO}/InstallGame.tmp/$igame" ALL CLONE QUIET
+    If WARN
+      Echo "InstallGame: Copy could not copy everything (see above)"
+    EndIf
+  EndIf
+  Set igcd none
+  If NOT "{CDIMAGE}" EQ ""
+    Set igcd {CDIMAGE}
+  EndIf
+Else
+  ; --- a CD or disk image
+  If "{FOLDER}" EQ ""
+    MacBrowse "{IMAGE}" INFO
+    MacBrowse "{IMAGE}" LIST
+    Echo ""
+    Echo "Then: Execute InstallGame {IMAGE} {TO} FOLDER *"<folder>*" APP *"<application>*" [CD]"
+    Skip END
+  EndIf
+  If "{APP}" EQ ""
+    Echo "InstallGame: give APP *"<application name>*", as LIST shows it (#? is allowed)"
+    Skip END
+  EndIf
+  MakeDir "{TO}/InstallGame.tmp" ALL
+  Echo "Copying *"{FOLDER}*" from {IMAGE} to {TO} ..."
+  MacBrowse "{IMAGE}" GET "{FOLDER}" TO "{TO}/InstallGame.tmp" MODE DOUBLE QUIET
+  If WARN
+    Echo "InstallGame: MacBrowse could not copy everything (see above)"
+  EndIf
+  ; the Mac folder is now the one drawer in InstallGame.tmp: the game's drawer takes its name
+  Delete T:InstallGame.dir QUIET
+  List "{TO}/InstallGame.tmp" DIRS LFORMAT "%n" TO T:InstallGame.dir
+  Search T:InstallGame.dir "?#?" PATTERN QUIET >NIL:
+  If WARN
+    Delete T:InstallGame.dir QUIET
+    Echo "InstallGame: nothing was copied"
+    Delete "{TO}/InstallGame.tmp" ALL QUIET
+    Skip END
+  EndIf
+  Set igame `Type T:InstallGame.dir`
+  Execintosh "{TO}/InstallGame.tmp/$igame" GAMENAME >T:InstallGame.dir
+  Set igdrw `Type T:InstallGame.dir`
+  Delete T:InstallGame.dir QUIET
+  If EXISTS "{TO}/$igdrw"
+    Echo "InstallGame: {TO}/$igdrw is there already - move it away or give another drawer"
+    Delete "{TO}/InstallGame.tmp" ALL QUIET
+    Skip END
+  EndIf
+  Set igcd none
+  If NOT "{CD}" EQ ""
+    Set igcd {IMAGE}
+  EndIf
+EndIf
+Rename "{TO}/InstallGame.tmp" AS "{TO}/$igdrw" QUIET
+Copy Execintosh Execintosh.info MacMount MacHFS-Handler "{TO}/$igdrw" QUIET
+Echo "; Play - start *"{APP}*" with Execintosh (written by InstallGame)" >"{TO}/$igdrw/Play"
+If "$igcd" EQ "none"
+  Echo "*"{TO}/$igdrw/Execintosh*" *"{TO}/$igdrw/$igame*" APP=*"{APP}*" HEAP=16384" >>"{TO}/$igdrw/Play"
+Else
+  Echo "*"{TO}/$igdrw/Execintosh*" *"{TO}/$igdrw/$igame*" APP=*"{APP}*" CD=*"$igcd*" HEAP=16384" >>"{TO}/$igdrw/Play"
+EndIf
+Protect "{TO}/$igdrw/Play" +s QUIET
+; the Execintosh icon gets APP, DIR (and CD) as tool types, the new drawers drawer icons
+If "$igcd" EQ "none"
+  "{TO}/$igdrw/Execintosh" "{TO}/$igdrw/$igame" APP="{APP}" SETICON
+Else
+  "{TO}/$igdrw/Execintosh" "{TO}/$igdrw/$igame" APP="{APP}" CD="$igcd" SETICON
+EndIf
+Echo ""
+Echo "Done. To play, open {TO}/$igdrw on Workbench and double-click Execintosh,"
+Echo "or type: Execute *"{TO}/$igdrw/Play*""
+Lab END
+UnSet igame
+UnSet igcd
+UnSet igdrw

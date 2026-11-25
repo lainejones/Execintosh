@@ -1,0 +1,17 @@
+# build output
+out/
+obj/
+__pycache__/
+# Warcraft's own data (Blizzard's copyright): never in the repo
+ref/*.bin
+ref/*.rsrc
+ref/*.data
+ref/code/
+# raw trap log (15 MB); ref/trapseq-named.txt is kept
+ref/trapseq.txt
+# external clone (Executor's multiversal trap definitions): git clone it into ext/ yourself
+ext/
+
+# release package and archives (dist/pkg is assembled, the .lha packed with ShapeShifter's tools/mklha.py)
+dist/pkg/
+dist/*.lha

@@ -1,0 +1,551 @@
+/* main.c - Execintosh: run the 68k Macintosh Warcraft natively on AmigaOS.
+ *
+ *   Execintosh [DIR] [HEAP=kbytes] [PEER=host[:port]] [NETPORT=n] [LOG=file] [TRACE] ...
+ *   Execintosh DIR APP=name [CD=...] [HEAP=kbytes] SETICON   (writes the icon's tool types, see SetIcon)
+ *
+ * Started from the Shell or from its Workbench icon (tool types HEAP, PEER, NETPORT, LOG, DIR, ...).
+ * DIR (default: Execintosh's own drawer) holds Warcraft's files: "Warcraft" with its resource fork as
+ * "Warcraft.rsrc", and "War Data" with "War Data.rsrc". A resource fork may also be an AppleDouble
+ * file "._<name>", as MacBrowse/MacMount write it when the Mac files are dragged over on Workbench.
+ * Needs a 68020 or better and the low 8 KB of memory kept free at boot (ReserveLow, RsrvWarm or
+ * PrepareEmul, as for ShapeShifter): the Mac globals live there. TRACE writes every trap to
+ * DIR/Execintosh.trace. */
+#include <exec/exec.h>
+#include <exec/execbase.h>
+#include <exec/memory.h>
+#include <dos/dos.h>
+#include <dos/rdargs.h>
+#include <devices/timer.h>
+#include <proto/exec.h>
+#include <proto/dos.h>
+#include <proto/timer.h>
+#include <proto/intuition.h>
+#include <proto/icon.h>
+#include <workbench/startup.h>
+#include <workbench/workbench.h>
+#include <string.h>
+#include <stdio.h>
+#include "mac.h"
+
+extern struct ExecBase *SysBase;
+static const char Version[] __attribute__((used)) = "$VER: Execintosh 0.6 (24.11.2026)";
+
+ULONG MacA5, MacStackLo, MacStackHi;
+ULONG PollLo, PollHi;           /* the running stack, for the VBlank poll (entry.s, thread.c) */
+char AppDir[256];
+char AppName[64] = "Warcraft";         /* APP=: the Mac program whose resource fork is loaded */
+int FromWB;                             /* started from Workbench: messages as requesters */
+extern struct WBStartup *_WBenchMsg;
+
+/* a message for the user: the Shell window, or a requester when started from Workbench */
+void Say(const char *text)
+{
+    if (FromWB) {
+        struct EasyStruct es = { sizeof(struct EasyStruct), 0, (UBYTE *)"Execintosh", (UBYTE *)"%s", (UBYTE *)"OK" };
+        EasyRequestArgs(0, &es, 0, (APTR)&text);
+    } else {
+        PutStr((STRPTR)text);
+        PutStr((STRPTR)"\n");
+    }
+}
+APTR OldTrapCode;
+
+static UBYTE *SavedLow;
+static APTR A5Block, StackBlock;
+static ULONG A5Size, StackSize = 256 * 1024;
+static struct Task *Me;
+static int TrapsOn;
+
+struct Device *TimerBase;
+static struct timerequest TimeReq;
+static struct EClockVal Start;
+static ULONG EFreq;
+
+static ULONG ExitTicks, ShotEvery, TraceAt;
+int ProfOn;
+unsigned long long Prof[8];          /* see PR_ in mac.h */
+unsigned long long ProfNow(void);
+void TrapProfReport(ULONG efreq);
+
+void TraceStart(void);
+static int Exiting;
+void QDDumpScreen(const char *path);
+void QDCleanup(void);
+void QDInstallTraps(void);
+void WinInstallTraps(void);
+void PalInstallTraps(void);
+void FileInstallTraps(void);
+void FileCleanup(void);
+void TimeInstallTraps(void);
+void TimeCleanup(void);
+void SoundInstallTraps(void);
+void AEInstallTraps(void);
+extern BPTR LogFH;
+void InputScript(const char *s);
+int DisplayOpen(void);
+void DisplayClose(void);
+void DisplayRefresh(int force);
+extern int AutoStub;
+static ULONG Ticks(void);
+
+void MacExit(int code)
+{
+    if (!Exiting) {
+        char path[300];
+        Exiting = 1;
+        if (ProfOn) {
+            unsigned long long tot = ProfNow() - Prof[7];
+            static const char *nm[7] = { "screen compare", "WriteChunkyPixels", "Time Manager (incl. screen)", "all traps", "CopyBits", "fills", "text" };
+            int i;
+            Log("profile: %ld ms in all\n", (long)(tot * 1000 / EFreq));
+            for (i = 0; i < 7; i++) Log("  %-28s %7ld ms  %3ld%%\n", nm[i], (long)(Prof[i] * 1000 / EFreq), (long)(Prof[i] * 100 / tot));
+            TrapProfReport(EFreq);
+        }
+        strcpy(path, AppDir);
+        AddPart(path, "Execintosh.shot", sizeof path);
+        QDDumpScreen(path);
+        { extern void PalDump(const char *); extern int TraceOn; if (TraceOn) { strcpy(path, AppDir); AddPart(path, "Execintosh.pal", sizeof path); PalDump(path); } }
+    }
+    MacExitAsm(code);
+}
+
+void TimeCheck(void)
+{
+    ULONG t = Ticks();
+    static ULONG nextshot;
+    if (ShotEvery && t >= nextshot) {
+        char path[300], name[16];
+        if (nextshot) {
+            sprintf(name, "shot%03ld", t / 60);
+            strcpy(path, AppDir);
+            AddPart(path, name, sizeof path);
+            QDDumpScreen(path);
+            { extern void DisplayCheck(void); DisplayCheck(); }
+        }
+        nextshot = t + ShotEvery * 60;
+    }
+    if (TraceAt && t >= TraceAt) { TraceAt = 0; TraceStart(); }
+    if (ExitTicks && t >= ExitTicks) {
+        Log("TIME is up (%ld s)\n", ExitTicks / 60);
+        MacExit(0);
+    }
+}
+
+/* Ticks: 60 per second since start */
+unsigned long long ProfNow(void)
+{
+    struct EClockVal v;
+    ReadEClock(&v);
+    return (unsigned long long)v.ev_hi << 32 | v.ev_lo;
+}
+ULONG EClockFreq(void) { struct EClockVal v; return ReadEClock(&v); }
+static ULONG Ticks(void)
+{
+    struct EClockVal now;
+    unsigned long long d;
+    ReadEClock(&now);
+    d = ((unsigned long long)now.ev_hi << 32 | now.ev_lo) - ((unsigned long long)Start.ev_hi << 32 | Start.ev_lo);
+    return (ULONG)(d * 60 / EFreq);
+}
+static ULONG T_TickCount(Regs *r, ULONG sp)
+{
+    WL(sp, RL(LM_Ticks));                   /* counted by the VBlank server (timeman.c) */
+    return sp;
+}
+
+static int CheckMachine(void)
+{
+    struct MemHeader *chip;
+    if (!(SysBase->AttnFlags & AFF_68020)) {
+        Say("Execintosh needs a 68020 or better.");
+        return 0;
+    }
+    Forbid();
+    chip = (struct MemHeader *)FindName(&SysBase->MemList, "chip memory");
+    Permit();
+    if (!chip || (ULONG)chip < LM_END) {
+        Say("Execintosh needs the low 8 KB of memory reserved at boot:\n"
+            "put ReserveLow (or PrepareEmul) at the start of S:Startup-Sequence.");
+        return 0;
+    }
+    return 1;
+}
+
+static void SetupLowMem(void)
+{
+    char app[64];
+    app[0] = strlen(AppName) > 31 ? 31 : strlen(AppName);
+    memcpy(app + 1, AppName, app[0]);
+    memset((void *)0x100, 0, LM_END - 0x100);
+    WL(LM_Lo3Bytes, 0x00FFFFFF);
+    WW(LM_ROM85, 0x3FFF);                   /* Color QuickDraw, 128K ROMs or later */
+    WB(LM_CPUFlag, (SysBase->AttnFlags & AFF_68040) ? 4 : (SysBase->AttnFlags & AFF_68030) ? 3 : 2);
+    WW(LM_SysVersion, 0x0755);
+    WB(LM_MMU32Bit, 1);
+    WB(LM_ResLoad, 1);
+    WW(LM_MBarHeight, 20);
+    WW(LM_SysFontFam, 0);
+    WW(LM_SysFontSiz, 12);
+    WW(LM_ApFontID, 1);
+    WL(LM_DoubleTime, 30);
+    WL(LM_CaretTime, 32);
+    WB(LM_KbdType, 2);
+    WW(LM_SysEvtMask, 0xFFEF);
+    WW(LM_FSFCBLen, 94);                    /* HFS */
+    WL(LM_ROMBase, 0x40800000);
+    WL(LM_MinStack, 0x2000);
+    WL(LM_DefltStack, StackSize);
+    WW(LM_CurJTOffset, 32);
+    memcpy((void *)LM_CurApName, app, app[0] + 1);
+}
+
+/* SETICON: write APP=, CD=, HEAP= (and DIR= when the game is not in Execintosh's own drawer) into
+ * the tool types of the icon of this Execintosh program, so that a double-click on it starts this
+ * game; give Execintosh's drawer and the one above it a drawer icon where they have none
+ * (InstallGame's new drawer), so Workbench shows them. Other tool types stay. */
+static int SetIcon(const char *cd, LONG *heap)
+{
+    struct Library *IconBase = OpenLibrary("icon.library", 36);
+    struct DiskObject *dob;
+    static char p[300], v[4][300], nm[108];
+    STRPTR tt[40], *old;
+    int n = 0, k, rc = 20, dir = 0;
+    BPTR pd = GetProgramDir(), gl;
+    if (!IconBase) { Say("Execintosh SETICON: no icon.library"); return 20; }
+    if (!GetProgramName((STRPTR)nm, sizeof nm)) strcpy(nm, "Execintosh");
+    if (!NameFromLock(pd, (STRPTR)p, sizeof p)) p[0] = 0;
+    AddPart((STRPTR)p, FilePart((STRPTR)nm), sizeof p);
+    if (!(dob = GetDiskObject((STRPTR)p))) {
+        Say("Execintosh SETICON: there is no Execintosh.info next to Execintosh");
+        CloseLibrary(IconBase);
+        return 20;
+    }
+    sprintf(v[0], "APP=%s", AppName);
+    tt[n++] = (STRPTR)v[0];
+    if (cd && *cd) { sprintf(v[1], "CD=%.290s", cd); tt[n++] = (STRPTR)v[1]; }
+    sprintf(v[2], "HEAP=%ld", heap ? (long)*heap : 16384L);
+    tt[n++] = (STRPTR)v[2];
+    if ((gl = Lock((STRPTR)AppDir, ACCESS_READ))) {  /* the game elsewhere: DIR=, as a full path */
+        if (SameLock(gl, pd) != LOCK_SAME) {
+            strcpy(v[3], "DIR=");
+            if (NameFromLock(gl, (STRPTR)v[3] + 4, sizeof v[3] - 4)) tt[n++] = (STRPTR)v[3], dir = 1;
+        }
+        UnLock(gl);
+    }
+    old = dob->do_ToolTypes;
+    for (k = 0; old && old[k] && n < 39; k++) {     /* keep the others, drop the old APP/CD/HEAP/DIR */
+        const char *s = (const char *)old[k];
+        if (!strnicmp(s, "APP=", 4) || !strnicmp(s, "CD=", 3) || !strnicmp(s, "HEAP=", 5) || !strnicmp(s, "DIR=", 4)) continue;
+        tt[n++] = old[k];
+    }
+    tt[n] = 0;
+    dob->do_ToolTypes = tt;
+    if (PutDiskObject((STRPTR)p, dob)) rc = 0;
+    dob->do_ToolTypes = old;
+    FreeDiskObject(dob);
+    if (rc) Say("Execintosh SETICON: could not write Execintosh.info");
+    else {
+        BPTR l = DupLock(pd);
+        for (k = 0; l && k < 2; k++) {              /* Execintosh's drawer, then the one above it */
+            BPTR up = ParentDir(l);
+            struct DiskObject *d;
+            if (!up) break;                          /* a volume's root: it has its own disk icon */
+            if (NameFromLock(l, (STRPTR)p, sizeof p)) {
+                if ((d = GetDiskObject((STRPTR)p))) FreeDiskObject(d);
+                else if ((d = GetDefDiskObject(WBDRAWER))) {
+                    d->do_CurrentX = d->do_CurrentY = NO_ICON_POSITION;
+                    if (d->do_DrawerData) {                  /* the default window is too small for a label */
+                        d->do_DrawerData->dd_NewWindow.LeftEdge = 100 - 40 * k;  /* below/right of the one above */
+                        d->do_DrawerData->dd_NewWindow.TopEdge = 70 - 30 * k;
+                        d->do_DrawerData->dd_NewWindow.Width = 300;
+                        d->do_DrawerData->dd_NewWindow.Height = 120;
+                    }
+                    PutDiskObject((STRPTR)p, d);
+                    FreeDiskObject(d);
+                }
+            }
+            UnLock(l);
+            l = up;
+        }
+        if (l) UnLock(l);
+        printf("Execintosh icon set: %s%s%s%s%s\n", v[0], cd && *cd ? " " : "", cd && *cd ? v[1] : "",
+               dir ? " " : "", dir ? v[3] : "");
+    }
+    CloseLibrary(IconBase);
+    return rc;
+}
+int main(void)
+{
+    static LONG args[19];
+    struct RDArgs *rda;
+    ULONG heap = 16 * 1024, above, below, jtsize, jtoff, code0;
+    MacHandle h0;
+    char path[300];
+    LONG rc = 20;
+
+    {   /* parse the command line from GetArgStr(): libnix's startup has already read Input() */
+        static char line[512];
+        struct RDArgs *src = AllocDosObject(DOS_RDARGS, 0);
+        STRPTR a = GetArgStr();
+        int n;
+        static char tt[512];
+        if (_WBenchMsg) {               /* Workbench: Execintosh's own tool types make the argument line */
+            static const char *keys[] = { "DIR", "HEAP", "PEER", "NETPORT", "LOG", "TIME", "SCRIPT", "SHOTS", "TRACEAT", "APP", "CD", "CUE", 0 };
+            static const char *sw[] = { "TRACE", "STRICT", "PROF", 0 };
+            struct Library *IconBase = OpenLibrary("icon.library", 36);
+            struct WBArg *wa = _WBenchMsg->sm_ArgList;
+            FromWB = 1;
+            tt[0] = 0;
+            if (IconBase && wa) {
+                BPTR old = CurrentDir(wa->wa_Lock);
+                struct DiskObject *dob = GetDiskObject(wa->wa_Name);
+                CurrentDir(old);
+                if (dob) {
+                    int k;
+                    STRPTR v;
+                    for (k = 0; keys[k]; k++)
+                        if ((v = FindToolType(dob->do_ToolTypes, (STRPTR)keys[k])) && *v && strlen(tt) + strlen(v) < 480) {
+                            strcat(tt, keys[k]); strcat(tt, "=\""); strcat(tt, (char *)v); strcat(tt, "\" ");
+                        }
+                    for (k = 0; sw[k]; k++)
+                        if (FindToolType(dob->do_ToolTypes, (STRPTR)sw[k])) { strcat(tt, sw[k]); strcat(tt, " "); }
+                    FreeDiskObject(dob);
+                }
+            }
+            if (IconBase) CloseLibrary(IconBase);
+            a = (STRPTR)tt;
+        }
+        n = a ? strlen(a) : 0;
+        if (n > 510) n = 510;
+        memcpy(line, a ? (char *)a : "", n);
+        if (!n || line[n - 1] != '\n') line[n++] = '\n';
+        line[n] = 0;
+        if (!src) return 20;
+        src->RDA_Source.CS_Buffer = line;
+        src->RDA_Source.CS_Length = n;
+        src->RDA_Source.CS_CurChr = 0;
+        rda = ReadArgs("DIR,HEAP/K/N,TRACE/S,TIME/K/N,STRICT/S,LOG/K,SCRIPT/K,SHOTS/K/N,TRACEAT/K/N,PROF/S,PEER/K,NETPORT/K/N,APP/K,CD/K,CUE/K,SETICON/S,DRAWERNAME/S,LAUNCHER/S,GAMENAME/S", args, src);
+        if (!rda) {
+            char m[200];
+            Fault(IoErr(), (STRPTR)"Execintosh", (STRPTR)m, sizeof m);
+            Say(m);
+            FreeDosObject(DOS_RDARGS, src);
+            return 20;
+        }
+    }
+    if (args[18] && !FromWB && args[0]) {          /* GAMENAME: the name for a game's drawer: DIR's last part without a trailing " Folder" (for InstallGame) */
+        static char nm[108];
+        size_t n;
+        strncpy(nm, (char *)FilePart((STRPTR)args[0]), sizeof nm - 1);
+        n = strlen(nm);
+        if (n && nm[n - 1] == '/') nm[--n] = 0;
+        if (n > 7 && !stricmp(nm + n - 7, " Folder")) nm[n - 7] = 0;
+        printf("%s\n", nm);
+        FreeArgs(rda); FreeDosObject(DOS_RDARGS, rda);
+        return 0;
+    }
+    if (args[16] && !FromWB) {                      /* DRAWERNAME: print DIR's own name if it is a drawer, else WARN (for InstallGame) */
+        BPTR l = args[0] ? Lock((STRPTR)args[0], ACCESS_READ) : 0;
+        struct FileInfoBlock *fib = AllocDosObject(DOS_FIB, 0);
+        int e = 5;
+        if (l && fib && Examine(l, fib) && fib->fib_DirEntryType > 0 && fib->fib_FileName[0]) {
+            printf("%s\n", (char *)fib->fib_FileName);
+            e = 0;
+        }
+        if (fib) FreeDosObject(DOS_FIB, fib);
+        if (l) UnLock(l);
+        FreeArgs(rda); FreeDosObject(DOS_RDARGS, rda);
+        return e;
+    }    {   /* no game given (no DIR, no APP, no Warcraft beside Execintosh) or LAUNCHER: the game list */
+        BPTR w = 0;
+        if (args[17] || (!(args[0] && *(char *)args[0]) && !(args[12] && *(char *)args[12])
+                         && !(w = Lock((STRPTR)"PROGDIR:Warcraft", ACCESS_READ)))) {
+            extern int Launcher(void);
+            FreeArgs(rda); FreeDosObject(DOS_RDARGS, rda);
+            return Launcher();
+        }
+        if (w) UnLock(w);
+    }
+    if (args[0] && *(char *)args[0]) strncpy(AppDir, (char *)args[0], sizeof AppDir - 1);
+    else if (!NameFromLock(GetProgramDir(), (STRPTR)AppDir, sizeof AppDir)) strcpy(AppDir, "PROGDIR:");
+    if (args[12] && *(char *)args[12]) { strncpy(AppName, (char *)args[12], sizeof AppName - 1); AppName[31] = 0; }
+    {   /* APP= may be an AmigaDOS pattern ("SimCity 2000#?Edition": the (R) sign is hard to type):
+         * the first file in DIR that matches, not counting forks and Execintosh's own files */
+        char pat[80];
+        if (ParsePatternNoCase((STRPTR)AppName, (STRPTR)pat, sizeof pat) == 1) {
+            struct AnchorPath *ap = AllocVec(sizeof(struct AnchorPath) + 256, MEMF_CLEAR);
+            char look[300];
+            if (ap) {
+                LONG e;
+                ap->ap_Strlen = 256;
+                strcpy(look, AppDir); AddPart((STRPTR)look, (STRPTR)AppName, sizeof look);
+                for (e = MatchFirst((STRPTR)look, ap); !e; e = MatchNext(ap)) {
+                    const char *n = (const char *)ap->ap_Info.fib_FileName;
+                    size_t ln = strlen(n);
+                    if (ap->ap_Info.fib_DirEntryType > 0 || n[0] == '.' || (ln > 5 && !stricmp(n + ln - 5, ".rsrc")) || (ln > 5 && !stricmp(n + ln - 5, ".info"))) continue;
+                    strncpy(AppName, n, 31); AppName[31] = 0;
+                    break;
+                }
+                MatchEnd(ap);
+                FreeVec(ap);
+            }
+        }
+    }
+    if (args[13] && *(char *)args[13] && !args[15]) { extern void FileSetCD(const char *); FileSetCD((char *)args[13]); }  /* CD="Volume=drawer" */
+    if (args[14] && *(char *)args[14] && !args[15]) { extern void FileSetCue(const char *); FileSetCue((char *)args[14]); }  /* CUE=file.cue: the CD's track list */
+    {   /* the program's files must be there: say which ones are missing and where they go
+         * (War Data only for Warcraft itself; another program finds its own data) */
+        const char *need[3];
+        char miss[300], fp[300];
+        int k;
+        need[0] = AppName; need[1] = stricmp(AppName, "Warcraft") ? 0 : "War Data"; need[2] = 0;
+        miss[0] = 0;
+        for (k = 0; need[k]; k++) {
+            BPTR l;
+            int rs = 0;
+            strcpy(fp, AppDir); AddPart((STRPTR)fp, (STRPTR)need[k], sizeof fp - 8);
+            if (k == 1 && !(l = Lock((STRPTR)fp, ACCESS_READ))) { strcat(miss, "  War Data\n"); }
+            else if (k == 1) UnLock(l);
+            strcat(fp, ".rsrc");
+            if ((l = Lock((STRPTR)fp, ACCESS_READ))) { UnLock(l); rs = 1; }
+            else {
+                char ad[300];
+                strcpy(ad, AppDir); strcat(ad, ""); AddPart((STRPTR)ad, (STRPTR)"._", sizeof ad - 64);
+                strcat(ad, need[k]);
+                if ((l = Lock((STRPTR)ad, ACCESS_READ))) { UnLock(l); rs = 1; }
+            }
+            if (!rs) { strcat(miss, "  "); strcat(miss, need[k]); strcat(miss, ".rsrc  (or ._"); strcat(miss, need[k]); strcat(miss, ")\n"); }
+        }
+        if (miss[0]) {
+            char m[900];
+            if (need[1])
+                sprintf(m, "Execintosh needs the Mac Warcraft files in\n%s\n\nMissing:\n%s\n"
+                        "Copy \"Warcraft\" and \"War Data\" from the Warcraft CD or a Mac disk\n"
+                        "into this drawer with MacBrowse/MacMount (drag them on Workbench:\n"
+                        "the resource forks come along as ._Warcraft and ._War Data).", AppDir, miss);
+            else
+                sprintf(m, "Execintosh needs the Mac program \"%s\" in\n%s\n\nMissing:\n%s\n"
+                        "Copy it (and the files it uses) into this drawer with MacBrowse/MacMount:\n"
+                        "the resource fork comes along as ._%s.", AppName, AppDir, miss, AppName);
+            Say(m);
+            FreeArgs(rda); FreeDosObject(DOS_RDARGS, rda);   /* (our own RDArgs: FreeArgs leaves it) */
+            return 20;
+        }
+    }
+    if (args[15] && !FromWB) {                      /* SETICON: only write the icon, do not start */
+        int e = SetIcon((char *)args[13], (LONG *)args[1]);
+        FreeArgs(rda); FreeDosObject(DOS_RDARGS, rda);
+        return e;
+    }
+    if (args[1]) heap = *(LONG *)args[1];
+    if (args[2]) SetVar("ExecintoshTrace", "1", 1, GVF_LOCAL_ONLY);
+    if (args[3]) ExitTicks = *(LONG *)args[3] * 60;
+    if (args[4]) AutoStub = 0;
+    if (args[5]) LogFH = Open((STRPTR)args[5], MODE_NEWFILE);
+    if (args[6]) InputScript((char *)args[6]);
+    if (args[7]) ShotEvery = *(LONG *)args[7];
+    if (args[8]) TraceAt = *(LONG *)args[8] * 60;
+    ProfOn = args[9] != 0;
+    { extern void NetSetup(const char *, LONG); NetSetup((char *)args[10], args[11] ? *(LONG *)args[11] : 0); }
+    FreeArgs(rda); FreeDosObject(DOS_RDARGS, rda);   /* (our own RDArgs: FreeArgs leaves it) */
+
+    if (!CheckMachine()) return 20;
+    if (OpenDevice("timer.device", UNIT_ECLOCK, (struct IORequest *)&TimeReq, 0)) return 20;
+    TimerBase = TimeReq.tr_node.io_Device;
+    EFreq = ReadEClock(&Start);
+    Prof[7] = ProfNow();
+
+    SavedLow = AllocMem(LM_END, MEMF_ANY);
+    if (!SavedLow) goto out;
+    CopyMem((APTR)0, SavedLow, LM_END);     /* (put back at exit) */
+
+    if (!MemInit(heap * 1024)) { Say("Not enough memory for the Mac heap (HEAP= in KB, default 16384)."); goto out_low; }
+    SetupLowMem();
+    TrapInit();
+    { extern void WatchdogStart(void); WatchdogStart(); }
+    MemInstallTraps();
+    ResInstallTraps();
+    MiscInstallTraps();
+    QDInstallTraps();
+    WinInstallTraps();
+    PalInstallTraps();
+    FileInstallTraps();
+    TimeInstallTraps();
+    SoundInstallTraps();
+    AEInstallTraps();
+    { extern void ThreadInstallTraps(void); ThreadInstallTraps(); }
+    { extern void SaneInstallTraps(void); SaneInstallTraps(); }
+    { extern void IconInstallTraps(void); IconInstallTraps(); }
+    { extern void TEInstallTraps(void); TEInstallTraps(); }     /* after WinInstallTraps: replaces its TEInit stub */
+    { extern void NetInstallTraps(void); NetInstallTraps(); }   /* after MiscInstallTraps: replaces its CommToolbox stub */
+    SetTB(0xA975, T_TickCount);
+
+    strcpy(path, AppDir);
+    AddPart(path, AppName, sizeof path - 8);
+    strcat(path, ".rsrc");
+    if (!ResOpenFork(path, AppName)) { char m[340]; sprintf(m, "Cannot read %s's resource fork:\n%s", AppName, path); Say(m); goto out_heap; }
+    WW(LM_CurApRefNum, RW(LM_CurMap));
+
+    /* A5 world from CODE 0: [globals (below)] A5 [32 bytes application parameters][jump table] */
+    h0 = ResGet(0x434F4445, 0, 1);
+    if (!h0) { char m[200]; sprintf(m, "%s's resource fork has no CODE 0: not a 68k Mac program?", AppName); Say(m); goto out_heap; }
+    code0 = RL(h0);
+    above = RL(code0); below = RL(code0 + 4); jtsize = RL(code0 + 8); jtoff = RL(code0 + 12);
+    A5Size = below + above;
+    /* one block, as on the Mac: [stack] [globals] A5 [above]. CurStackBase is both the top of the
+     * stack and the start of the globals: MPW's data initialisation (Civilization) unpacks DATA 0
+     * from CurStackBase up to A5 and never stops if that is not where the globals begin */
+    StackBlock = AllocMem(StackSize + A5Size, MEMF_ANY | MEMF_CLEAR);
+    if (!StackBlock) { Say("Not enough memory."); goto out_heap; }
+    A5Block = (UBYTE *)StackBlock + StackSize;
+    MacA5 = (ULONG)A5Block + below;
+    memcpy((void *)(MacA5 + jtoff), (void *)(code0 + 16), jtsize);
+    WW(LM_CurJTOffset, jtoff);
+    WL(LM_CurrentA5, MacA5);
+    MacStackLo = (ULONG)StackBlock;
+    MacStackHi = MacStackLo + StackSize;
+    PollLo = MacStackLo; PollHi = MacStackHi;
+    WL(LM_CurStackBase, MacStackLo + StackSize);
+    WL(LM_BufPtr, MacA5 + above);
+    if (!FromWB) Printf("Execintosh: heap %ld KB at $%08lX, A5 = $%08lX (%ld below, %ld above), stack %ld KB\n",
+           heap, HeapLo, MacA5, below, above, StackSize / 1024);
+    CacheClearU();
+
+    DisplayOpen();
+    Me = FindTask(0);
+    OldTrapCode = Me->tc_TrapCode;
+    Me->tc_TrapCode = (APTR)TrapCode;
+    TrapsOn = 1;
+    { extern volatile UWORD MacOn; MacOn = 0xFF00; }   /* (byte test in entry.s: high byte) */
+    rc = RunMac(MacA5 + jtoff + 2, MacA5, MacStackLo + StackSize - 64);
+    { extern volatile UWORD MacOn; MacOn = 0; }
+    Me->tc_TrapCode = OldTrapCode;
+    TrapsOn = 0;
+    DisplayRefresh(1);
+    TrapReport();
+    if (!FromWB) Printf("Execintosh: Mac code ended, return code %ld\n", rc);
+
+out_heap:
+    TimeCleanup();
+    { extern void ThreadCleanup(void); ThreadCleanup(); }   /* (after TimeCleanup: no poll runs on a thread stack any more) */
+    { extern void SoundCleanup(void); SoundCleanup(); }
+    { extern void NetCleanup(void); NetCleanup(); }
+    { void TextCleanup(void); TextCleanup(); }   /* before DisplayClose: it closes graphics.library */
+    DisplayClose();
+    FileCleanup();
+    QDCleanup();
+    ResCleanup();
+    { extern void WatchdogStop(void); WatchdogStop(); }
+    TrapCleanup();
+    MemCleanup();
+    if (StackBlock) FreeMem(StackBlock, StackSize + A5Size);   /* (A5Block is inside it) */
+out_low:
+    Disable();
+    CopyMem(SavedLow + 0x100, (APTR)0x100, LM_END - 0x100);
+    Enable();
+    FreeMem(SavedLow, LM_END);
+out:
+    CloseDevice((struct IORequest *)&TimeReq);
+    if (LogFH) Close(LogFH);
+    return rc;
+}

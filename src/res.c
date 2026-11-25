@@ -1,0 +1,703 @@
+/* res.c - Execintosh: Resource Manager. A Mac file's resource fork is kept as "<name>.rsrc" next to its
+ * data fork in the program directory. Each open fork is read into memory whole; resources become
+ * handles in the Mac heap when they are first asked for. The search order is the Mac one: from the
+ * current file down to the first one opened (the application); there is no System file. */
+#include <exec/exec.h>
+#include <dos/dos.h>
+#include <proto/exec.h>
+#include <proto/dos.h>
+#include <string.h>
+#include <stdlib.h>
+#include "mac.h"
+
+typedef struct RRef {
+    ResType type;
+    WORD id;
+    UBYTE attrs;
+    UBYTE name[256];    /* Pascal string */
+    ULONG off, len;     /* in the fork buffer; off = ~0 for added resources */
+    MacHandle h;
+} RRef;
+
+typedef struct RFile {
+    WORD refnum;
+    char path[300];
+    UBYTE *buf;
+    ULONG bufsize;
+    RRef *refs;
+    int nrefs, maxrefs;
+    int changed;
+    UWORD attrs;
+} RFile;
+
+#define MAXFILES 8
+static RFile Files[MAXFILES];
+static int NumFiles;
+static int Cur;                 /* index of the current file */
+static int Chain[MAXFILES];     /* the resource chain, newest (top) first; closed files are not in it */
+static int NChain;
+
+static void ChainRemove(int i)
+{
+    int p, q = 0;
+    for (p = 0; p < NChain; p++) if (Chain[p] != i) Chain[q++] = Chain[p];
+    NChain = q;
+}
+static void ChainTop(int i)
+{
+    int p;
+    ChainRemove(i);
+    for (p = NChain; p > 0; p--) Chain[p] = Chain[p - 1];
+    Chain[0] = i;
+    NChain++;
+}
+static int Below(int i)         /* next file down the chain from i, or -1 */
+{
+    int p;
+    for (p = 0; p < NChain; p++) if (Chain[p] == i) return p + 1 < NChain ? Chain[p + 1] : -1;
+    return -1;
+}
+static WORD NextRef = 0x7F00;
+
+static void SetResErr(WORD e) { WW(LM_ResErr, e); }
+
+static ULONG BE32(const UBYTE *p) { return ((ULONG)p[0] << 24) | ((ULONG)p[1] << 16) | (p[2] << 8) | p[3]; }
+static UWORD BE16(const UBYTE *p) { return (p[0] << 8) | p[1]; }
+
+static int ParseFork(RFile *f)
+{
+    UBYTE *b = f->buf, *map, *tl;
+    ULONG doff, moff, ntypes, i, j;
+    if (f->bufsize < 16) return 0;
+    doff = BE32(b);
+    moff = BE32(b + 4);
+    if (moff + 30 > f->bufsize) return 0;
+    map = b + moff;
+    f->attrs = BE16(map + 22);
+    tl = map + BE16(map + 24);
+    ntypes = (UWORD)(BE16(tl) + 1);
+    if (BE16(tl) == 0xFFFF) ntypes = 0;
+    for (i = 0; i < ntypes; i++) {
+        UBYTE *te = tl + 2 + i * 8;
+        ULONG n = BE16(te + 4) + 1;
+        UBYTE *rl = tl + BE16(te + 6);
+        for (j = 0; j < n; j++) {
+            UBYTE *re = rl + j * 12;
+            RRef *r;
+            WORD noff = (WORD)BE16(re + 2);
+            if (f->nrefs == f->maxrefs) {
+                f->maxrefs = f->maxrefs ? f->maxrefs * 2 : 256;
+                f->refs = realloc(f->refs, f->maxrefs * sizeof(RRef));
+                if (!f->refs) return 0;
+            }
+            r = &f->refs[f->nrefs++];
+            r->type = BE32(te);
+            r->id = (WORD)BE16(re);
+            r->attrs = re[4];
+            r->off = doff + (BE32(re + 4) & 0xFFFFFF);
+            r->len = BE32(b + r->off);
+            r->off += 4;
+            r->h = 0;
+            r->name[0] = 0;
+            if (noff != -1) {
+                UBYTE *np = map + BE16(map + 26) + (UWORD)noff;
+                memcpy(r->name, np, np[0] + 1);
+            }
+        }
+    }
+    return 1;
+}
+
+/* open "<dir>/<macname>.rsrc"; returns the refnum or 0 */
+int ResOpenFork(const char *path, const char *macname)
+{
+    RFile *f;
+    BPTR fh;
+    LONG n;
+    int i;
+    for (i = 0; i < NumFiles; i++)
+        if (!stricmp(Files[i].path, path)) { ChainTop(i); Cur = i; WW(LM_CurMap, Files[i].refnum); return Files[i].refnum; }
+    if (NumFiles == MAXFILES) return 0;
+    f = &Files[NumFiles];
+    memset(f, 0, sizeof *f);
+    strncpy(f->path, path, sizeof f->path - 1);
+    fh = Open((STRPTR)path, MODE_OLDFILE);
+    if (!fh) {
+        /* no "<name>.rsrc": try the AppleDouble file "._<name>" that MacBrowse/MacMount write when a Mac
+         * file is copied on Workbench (entry 2 = the resource fork) */
+        char ad[300];
+        int pl = strlen(path);
+        if (pl > 5 && pl < (int)sizeof ad - 2 && !stricmp(path + pl - 5, ".rsrc")) {
+            char *base = (char *)FilePart((STRPTR)path);
+            int dl = base - path;
+            memcpy(ad, path, dl);
+            strcpy(ad + dl, "._");
+            strncat(ad + dl + 2, base, pl - dl - 5);
+            fh = Open((STRPTR)ad, MODE_OLDFILE);
+            if (fh) {
+                UBYTE hd[26 + 12 * 16];
+                LONG got = Read(fh, hd, sizeof hd), k, ne;
+                ULONG off = 0, len = 0;
+                if (got >= 26 && hd[0] == 0 && hd[1] == 5 && hd[2] == 0x16 && hd[3] == 7) {
+                    ne = (hd[24] << 8) | hd[25];
+                    for (k = 0; k < ne && 26 + k * 12 + 12 <= got; k++) {
+                        UBYTE *e = hd + 26 + k * 12;
+                        if (((e[0] << 24) | (e[1] << 16) | (e[2] << 8) | e[3]) == 2) {
+                            off = (e[4] << 24) | (e[5] << 16) | (e[6] << 8) | e[7];
+                            len = (e[8] << 24) | (e[9] << 16) | (e[10] << 8) | e[11];
+                        }
+                    }
+                }
+                if (len && Seek(fh, off, OFFSET_BEGINNING) >= 0 && (f->buf = AllocVec(len, MEMF_ANY))) {
+                    if (Read(fh, f->buf, len) == (LONG)len) f->bufsize = len;
+                    Log("OpenResFile %s: resource fork from AppleDouble %s\n", macname, ad);
+                }
+                Close(fh);
+            }
+        }
+        if (!f->bufsize) { if (f->buf) FreeVec(f->buf); f->buf = 0; return 0; }
+    } else {
+        Seek(fh, 0, OFFSET_END);
+        n = Seek(fh, 0, OFFSET_BEGINNING);
+        if (n > 0) {
+            f->buf = AllocVec(n, MEMF_ANY);
+            if (f->buf && Read(fh, f->buf, n) == n) f->bufsize = n;
+        }
+        Close(fh);
+    }
+    if (!f->bufsize || !ParseFork(f)) {
+        if (f->buf) FreeVec(f->buf);
+        free(f->refs);
+        return 0;
+    }
+    f->refnum = NextRef++;
+    Cur = NumFiles++;
+    ChainTop(Cur);
+    WW(LM_CurMap, f->refnum);
+    Log("OpenResFile %s: %ld resources, refnum %d\n", macname, (long)f->nrefs, f->refnum);
+    return f->refnum;
+}
+
+static int FileIndex(WORD refnum)
+{
+    int i;
+    for (i = 0; i < NumFiles; i++)
+        if (Files[i].refnum == refnum) return i;
+    return -1;
+}
+
+static int LoadRef(RRef *r, RFile *f)
+{
+    if (r->h && RL(r->h)) return 1;
+    if (r->off == ~0UL) return r->h != 0;
+    if (!r->h) {
+        r->h = MMNewHandle(r->len, 0);
+        if (!r->h) return 0;
+    } else if (MMSetHandleSize(r->h, r->len)) return 0;
+    memcpy((void *)RL(r->h), f->buf + r->off, r->len);
+    CacheClearE((APTR)RL(r->h), r->len, CACRF_ClearI | CACRF_ClearD);   /* it may be code (CODE, MDEF, the game's own loader): 040/060 copyback */
+    MMSetFlags(r->h, MPF_RSRC | ((r->attrs & 0x04) ? MPF_LOCK : 0) | ((r->attrs & 0x20) ? MPF_PURGE : 0), 0);
+    return 1;
+}
+
+static RRef *Find(ResType type, WORD id, const UBYTE *name, int one, RFile **ff)
+{
+    int i, j;
+    for (i = Cur; i >= 0; i = Below(i)) {
+        RFile *f = &Files[i];
+        for (j = 0; j < f->nrefs; j++) {
+            RRef *r = &f->refs[j];
+            if (r->type != type) continue;
+            if (name ? (r->name[0] == name[0] && !memcmp(r->name + 1, name + 1, name[0])) : r->id == id) {
+                *ff = f;
+                return r;
+            }
+        }
+        if (one) break;
+    }
+    return 0;
+}
+
+static RRef *ByHandle(MacHandle h, RFile **ff)
+{
+    int i, j;
+    if (!h) return 0;
+    for (i = 0; i < NumFiles; i++)
+        for (j = 0; j < Files[i].nrefs; j++)
+            if (Files[i].refs[j].h == h) { *ff = &Files[i]; return &Files[i].refs[j]; }
+    return 0;
+}
+
+static MacHandle Get(ResType type, WORD id, const UBYTE *name, int one)
+{
+    RFile *f;
+    RRef *r = Find(type, id, name, one, &f);
+    if (!r) { SetResErr(resNotFound); return 0; }
+    if (RB(LM_ResLoad)) {
+        if (!LoadRef(r, f)) { SetResErr(memFullErr); return r->h; }
+    } else if (!r->h) {
+        r->h = MMNewEmptyHandle();          /* ResLoad off: an empty handle (master pointer NULL) */
+    }
+    SetResErr(noErr);
+    return r->h;
+}
+
+MacHandle ResGet(ResType type, WORD id, int one)
+{
+    UBYTE save = RB(LM_ResLoad);
+    MacHandle h;
+    WB(LM_ResLoad, 1);
+    h = Get(type, id, 0, one);
+    WB(LM_ResLoad, save);
+    return h;
+}
+
+static char *TypeStr(ResType t)
+{
+    static char s[5];
+    s[0] = t >> 24; s[1] = t >> 16; s[2] = t >> 8; s[3] = t; s[4] = 0;
+    return s;
+}
+
+/* ---- traps ---- */
+
+static ULONG T_GetResource(Regs *r, ULONG sp)
+{
+    MacHandle h = Get(RL(sp + 2), SW(sp), 0, 0);
+    if (h && RL(h) && RL(sp + 2) == 0x434F4445 && SW(sp) > 0)    /* CODE: for the logs */
+        SegRegister(SW(sp), RL(h) + 4, MMGetHandleSize(h) - 4);
+    if (TraceOn) Log("  GetResource '%s' %d -> %08lX\n", TypeStr(RL(sp + 2)), SW(sp), h);
+    WL(sp + 6, h);
+    return sp + 6;
+}
+static ULONG T_Get1Resource(Regs *r, ULONG sp)
+{
+    WL(sp + 6, Get(RL(sp + 2), SW(sp), 0, 1));
+    return sp + 6;
+}
+static ULONG T_GetNamedResource(Regs *r, ULONG sp)
+{
+    WL(sp + 8, Get(RL(sp + 4), 0, (UBYTE *)RL(sp), 0));
+    return sp + 8;
+}
+static ULONG T_Get1NamedResource(Regs *r, ULONG sp)
+{
+    WL(sp + 8, Get(RL(sp + 4), 0, (UBYTE *)RL(sp), 1));
+    return sp + 8;
+}
+static ULONG T_ReleaseResource(Regs *r, ULONG sp)
+{
+    RFile *f;
+    RRef *rr = ByHandle(RL(sp), &f);
+    if (!rr) { SetResErr(resNotFound); return sp + 4; }
+    if (rr->off != ~0UL) {          /* keep added resources */
+        MMDisposeHandle(rr->h);
+        rr->h = 0;
+    }
+    SetResErr(noErr);
+    return sp + 4;
+}
+static ULONG T_DetachResource(Regs *r, ULONG sp)
+{
+    RFile *f;
+    RRef *rr = ByHandle(RL(sp), &f);
+    if (!rr) { SetResErr(resNotFound); return sp + 4; }
+    MMSetFlags(rr->h, 0, MPF_RSRC);
+    rr->h = 0;
+    SetResErr(noErr);
+    return sp + 4;
+}
+static ULONG T_LoadResource(Regs *r, ULONG sp)
+{
+    RFile *f;
+    RRef *rr = ByHandle(RL(sp), &f);
+    if (!rr) { SetResErr(resNotFound); return sp + 4; }
+    SetResErr(LoadRef(rr, f) ? noErr : memFullErr);
+    return sp + 4;
+}
+static ULONG T_HomeResFile(Regs *r, ULONG sp)
+{
+    RFile *f;
+    RRef *rr = ByHandle(RL(sp), &f);
+    WW(sp + 4, rr ? f->refnum : -1);
+    SetResErr(rr ? noErr : resNotFound);
+    return sp + 4;
+}
+static ULONG T_CurResFile(Regs *r, ULONG sp)
+{
+    WW(sp, NumFiles ? Files[Cur].refnum : 0);
+    return sp;
+}
+static ULONG T_UseResFile(Regs *r, ULONG sp)
+{
+    int i = FileIndex(SW(sp));
+    if (SW(sp) == 0) i = 0;                 /* the System file: use the bottom of the chain */
+    if (i < 0) SetResErr(resFNotFound);
+    else { Cur = i; WW(LM_CurMap, Files[i].refnum); SetResErr(noErr); }
+    return sp + 2;
+}
+static ULONG T_ResError(Regs *r, ULONG sp) { WW(sp, RW(LM_ResErr)); return sp; }
+static ULONG T_SetResLoad(Regs *r, ULONG sp) { WB(LM_ResLoad, RB(sp) ? 1 : 0); return sp + 2; }
+static ULONG T_SizeResource(Regs *r, ULONG sp)
+{
+    RFile *f;
+    RRef *rr = ByHandle(RL(sp), &f);
+    WL(sp + 4, rr ? (rr->off == ~0UL ? MMGetHandleSize(rr->h) : rr->len) : (ULONG)-1);
+    SetResErr(rr ? noErr : resNotFound);
+    return sp + 4;
+}
+static ULONG T_GetResInfo(Regs *r, ULONG sp)
+{
+    RFile *f;
+    RRef *rr = ByHandle(RL(sp + 12), &f);
+    if (!rr) { SetResErr(resNotFound); return sp + 16; }
+    if (RL(sp)) memcpy((void *)RL(sp), rr->name, rr->name[0] + 1);
+    if (RL(sp + 4)) WL(RL(sp + 4), rr->type);
+    if (RL(sp + 8)) WW(RL(sp + 8), rr->id);
+    SetResErr(noErr);
+    return sp + 16;
+}
+static ULONG T_GetResAttrs(Regs *r, ULONG sp)
+{
+    RFile *f;
+    RRef *rr = ByHandle(RL(sp), &f);
+    WW(sp + 4, rr ? rr->attrs : 0);
+    SetResErr(rr ? noErr : resNotFound);
+    return sp + 4;
+}
+static int Count(ResType t, int one)
+{
+    int i, j, n = 0;
+    for (i = Cur; i >= 0; i = Below(i)) {
+        for (j = 0; j < Files[i].nrefs; j++)
+            if (Files[i].refs[j].type == t) n++;
+        if (one) break;
+    }
+    return n;
+}
+static ULONG T_CountResources(Regs *r, ULONG sp) { WW(sp + 4, Count(RL(sp), 0)); SetResErr(noErr); return sp + 4; }
+static ULONG T_Count1Resources(Regs *r, ULONG sp) { WW(sp + 4, Count(RL(sp), 1)); SetResErr(noErr); return sp + 4; }
+static MacHandle GetInd(ResType t, int idx, int one)
+{
+    int i, j, n = 0;
+    for (i = Cur; i >= 0; i = Below(i)) {
+        for (j = 0; j < Files[i].nrefs; j++)
+            if (Files[i].refs[j].type == t && ++n == idx) {
+                RRef *rr = &Files[i].refs[j];
+                if (RB(LM_ResLoad)) LoadRef(rr, &Files[i]);
+                SetResErr(noErr);
+                return rr->h;
+            }
+        if (one) break;
+    }
+    SetResErr(resNotFound);
+    return 0;
+}
+static ULONG T_GetIndResource(Regs *r, ULONG sp) { WL(sp + 6, GetInd(RL(sp + 2), SW(sp), 0)); return sp + 6; }
+static ULONG T_Get1IndResource(Regs *r, ULONG sp) { WL(sp + 6, GetInd(RL(sp + 2), SW(sp), 1)); return sp + 6; }
+
+static ULONG T_OpenResFile(Regs *r, ULONG sp)
+{
+    UBYTE *pn = (UBYTE *)RL(sp);
+    char name[64], path[300];
+    int n = pn[0] < 63 ? pn[0] : 63, ref;
+    memcpy(name, pn + 1, n);
+    name[n] = 0;
+    strcpy(path, AppDir);
+    AddPart(path, name, sizeof path - 6);
+    strcat(path, ".rsrc");
+    ref = ResOpenFork(path, name);
+    WW(sp + 4, ref ? ref : -1);
+    SetResErr(ref ? noErr : fnfErr);
+    return sp + 4;
+}
+/* write file i's resource fork back to "<name>.rsrc" if anything in it changed: the standard layout
+ * (256-byte header area, data, map with type list, reference lists and names). Resource data comes
+ * from the handle when it is loaded, otherwise from the fork as it was read. The application's own
+ * fork (index 0) is never written: the original program stays as it was. */
+static void PutBE32(UBYTE *p, ULONG v) { p[0] = v >> 24; p[1] = v >> 16; p[2] = v >> 8; p[3] = v; }
+static void PutBE16(UBYTE *p, UWORD v) { p[0] = v >> 8; p[1] = v; }
+static int WriteFork(int i)
+{
+    RFile *f = &Files[i];
+    ULONG dlen = 0, nlen = 0, ntypes = 0, mlen, total, k, j, t;
+    ResType types[256];
+    UBYTE *nb, *map, *tl, *rl, *names, *d;
+    BPTR fh;
+    if (!f->changed) return 1;
+    if (i == 0) { Log("UpdateResFile: the application's own resources are not written back\n"); f->changed = 0; return 1; }
+    for (k = 0; k < (ULONG)f->nrefs; k++) {
+        RRef *r = &f->refs[k];
+        ULONG len = r->h && RL(r->h) ? MMGetHandleSize(r->h) : (r->off != ~0UL ? r->len : 0);
+        dlen += 4 + len;
+        if (r->name[0]) nlen += r->name[0] + 1;
+        for (t = 0; t < ntypes && types[t] != r->type; t++) ;
+        if (t == ntypes && ntypes < 256) types[ntypes++] = r->type;
+    }
+    mlen = 28 + 2 + ntypes * 8 + f->nrefs * 12 + nlen;
+    total = 256 + dlen + mlen;
+    nb = AllocVec(total, MEMF_ANY | MEMF_CLEAR);
+    if (!nb) return 0;
+    PutBE32(nb, 256); PutBE32(nb + 4, 256 + dlen); PutBE32(nb + 8, dlen); PutBE32(nb + 12, mlen);
+    map = nb + 256 + dlen;
+    memcpy(map, nb, 16);                                /* copy of the header */
+    PutBE16(map + 22, f->attrs);
+    PutBE16(map + 24, 28);                              /* type list offset */
+    PutBE16(map + 26, 28 + 2 + ntypes * 8 + f->nrefs * 12);    /* name list offset (from map) */
+    tl = map + 28;
+    PutBE16(tl, ntypes ? ntypes - 1 : 0xFFFF);
+    rl = tl + 2 + ntypes * 8;
+    names = map + 28 + 2 + ntypes * 8 + f->nrefs * 12;
+    d = nb + 256;
+    nlen = 0;
+    for (t = 0; t < ntypes; t++) {
+        ULONG cnt = 0;
+        UBYTE *te = tl + 2 + t * 8;
+        PutBE32(te, types[t]);
+        PutBE16(te + 6, rl - tl);
+        for (k = 0; k < (ULONG)f->nrefs; k++) {
+            RRef *r = &f->refs[k];
+            ULONG len;
+            const UBYTE *src;
+            if (r->type != types[t]) continue;
+            if (r->h && RL(r->h)) { len = MMGetHandleSize(r->h); src = (const UBYTE *)RL(r->h); }
+            else if (r->off != ~0UL) { len = r->len; src = f->buf + r->off; }
+            else { len = 0; src = 0; }
+            PutBE16(rl, r->id);
+            if (r->name[0]) {
+                PutBE16(rl + 2, nlen);
+                memcpy(names + nlen, r->name, r->name[0] + 1);
+                nlen += r->name[0] + 1;
+            } else PutBE16(rl + 2, 0xFFFF);
+            rl[4] = r->attrs & ~0x02;                   /* (resChanged is not stored) */
+            rl[5] = (d - (nb + 256)) >> 16; rl[6] = (d - (nb + 256)) >> 8; rl[7] = d - (nb + 256);
+            PutBE32(d, len);
+            if (len) memcpy(d + 4, src, len);
+            d += 4 + len;
+            rl += 12;
+            cnt++;
+        }
+        PutBE16(te + 4, cnt - 1);
+    }
+    fh = Open((STRPTR)f->path, MODE_NEWFILE);
+    if (!fh) { Log("UpdateResFile: cannot write %s\n", f->path); FreeVec(nb); return 0; }
+    if (Write(fh, nb, total) != (LONG)total) { Close(fh); Log("UpdateResFile: write error on %s\n", f->path); FreeVec(nb); return 0; }
+    Close(fh);
+    /* the written fork is now the one in memory: unloaded resources point into it */
+    {
+        UBYTE *m2 = nb + 256 + dlen, *tl2 = m2 + 28;
+        for (t = 0; t < ntypes; t++) {
+            UBYTE *te = tl2 + 2 + t * 8, *re = tl2 + BE16(te + 6);
+            ULONG n = BE16(te + 4) + 1;
+            for (j = 0; j < n; j++, re += 12) {
+                WORD id = (WORD)BE16(re);
+                for (k = 0; k < (ULONG)f->nrefs; k++) {
+                    RRef *r = &f->refs[k];
+                    if (r->type == BE32(te) && r->id == id) {
+                        r->off = 256 + (BE32(re + 4) & 0xFFFFFF) + 4;
+                        r->len = BE32(nb + r->off - 4);
+                        r->attrs &= ~0x02;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if (f->buf) FreeVec(f->buf);
+    f->buf = nb;
+    f->bufsize = total;
+    f->changed = 0;
+    Log("UpdateResFile: wrote %s (%ld resources, %ld bytes)\n", f->path, (long)f->nrefs, (long)total);
+    return 1;
+}
+
+static ULONG T_CloseResFile(Regs *r, ULONG sp)
+{
+    int i = FileIndex(SW(sp));
+    if (i > 0) {                       /* (never the application) */
+        int b = Below(i);
+        WriteFork(i);                  /* the Mac writes a changed fork when it is closed */
+        ChainRemove(i);
+        if (Cur == i) Cur = b >= 0 ? b : Chain[0];
+        WW(LM_CurMap, Files[Cur].refnum);
+    }
+    SetResErr(noErr);
+    return sp + 2;
+}
+
+static ULONG T_ChangedResource(Regs *r, ULONG sp)
+{
+    RFile *f;
+    RRef *rr = ByHandle(RL(sp), &f);
+    if (rr) { f->changed = 1; rr->attrs |= 0x02; }
+    SetResErr(rr ? noErr : resNotFound);
+    return sp + 4;
+}
+/* at most one write per file every 5 s: Warcraft writes its Temp file after every resource it adds
+ * (65 times in 90 s, the whole file growing to 800 KB), through WriteResource and UpdateResFile.
+ * A pending change goes out with the next call after that, with CloseResFile, and when Execintosh quits. */
+static int SoonWrite(int i)
+{
+    static ULONG last[MAXFILES];
+    if (!Files[i].changed || RL(LM_Ticks) - last[i] < 300) return 1;
+    last[i] = RL(LM_Ticks);
+    return WriteFork(i);
+}
+static ULONG T_WriteResource(Regs *r, ULONG sp)
+{
+    RFile *f;
+    RRef *rr = ByHandle(RL(sp), &f);
+    SetResErr(rr ? (SoonWrite(f - Files) ? noErr : ioErr) : resNotFound);
+    return sp + 4;
+}
+static ULONG T_UpdateResFile(Regs *r, ULONG sp)
+{
+    int i = FileIndex(SW(sp));
+    SetResErr(i < 0 ? resFNotFound : SoonWrite(i) ? noErr : ioErr);
+    return sp + 2;
+}
+
+static ULONG T_AddResource(Regs *r, ULONG sp)
+{
+    RFile *f = &Files[Cur];
+    RRef *rr;
+    UBYTE *nm = (UBYTE *)RL(sp);
+    if (!NumFiles || !RL(sp + 10)) { SetResErr(addResFailed); return sp + 14; }
+    if (f->nrefs == f->maxrefs) {
+        f->maxrefs = f->maxrefs ? f->maxrefs * 2 : 32;
+        f->refs = realloc(f->refs, f->maxrefs * sizeof(RRef));
+    }
+    rr = &f->refs[f->nrefs++];
+    rr->type = RL(sp + 6);
+    rr->id = SW(sp + 4);
+    rr->attrs = 0x02;
+    rr->name[0] = 0;
+    if (nm) memcpy(rr->name, nm, nm[0] + 1);
+    rr->off = ~0UL;
+    rr->len = 0;
+    rr->h = RL(sp + 10);
+    MMSetFlags(rr->h, MPF_RSRC, 0);
+    f->changed = 1;
+    SetResErr(noErr);
+    return sp + 14;
+}
+static ULONG T_RmveResource(Regs *r, ULONG sp)
+{
+    RFile *f;
+    RRef *rr = ByHandle(RL(sp), &f);
+    if (!rr) { SetResErr(rmvResFailed); return sp + 4; }
+    MMSetFlags(rr->h, 0, MPF_RSRC);
+    *rr = f->refs[--f->nrefs];
+    f->changed = 1;
+    SetResErr(noErr);
+    return sp + 4;
+}
+static ULONG T_SetResAttrs(Regs *r, ULONG sp)
+{
+    RFile *f;
+    RRef *rr = ByHandle(RL(sp + 2), &f);
+    if (rr) rr->attrs = RB(sp + 1);
+    SetResErr(rr ? noErr : resNotFound);
+    return sp + 6;
+}
+static ULONG T_SetResInfo(Regs *r, ULONG sp)
+{
+    RFile *f;
+    RRef *rr = ByHandle(RL(sp + 6), &f);
+    UBYTE *nm = (UBYTE *)RL(sp);
+    if (rr) { rr->id = SW(sp + 4); if (nm) memcpy(rr->name, nm, nm[0] + 1); f->changed = 1; }
+    SetResErr(rr ? noErr : resNotFound);
+    return sp + 10;
+}
+static ULONG T_UniqueID(Regs *r, ULONG sp)
+{
+    RFile *f;
+    WORD id = 128;
+    while (Find(RL(sp), id, 0, 0, &f)) id++;
+    WW(sp + 4, id);
+    return sp + 4;
+}
+
+/* ResourceDispatch ($A822), selector in d0: 1 ReadPartialResource(h, offset, buffer, count),
+ * 2 WritePartialResource(h, offset, buffer, count), 3 SetResourceSize(h, size). SimCity 2000 reads its
+ * 989 KB tile set ('TSET' 1, ResLoad off) in 16 KB pieces. The fork is in memory, so these copy. */
+static ULONG T_ResourceDispatch(Regs *r, ULONG sp)
+{
+    UWORD sel = r->d[0] & 0xFFFF;
+    RFile *f;
+    RRef *rr;
+    if (sel == 1 || sel == 2) {
+        ULONG count = RL(sp), buf = RL(sp + 4), off = RL(sp + 8);
+        UBYTE *src = 0;
+        ULONG len = 0;
+        rr = ByHandle(RL(sp + 12), &f);
+        if (!rr) { SetResErr(resNotFound); return sp + 16; }
+        if (rr->off != ~0UL) { src = f->buf + rr->off; len = rr->len; }
+        else if (rr->h && RL(rr->h)) { src = (UBYTE *)RL(rr->h); len = MMGetHandleSize(rr->h); }
+        if (!src || off > len || count > len - off) { SetResErr(-188 /* inputOutOfBounds */); return sp + 16; }
+        if (sel == 1) memcpy((void *)buf, src + off, count);
+        else {
+            memcpy(src + off, (void *)buf, count);
+            if (rr->h && RL(rr->h) && (UBYTE *)RL(rr->h) != src && MMGetHandleSize(rr->h) >= off + count)
+                memcpy((UBYTE *)RL(rr->h) + off, (void *)buf, count);   /* a loaded copy too */
+            f->changed = 1;
+        }
+        SetResErr(noErr);
+        return sp + 16;
+    }
+    if (sel == 3) {                                     /* SetResourceSize(h, size): with ChangedResource/Write */
+        rr = ByHandle(RL(sp + 4), &f);
+        if (rr && rr->h && RL(rr->h)) SetResErr(MMSetHandleSize(rr->h, RL(sp)) ? memFullErr : noErr);
+        else SetResErr(rr ? noErr : resNotFound);
+        return sp + 8;
+    }
+    Fatal("ResourceDispatch selector %d not implemented", sel);
+    return sp;
+}
+
+void ResInstallTraps(void)
+{
+    SetTB(0xA822, T_ResourceDispatch);
+    SetTB(0xA9AB, T_AddResource);
+    SetTB(0xA9AD, T_RmveResource);
+    SetTB(0xA9A7, T_SetResAttrs);
+    SetTB(0xA9A9, T_SetResInfo);
+    SetTB(0xA9C1, T_UniqueID);
+    SetTB(0xA810, T_UniqueID);          /* Unique1ID */
+    SetTB(0xA9A0, T_GetResource);
+    SetTB(0xA81F, T_Get1Resource);
+    SetTB(0xA9A1, T_GetNamedResource);
+    SetTB(0xA820, T_Get1NamedResource);
+    SetTB(0xA9A3, T_ReleaseResource);
+    SetTB(0xA992, T_DetachResource);
+    SetTB(0xA9A2, T_LoadResource);
+    SetTB(0xA9A4, T_HomeResFile);
+    SetTB(0xA994, T_CurResFile);
+    SetTB(0xA998, T_UseResFile);
+    SetTB(0xA9AF, T_ResError);
+    SetTB(0xA99B, T_SetResLoad);
+    SetTB(0xA9A5, T_SizeResource);
+    SetTB(0xA821, T_SizeResource);          /* MaxSizeRsrc */
+    SetTB(0xA9A8, T_GetResInfo);
+    SetTB(0xA9A6, T_GetResAttrs);
+    SetTB(0xA99C, T_CountResources);
+    SetTB(0xA80D, T_Count1Resources);
+    SetTB(0xA99D, T_GetIndResource);
+    SetTB(0xA80E, T_Get1IndResource);
+    SetTB(0xA997, T_OpenResFile);
+    SetTB(0xA99A, T_CloseResFile);
+    SetTB(0xA9AA, T_ChangedResource);
+    SetTB(0xA9B0, T_WriteResource);
+    SetTB(0xA999, T_UpdateResFile);
+}
+
+void ResCleanup(void)
+{
+    int i;
+    for (i = 0; i < NumFiles; i++) {
+        WriteFork(i);                  /* quitting closes every resource file, as on the Mac */
+        if (Files[i].buf) FreeVec(Files[i].buf);
+        free(Files[i].refs);
+    }
+    NumFiles = 0;
+}

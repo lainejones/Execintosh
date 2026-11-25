@@ -1,0 +1,789 @@
+/* sound.c - Execintosh: Sound Manager on the AHI library (low-level API). Each Mac sound channel (a real
+ * SndChannel record) gets a command queue and an AHI channel; bufferCmd/soundCmd play a sampled sound
+ * (8-bit Mac samples, converted to signed) on it. AHI is asked for a 14-bit mode (quiet sounds keep
+ * their resolution) and volume/pan follow ampCmd/volumeCmd while a sound plays. A sound's end is
+ * known from its length and rate. The queue goes on when the sound has ended: callBackCmd calls the
+ * channel's userRoutine, waitCmd waits. SoundPoll
+ * runs from the Time Manager poll (every VBlank, at a trap boundary), so callbacks run safely.
+ * Without AHI everything is accepted and dropped (callBackCmd still calls back), as before.
+ * The SoundDispatch selector in d0 is (argument words << 24) | (selector << 16) | group. */
+#include <exec/exec.h>
+#include <devices/ahi.h>
+#include <proto/exec.h>
+#include <proto/ahi.h>
+#include <proto/dos.h>
+#include <string.h>
+#include "mac.h"
+
+extern ULONG Call68kStack(ULONG addr, ULONG args, ULONG nbytes);
+
+#define MAXCH 8
+#define QLEN 128
+typedef struct { UWORD cmd, p1; ULONG p2; } Cmd;
+typedef struct {
+    ULONG chan;                     /* Mac SndChannel, 0 = free slot */
+    Cmd q[QLEN];
+    int qh, qt;
+    UBYTE *buf;                     /* converted samples while playing (AHI sound slot = channel index) */
+    int playing;
+    ULONG endTick;                  /* Ticks when the sound has played out (for SndChannelStatus) */
+    unsigned long long endE;        /* and exactly, in E clock ticks: the queue goes on from then */
+    ULONG endLo;                    /* the tick before the earliest possible end: no E clock read until then */
+    ULONG waitUntil;                /* Ticks; waitCmd */
+    ULONG amp;                      /* 0..255 */
+    ULONG volL, volR;               /* 0..0x100 each */
+    ULONG startTick;
+    /* SndPlayDoubleBuffer: buffer k plays from AHI sound slot Idx + k * MAXCH; the other buffer is queued
+     * behind it in AHI (AHISF_NONE), so there is no gap between buffers */
+    ULONG dbh;                      /* SndDoubleBufferHeader, 0 = not double buffering */
+    int dbCur, dbQ, dbNext;         /* buffer playing, buffer queued behind it (-1 = none), next to start */
+    UBYTE *dbBuf[2];
+    ULONG dbCap[2], dbFrames[2];
+    unsigned long long dbEnd;       /* E clock: the playing buffer's end */
+    /* SndStartFilePlay */
+    ULONG fileDone;                 /* completion routine, called when the file has played out */
+    int paused;                     /* SndPauseFilePlay: AHI frequency 0, remainE left to play */
+    unsigned long long remainE;
+    ULONG hz;
+} Chan;
+static Chan Ch[MAXCH];
+
+static struct MsgPort *AhiPort;
+static struct AHIRequest *AhiIO;
+static int AhiOK;
+struct Library *AHIBase;
+static struct AHIAudioCtrl *Actrl;
+static int NLog;
+
+#define quietCmd 3
+#define flushCmd 4
+#define waitCmd 10
+#define callBackCmd 13
+#define ampCmd 43
+#define volumeCmd 46
+#define soundCmd 80
+#define bufferCmd 81
+
+static void SoundOpen(void)
+{
+    static int tried;
+    if (tried) return;
+    tried = 1;
+    AhiPort = CreateMsgPort();
+    if (!AhiPort) return;
+    AhiIO = (struct AHIRequest *)CreateIORequest(AhiPort, sizeof(struct AHIRequest));
+    if (!AhiIO) return;
+    AhiIO->ahir_Version = 4;
+    if (OpenDevice((STRPTR)AHINAME, AHI_NO_UNIT, (struct IORequest *)AhiIO, 0)) {
+        Log("sound: no ahi.device, sound is off\n");
+        DeleteIORequest((struct IORequest *)AhiIO);
+        AhiIO = 0;
+        return;
+    }
+    AHIBase = (struct Library *)AhiIO->ahir_Std.io_Device;
+    {
+        ULONG id = AHI_DEFAULT_ID, m;
+        char name[64], def[64];
+        int dl;
+        /* a 14-bit mode with panning (not HiFi: it costs much more CPU) from the same driver as the
+         * user's default mode; otherwise the default */
+        def[0] = 0;
+        AHI_GetAudioAttrs(AHI_DEFAULT_ID, 0, AHIDB_Name, (ULONG)def, AHIDB_BufferLen, sizeof def, TAG_DONE);
+        for (dl = 0; def[dl] && def[dl] != ':'; dl++) ;
+        for (m = AHI_NextAudioID(AHI_INVALID_ID); m != AHI_INVALID_ID; m = AHI_NextAudioID(m)) {
+            ULONG bits = 0, pan = 0, hifi = 0;
+            name[0] = 0;
+            AHI_GetAudioAttrs(m, 0, AHIDB_Bits, (ULONG)&bits, AHIDB_Panning, (ULONG)&pan, AHIDB_HiFi, (ULONG)&hifi,
+                              AHIDB_Name, (ULONG)name, AHIDB_BufferLen, sizeof name, TAG_DONE);
+            if (bits >= 14 && pan && !hifi && dl && !strncmp(name, def, dl) && !strstr(name, "alibrat")) { id = m; break; }
+        }
+        Actrl = AHI_AllocAudio(AHIA_AudioID, id, AHIA_MixFreq, 22050, AHIA_Channels, MAXCH, AHIA_Sounds, 2 * MAXCH, TAG_DONE);
+        if (!Actrl && id != AHI_DEFAULT_ID)
+            Actrl = AHI_AllocAudio(AHIA_AudioID, AHI_DEFAULT_ID, AHIA_MixFreq, AHI_DEFAULT_FREQ, AHIA_Channels, MAXCH, AHIA_Sounds, 2 * MAXCH, TAG_DONE);
+        if (!Actrl) { Log("sound: AHI_AllocAudio failed, sound is off\n"); return; }
+        name[0] = 0;
+        AHI_GetAudioAttrs(AHI_INVALID_ID, Actrl, AHIDB_Name, (ULONG)name, AHIDB_BufferLen, sizeof name, TAG_DONE);
+        if (AHI_ControlAudio(Actrl, AHIC_Play, TRUE, TAG_DONE)) { AHI_FreeAudio(Actrl); Actrl = 0; Log("sound: AHI cannot play\n"); return; }
+        {   /* AHI scales each channel by 1/channels so a full mix never clips: with 8 channels that is
+             * very quiet, and Warcraft rarely plays more than 3-4 sounds at once. Master volume 3.0. */
+            struct AHIEffMasterVolume mv;
+            mv.ahie_Effect = AHIET_MASTERVOLUME;
+            mv.ahiemv_Volume = 0x30000;
+            AHI_SetEffect(&mv, Actrl);
+        }
+        Log("sound: AHI \"%s\", %d channels\n", name, MAXCH);
+    }
+    AhiOK = 1;
+}
+
+static Chan *Find(ULONG chan, int make)
+{
+    int i, fr = -1;
+    for (i = 0; i < MAXCH; i++) {
+        if (Ch[i].chan == chan && chan) return &Ch[i];
+        if (!Ch[i].chan && fr < 0) fr = i;
+    }
+    if (!make) return 0;
+    if (fr < 0) {
+        static int nl;
+        if (nl++ < 10) Log("sound: no free channel for $%08lX (all %d in use)\n", chan, MAXCH);
+        return 0;
+    }
+    memset(&Ch[fr], 0, sizeof Ch[fr]);
+    Ch[fr].chan = chan;
+    Ch[fr].amp = 255;
+    Ch[fr].volL = Ch[fr].volR = 0x100;
+    return &Ch[fr];
+}
+
+static void Callback(ULONG chan, UWORD cmd, UWORD p1, ULONG p2)
+{
+    ULONG fn = RL(chan + 8);                    /* userRoutine */
+    static ULONG cb;                            /* a SndCommand in Mac memory for the callback */
+    if (!chan || !fn) return;
+    if (!cb) cb = MMNewPtr(8, 1);
+    if (!cb) return;
+    WW(cb, cmd); WW(cb + 2, p1); WL(cb + 4, p2);
+    {
+        ULONG args[2];
+        args[0] = cb;                           /* lowest address = last argument */
+        args[1] = chan;
+        Call68kStack(fn, (ULONG)args, 8);
+    }
+}
+
+static int Idx(Chan *c) { return c - Ch; }
+static void DbStop(Chan *c);
+static void StopSound(Chan *c)
+{
+    if (c->dbh) DbStop(c);
+    if (AhiOK && c->buf) {
+        AHI_SetSound(Idx(c), AHI_NOSOUND, 0, 0, Actrl, AHISF_IMM);
+        AHI_UnloadSound(Idx(c), Actrl);
+    }
+    c->playing = 0;
+    c->paused = 0;
+    c->fileDone = 0;
+    if (c->buf) FreeVec(c->buf);
+    c->buf = 0;
+}
+
+/* AHI sample type for Mac samples; 8-bit Mac samples are offset binary (converted to signed),
+ * 16-bit ones are signed big-endian like AHI's */
+static ULONG SampleType(int nch, int bits)
+{
+    return nch == 2 ? (bits == 16 ? AHIST_S16S : AHIST_S8S) : (bits == 16 ? AHIST_M16S : AHIST_M8S);
+}
+static void ConvertSamples(UBYTE *dst, ULONG src, ULONG bytes, int bits)
+{
+    ULONG i;
+    if (bits == 16) memcpy(dst, (void *)src, bytes);
+    else for (i = 0; i < bytes; i++) dst[i] = RB(src + i) ^ 0x80;
+}
+/* volume and pan of the channel from ampCmd and volumeCmd */
+static void SetVol(Chan *c)
+{
+    ULONG m = c->volL > c->volR ? c->volL : c->volR, vol, pos = 0x8000;
+    if (m > 0x100) m = 0x100;
+    vol = (c->amp * m * 0x10000) / (255 * 0x100);
+    if (c->volL + c->volR) pos = (c->volR * 0x10000) / (c->volL + c->volR);
+    if (AhiOK && c->playing) AHI_SetVol(Idx(c), vol, pos, Actrl, AHISF_IMM);
+}
+
+static void PlayBuf(Chan *c, ULONG len, int nch, int bits, ULONG hz);
+static void FileDone(ULONG chan, ULONG fn);
+static void QueueSnd(Chan *c, ULONG p);
+/* a sound header (standard or extended, 8-bit mono): start playing it */
+static void PlayHeader(Chan *c, ULONG h)
+{
+    ULONG data = RL(h), len = RL(h + 4), rate = RL(h + 8);
+    UBYTE enc = RB(h + 20);
+    ULONG i, hz, vol = 0, pos = 0, bytes;
+    int nch = 1, bits = 8;
+    {
+        extern int TraceOn;
+        static int nh;
+        if (TraceOn && nh++ < 12) {
+            ULONG d = data ? data : h + 22;
+            Log("sound header $%08lX: data $%08lX len %ld rate $%08lX loop %ld-%ld enc %d base %d | bytes", h, data, len, rate, RL(h + 12), RL(h + 16), enc, RB(h + 21));
+            for (i = 0; i < 24; i++) Log(" %02X", RB(d + 400 + i));
+            Log("\n");
+            if (enc == 0xFF || enc == 0xFE) { Log("  ext: frames %ld size %d", RL(h + 22), RW(h + 48)); for (i = 22; i < 64; i++) Log(" %02X", RB(h + i)); Log("\n"); }
+        }
+    }
+    if (enc == 0xFF) {                          /* extended: numChannels at 4, numFrames at 22, sampleSize at 48 */
+        nch = RL(h + 4); bits = RW(h + 48);
+        if ((nch != 1 && nch != 2) || (bits != 8 && bits != 16)) { if (NLog++ < 20) Log("sound: extended header %d channels %d bits: not played\n", nch, bits); return; }
+        len = RL(h + 22);
+        if (!data) data = h + 64;
+    } else if (enc == 0) {
+        if (!data) data = h + 22;
+    } else { if (NLog++ < 20) Log("sound: compressed header (encode %d): not played\n", enc); return; }
+    if (!len || !AhiOK) return;
+    StopSound(c);
+    bytes = len * nch * (bits / 8);                 /* len counts frames */
+    c->buf = AllocVec(bytes, MEMF_PUBLIC);
+    if (!c->buf) return;
+    ConvertSamples(c->buf, data, bytes, bits);
+    hz = rate >> 16;
+    if (hz < 1000) hz = 11025;
+    (void)vol; (void)pos;
+    PlayBuf(c, len, nch, bits, hz);
+}
+
+/* play c->buf (len frames, already in AHI's format) once */
+static void PlayBuf(Chan *c, ULONG len, int nch, int bits, ULONG hz)
+{
+    {
+        struct AHISampleInfo si;
+        si.ahisi_Type = SampleType(nch, bits);
+        si.ahisi_Address = c->buf;
+        si.ahisi_Length = len;
+        if (AHI_LoadSound(Idx(c), AHIST_SAMPLE, &si, Actrl)) { Log("sound: AHI_LoadSound failed\n"); FreeVec(c->buf); c->buf = 0; return; }
+    }
+    c->playing = 1;
+    c->hz = hz;
+    AHI_SetFreq(Idx(c), hz, Actrl, AHISF_IMM);
+    SetVol(c);
+    AHI_SetSound(Idx(c), Idx(c), 0, len, Actrl, AHISF_IMM);
+    AHI_SetSound(Idx(c), AHI_NOSOUND, 0, 0, Actrl, AHISF_NONE);    /* then silence: played once */
+    c->startTick = RL(LM_Ticks);
+    c->endTick = c->startTick + (len * 60 + hz - 1) / hz + 1;
+    {   /* the exact end: a sound counted as playing for up to two ticks too long delayed every sound
+         * queued behind it (Settlers II chains its sounds by polling SndChannelStatus) */
+        extern unsigned long long ProfNow(void); extern ULONG EClockFreq(void);
+        static ULONG ef;
+        if (!ef) ef = EClockFreq();
+        c->endE = ProfNow() + (unsigned long long)len * ef / hz;
+        c->endLo = c->startTick + len * 60 / hz - 1;
+    }
+}
+
+/* ---- SndPlayDoubleBuffer (SimCity 2000's music synth) ----
+ * SndDoubleBufferHeader: numChannels 0, sampleSize 2, compressionID 4, packetSize 6, sampleRate 8,
+ * bufferPtr[2] 12/16, doubleBack 20. SndDoubleBuffer: numFrames 0, flags 4 (1 = ready, 4 = last),
+ * userInfo 8, data 16. When a buffer has played, its ready flag is cleared and doubleBack(chan, buf)
+ * is called to fill it again. */
+#define dbBufferReady 1
+#define dbLastBuffer 4
+extern unsigned long long ProfNow(void);
+extern ULONG EClockFreq(void);
+
+static void DbStop(Chan *c)
+{
+    int k;
+    if (AhiOK) {
+        AHI_SetSound(Idx(c), AHI_NOSOUND, 0, 0, Actrl, AHISF_IMM);
+        for (k = 0; k < 2; k++) if (c->dbBuf[k]) AHI_UnloadSound(Idx(c) + k * MAXCH, Actrl);
+    }
+    for (k = 0; k < 2; k++) { if (c->dbBuf[k]) FreeVec(c->dbBuf[k]); c->dbBuf[k] = 0; c->dbCap[k] = 0; }
+    c->dbh = 0;
+    c->dbCur = c->dbQ = -1;
+}
+
+/* buffer k into its AHI slot; 0 if it cannot be played */
+static int DbLoad(Chan *c, int k)
+{
+    ULONG h = c->dbh, b = RL(h + 12 + 4 * k);
+    int nch = SW(h), bits = SW(h + 2);
+    ULONG frames = RL(b), bytes = frames * nch * (bits / 8);
+    if (!frames) return 0;
+    if (bytes > c->dbCap[k]) {
+        struct AHISampleInfo si;
+        if (c->dbBuf[k]) { AHI_UnloadSound(Idx(c) + k * MAXCH, Actrl); FreeVec(c->dbBuf[k]); }
+        c->dbBuf[k] = AllocVec(bytes, MEMF_PUBLIC);
+        c->dbCap[k] = c->dbBuf[k] ? bytes : 0;
+        if (!c->dbBuf[k]) return 0;
+        si.ahisi_Type = SampleType(nch, bits);
+        si.ahisi_Address = c->dbBuf[k];
+        si.ahisi_Length = frames;
+        if (AHI_LoadSound(Idx(c) + k * MAXCH, AHIST_SAMPLE, &si, Actrl)) {
+            Log("sound: AHI_LoadSound (double buffer) failed\n");
+            FreeVec(c->dbBuf[k]); c->dbBuf[k] = 0; c->dbCap[k] = 0;
+            return 0;
+        }
+    }
+    ConvertSamples(c->dbBuf[k], b + 16, bytes, bits);
+    c->dbFrames[k] = frames;
+    return 1;
+}
+
+static void DbPoll(Chan *c)
+{
+    ULONG h = c->dbh, hz = RL(h + 8) >> 16;
+    static ULONG ef;
+    int guard;
+    if (!ef) ef = EClockFreq();
+    if (hz < 1000) hz = 22254;
+    for (guard = 0; guard < 4 && c->dbh; guard++) {
+        if (c->dbCur < 0) {                             /* nothing playing: start the next buffer when it is ready */
+            int k = c->dbNext;
+            ULONG b = RL(h + 12 + 4 * k);
+            if (!(RL(b + 4) & dbBufferReady) || !DbLoad(c, k)) return;
+            AHI_SetFreq(Idx(c), hz, Actrl, AHISF_IMM);
+            c->playing = 1;
+            SetVol(c);
+            AHI_SetSound(Idx(c), Idx(c) + k * MAXCH, 0, c->dbFrames[k], Actrl, AHISF_IMM);
+            AHI_SetSound(Idx(c), AHI_NOSOUND, 0, 0, Actrl, AHISF_NONE);
+            c->dbCur = k; c->dbQ = -1;
+            c->dbEnd = ProfNow() + (unsigned long long)c->dbFrames[k] * ef / hz;
+            c->startTick = RL(LM_Ticks);
+        }
+        if (c->dbQ < 0 && !(RL(RL(h + 12 + 4 * c->dbCur) + 4) & dbLastBuffer)) {   /* queue the other one behind it */
+            int k = 1 - c->dbCur;
+            ULONG b = RL(h + 12 + 4 * k);
+            if ((RL(b + 4) & dbBufferReady) && DbLoad(c, k)) {
+                AHI_SetSound(Idx(c), Idx(c) + k * MAXCH, 0, c->dbFrames[k], Actrl, AHISF_NONE);
+                c->dbQ = k;
+            }
+        }
+        if (ProfNow() < c->dbEnd) return;
+        {   /* the playing buffer has ended */
+            int f = c->dbCur;
+            ULONG b = RL(h + 12 + 4 * f), fl = RL(b + 4);
+            if (fl & dbLastBuffer) { DbStop(c); c->playing = 0; return; }
+            WL(b + 4, fl & ~dbBufferReady);
+            if (c->dbQ >= 0) {                          /* AHI is already playing the queued one */
+                c->dbCur = c->dbQ; c->dbQ = -1;
+                c->dbEnd += (unsigned long long)c->dbFrames[c->dbCur] * ef / hz;
+                AHI_SetSound(Idx(c), AHI_NOSOUND, 0, 0, Actrl, AHISF_NONE);    /* not looped if nothing follows in time */
+            } else {                                    /* ran dry */
+                c->dbCur = -1; c->dbNext = 1 - f;
+                AHI_SetSound(Idx(c), AHI_NOSOUND, 0, 0, Actrl, AHISF_IMM);
+            }
+            if (RL(h + 20)) {                           /* doubleBack(chan, buffer): fills it again */
+                ULONG args[2];
+                args[0] = b;
+                args[1] = c->chan;
+                Call68kStack(RL(h + 20), (ULONG)args, 8);
+            }
+            if (!c->dbh) return;                        /* stopped from inside doubleBack */
+        }
+    }
+}
+
+/* SndPlayDoubleBuffer(chan, paramPtr): OSErr */
+static void DbStart(Chan *c, ULONG h)
+{
+    int nch = SW(h), bits = SW(h + 2);
+    static int said;
+    if (!said++) Log("SndPlayDoubleBuffer: %d channel(s), %d bits, rate $%08lX, compression %d, doubleBack $%08lX\n",
+                     nch, bits, RL(h + 8), SW(h + 4), RL(h + 20));
+    StopSound(c);
+    if (!AhiOK || (nch != 1 && nch != 2) || (bits != 8 && bits != 16) || SW(h + 4)) return;
+    {   /* ENV:ExecintoshNoDB set: double buffers are not played (test switch) */
+        static int off = -1;
+        if (off < 0) { char v[4]; off = GetVar((STRPTR)"ExecintoshNoDB", (STRPTR)v, sizeof v, 0) >= 0; if (off) Log("sound: double buffers off (ENV:ExecintoshNoDB)\n"); }
+        if (off) return;
+    }
+    c->dbh = h;
+    c->dbCur = c->dbQ = -1;
+    c->dbNext = 0;
+    DbPoll(c);
+}
+
+/* one command now (SndDoImmediate, or the head of the queue) */
+static void Exec(Chan *c, UWORD cmd, UWORD p1, ULONG p2, ULONG base)
+{
+    UWORD k = cmd & 0x7FFF;
+    if ((cmd & 0x8000) && base) p2 += base;     /* dataPointerFlag: offset in the 'snd ' resource */
+    { extern int TraceOn; if (TraceOn && NLog < 400) { NLog++; Log("sound: chan $%08lX cmd %d p1 %d p2 $%08lX\n", c->chan, k, p1, p2); } }
+    switch (k) {
+    case quietCmd: StopSound(c); break;
+    case flushCmd: c->qh = c->qt = 0; break;
+    case waitCmd: c->waitUntil = RL(LM_Ticks) + (p1 * 60 + 1999) / 2000; break;    /* p1 in half-milliseconds */
+    case callBackCmd: Callback(c->chan, cmd, p1, p2); break;
+    case ampCmd: c->amp = p1 > 255 ? 255 : p1; SetVol(c); break;
+    case volumeCmd: c->volR = p2 >> 16; c->volL = p2 & 0xFFFF; SetVol(c); break;
+    case soundCmd: case bufferCmd: if (p2) PlayHeader(c, p2); break;
+    }
+}
+
+static void QPush(Chan *c, UWORD cmd, UWORD p1, ULONG p2)
+{
+    int n = (c->qt + 1) % QLEN;
+    if (n == c->qh) return;                     /* full: dropped */
+    c->q[c->qt].cmd = cmd; c->q[c->qt].p1 = p1; c->q[c->qt].p2 = p2;
+    c->qt = n;
+}
+
+/* run the queues: called at trap boundaries from the Time Manager poll */
+void SoundPoll(void)
+{
+    int i;
+    for (i = 0; i < MAXCH; i++) {
+        Chan *c = &Ch[i];
+        int guard = 0;
+        if (!c->chan) continue;
+        if (c->dbh) { DbPoll(c); continue; }
+        if (c->playing && !c->paused && (LONG)(RL(LM_Ticks) - c->endLo) >= 0) {   /* near its end: now look exactly
+                                                                     * (SoundPoll runs some 4000 times a second under Settlers II) */
+            extern unsigned long long ProfNow(void);
+            if (ProfNow() >= c->endE) {
+                ULONG fn = c->fileDone;
+                StopSound(c);
+                if (fn) FileDone(c->chan, fn);
+                if (!c->chan) continue;
+            }
+        }
+        while (!c->playing && c->qh != c->qt && RL(LM_Ticks) >= c->waitUntil && guard++ < 32) {
+            Cmd m = c->q[c->qh];
+            c->qh = (c->qh + 1) % QLEN;
+            Exec(c, m.cmd, m.p1, m.p2, 0);
+            if (!c->chan) break;                /* disposed by its own callback */
+        }
+    }
+}
+
+static int Busy(Chan *c) { return c && (c->playing || c->qh != c->qt); }
+/* wait until the channel has played out (SndDisposeChannel without quietNow, synchronous SndPlay); at
+ * most 30 s: a double buffer plays until its last buffer, which may never come */
+static void WaitIdle(Chan *c, const char *who)
+{
+    extern void TimeCheck(void);
+    ULONG t0 = RL(LM_Ticks);
+    while (Busy(c)) {
+        SoundPoll(); Delay(1); TimeCheck();
+        if (!c->chan) return;
+        if (RL(LM_Ticks) - t0 > 30 * 60) {
+            static int said;
+            if (said++ < 4) Log("sound: %s waited 30 s for channel $%08lX (%s), stopped it\n", who, c->chan, c->dbh ? "double buffer" : "queue");
+            StopSound(c); c->qh = c->qt = 0;
+            return;
+        }
+    }
+}
+
+/* SndNewChannel(VAR chan, synth, init, userRoutine): OSErr */
+static ULONG T_SndNewChannel(Regs *r, ULONG sp)
+{
+    ULONG pc = RL(sp + 10), chan = RL(pc);
+    SoundOpen();
+    if (!chan) { chan = MMNewPtr(1060, 1); WL(pc, chan); WB(chan + 1, 0); }
+    if (!chan) { WW(sp + 14, memFullErr); return sp + 14; }
+    WL(chan + 8, RL(sp));                       /* userRoutine */
+    WW(chan + 34, QLEN);                        /* qLength */
+    Find(chan, 1);
+    WW(sp + 14, noErr);
+    return sp + 14;
+}
+/* SndDisposeChannel(chan, quietNow): OSErr */
+static ULONG T_SndDisposeChannel(Regs *r, ULONG sp)
+{
+    Chan *c = Find(RL(sp + 2), 0);
+    if (c) {
+        { static int n; if (n++ < 8) Log("SndDisposeChannel $%08lX quietNow %d%s\n", RL(sp + 2), RB(sp), c->dbh ? " (double buffer)" : ""); }
+        if (!RB(sp)) WaitIdle(c, "SndDisposeChannel");             /* not quietNow: let it finish */
+        StopSound(c);
+        c->chan = 0;
+        c->qh = c->qt = 0;
+    }
+    WW(sp + 6, noErr);
+    return sp + 6;
+}
+
+/* SndPlay(chan, sndHdl, async): play the commands of a 'snd ' resource */
+static ULONG T_SndPlay(Regs *r, ULONG sp)
+{
+    ULONG chan = RL(sp + 6), h = RL(sp + 2), p;
+    int async = RB(sp), temp = 0;
+    Chan *c;
+    SoundOpen();
+    if (!h || !(p = RL(h))) { WW(sp + 10, -201); return sp + 10; }     /* badFormat */
+    if (!chan) {                                /* a temporary channel, played to the end */
+        static ULONG tmp;
+        if (!tmp) tmp = MMNewPtr(1060, 1);
+        chan = tmp; temp = 1; async = 0;
+    }
+    c = Find(chan, 1);
+    if (!c) { WW(sp + 10, noErr); return sp + 10; }
+    QueueSnd(c, p);
+    SoundPoll();
+    if (!async) WaitIdle(c, "SndPlay");
+    if (temp) c->chan = 0;
+    WW(sp + 10, noErr);
+    return sp + 10;
+}
+/* SndDoCommand(chan, cmd, noWait): OSErr - queued */
+static ULONG T_SndDoCommand(Regs *r, ULONG sp)
+{
+    ULONG cmd = RL(sp + 2);
+    Chan *c = Find(RL(sp + 6), 1);
+    if (c && cmd) { QPush(c, RW(cmd), RW(cmd + 2), RL(cmd + 4)); SoundPoll(); }
+    WW(sp + 10, noErr);
+    return sp + 10;
+}
+/* SndDoImmediate(chan, cmd): OSErr - now, bypassing the queue */
+static ULONG T_SndDoImmediate(Regs *r, ULONG sp)
+{
+    ULONG cmd = RL(sp);
+    Chan *c = Find(RL(sp + 4), 1);
+    if (c && cmd) Exec(c, RW(cmd), RW(cmd + 2), RL(cmd + 4), 0);
+    WW(sp + 8, noErr);
+    return sp + 8;
+}
+/* SndControl(id, VAR cmd): OSErr */
+static ULONG T_SndControl(Regs *r, ULONG sp) { WW(sp + 6, noErr); return sp + 6; }
+static ULONG T_SysBeep(Regs *r, ULONG sp) { return sp + 2; }
+
+/* ---- SndStartFilePlay: an AIFF / AIFF-C file (Colonization's music and sound effects) ---- */
+extern UBYTE *FileLoadRef(WORD ref, LONG *len);
+#define BE16(p) ((ULONG)(p)[0] << 8 | (p)[1])
+#define BE32(p) ((ULONG)(p)[0] << 24 | (ULONG)(p)[1] << 16 | (ULONG)(p)[2] << 8 | (p)[3])
+
+/* the completion routine: pascal (chan) */
+static void FileDone(ULONG chan, ULONG fn)
+{
+    ULONG args[1];
+    { static int n; if (n++ < 40) Log("SndStartFilePlay: chan $%08lX done, completion $%08lX\n", chan, fn); }
+    args[0] = chan;
+    Call68kStack(fn, (ULONG)args, 4);
+}
+
+/* load and start the file; an OSErr */
+static WORD FilePlay(Chan *c, WORD ref, ULONG sel)
+{
+    LONG flen, pos;
+    UBYTE *f = FileLoadRef(ref, &flen), *ssnd = 0;
+    ULONG frames = 0, hz = 0, ctype = 0, slen = 0, bytes, fsz;
+    int nch = 0, bits = 0, aifc;
+    if (!f) return -43;                                         /* fnfErr */
+    if (flen < 12 || BE32(f) != 0x464F524D || (BE32(f + 8) != 0x41494646 && BE32(f + 8) != 0x41494643)) {
+        FreeVec(f); return -206;                                /* badFileFormat */
+    }
+    aifc = BE32(f + 8) == 0x41494643;
+    for (pos = 12; pos + 8 <= flen; ) {
+        ULONG id = BE32(f + pos), sz = BE32(f + pos + 4);
+        UBYTE *d = f + pos + 8;
+        if (sz > (ULONG)(flen - pos - 8)) sz = flen - pos - 8;
+        if (id == 0x434F4D4D && sz >= 18) {                     /* COMM */
+            int e = BE16(d + 8) & 0x7FFF, sh = 16383 + 31 - e;
+            nch = BE16(d); frames = BE32(d + 2); bits = BE16(d + 6);
+            hz = (sh >= 0 && sh < 32) ? BE32(d + 10) >> sh : 0;
+            if (aifc && sz >= 22) ctype = BE32(d + 18);
+        } else if (id == 0x53534E44 && sz >= 8) {              /* SSND: offset, blockSize, samples */
+            ssnd = d + 8 + BE32(d);
+            slen = sz - 8 - BE32(d);
+        }
+        pos += 8 + ((sz + 1) & ~1UL);
+    }
+    if (!ssnd || (nch != 1 && nch != 2) || (bits != 8 && bits != 16) || hz < 1000 ||
+        (ctype && ctype != 0x4E4F4E45 /* NONE */ && ctype != 0x74776F73 /* twos */ && ctype != 0x736F7774 /* sowt */)) {
+        if (NLog++ < 20) Log("SndStartFilePlay: %d channel(s) %d bits %ld Hz type $%08lX: not played\n", nch, bits, hz, ctype);
+        FreeVec(f); return -206;
+    }
+    fsz = nch * (bits / 8);
+    if ((ULONG)frames * fsz > slen) frames = slen / fsz;
+    if (sel && RL(sel) == 0) {                                  /* AudioSelection in seconds (Fixed) */
+        ULONG s0 = (ULONG)(((unsigned long long)RL(sel + 4) * hz) >> 16), s1 = (ULONG)(((unsigned long long)RL(sel + 8) * hz) >> 16);
+        if (s1 > frames || s1 <= s0) s1 = frames;
+        if (s0 >= s1) s0 = 0;
+        ssnd += s0 * fsz; frames = s1 - s0;
+    }
+    bytes = frames * fsz;
+    memmove(f, ssnd, bytes);                                    /* AIFF samples are signed already */
+    if (ctype == 0x736F7774 && bits == 16) { ULONG i; for (i = 0; i + 1 < bytes; i += 2) { UBYTE t = f[i]; f[i] = f[i + 1]; f[i + 1] = t; } }
+    StopSound(c);
+    if (!frames) { FreeVec(f); return noErr; }
+    c->buf = f;
+    PlayBuf(c, frames, nch, bits, hz);
+    { static int n; if (n++ < 8) Log("SndStartFilePlay: refnum %d, %d channel(s) %d bits %ld Hz, %ld frames\n", ref, nch, bits, hz, frames); }
+    return noErr;
+}
+
+/* the commands of a 'snd ' resource onto the channel's queue */
+static void QueueSnd(Chan *c, ULONG p)
+{
+    ULONG q;
+    int n, i;
+    if (RW(p) == 1) q = p + 4 + RW(p + 2) * 6;  /* format 1: modifiers, then commands */
+    else if (RW(p) == 2) q = p + 4;
+    else return;
+    n = RW(q); q += 2;
+    for (i = 0; i < n; i++, q += 8) {
+        UWORD cmd = RW(q);
+        ULONG p2 = RL(q + 4);
+        if (cmd & 0x8000) p2 += p;
+        QPush(c, cmd & 0x7FFF, RW(q + 2), p2);
+    }
+}
+
+/* SndStartFilePlay(chan, fRefNum, resNum, bufferSize, theBuffer, theSelection, theCompletion, async): OSErr */
+static WORD StartFilePlay(ULONG sp)
+{
+    ULONG chan = RL(sp + 22), done = RL(sp + 2), sel = RL(sp + 6);
+    WORD ref = SW(sp + 20), resNum = SW(sp + 18), e = noErr;
+    int async = RB(sp);
+    Chan *c;
+    { static int n; if (n++ < 40) Log("SndStartFilePlay chan $%08lX ref %d res %d buf %ld/$%08lX sel $%08lX done $%08lX async %d\n",
+                                       chan, ref, resNum, RL(sp + 14), RL(sp + 10), sel, done, async); }
+    SoundOpen();
+    if (!chan) return -205;                                     /* badChannel: a channel is needed here */
+    c = Find(chan, 1);
+    if (!c) return -204;                                        /* resProblem */
+    if (ref) e = FilePlay(c, ref, sel);
+    else {
+        MacHandle h = ResGet(0x736E6420 /* 'snd ' */, resNum, 0);
+        if (!h || !RL(h)) return -192;                          /* resNotFound */
+        StopSound(c);
+        c->qh = c->qt = 0;
+        QueueSnd(c, RL(h));
+        SoundPoll();
+    }
+    if (e) return e;
+    if (async && done) { if (c->playing) c->fileDone = done; else FileDone(chan, done); }
+    else WaitIdle(c, "SndStartFilePlay");
+    return noErr;
+}
+
+static ULONG T_SoundDispatch(Regs *r, ULONG sp)
+{
+    ULONG d0 = r->d[0], pop = ((d0 >> 24) & 0xFF) * 2;
+    switch (d0 & 0x00FFFFFF) {
+    case 0x000C0008: WL(sp, 0x03018000); return sp;                     /* SndSoundManagerVersion 3.1 */
+    case 0x00100008: {                                                  /* SndChannelStatus(chan, len, status) */
+        ULONG st = RL(sp);
+        int n = SW(sp + 4);
+        Chan *c = Find(RL(sp + 6), 0);
+        if (st && n > 0) memset((void *)st, 0, n);
+        if (c) SoundPoll();
+        if (st && n >= 13 && Busy(c)) {
+            WL(st, c->startTick); WL(st + 8, RL(LM_Ticks));
+            WB(st + 12, 1);                                             /* scChannelBusy */
+            if (n >= 15 && c->paused) WB(st + 14, 1);                   /* scChannelPaused */
+        }
+        WW(sp + pop, noErr);
+        return sp + pop;
+    }
+    case 0x00140008: {                                                  /* SndManagerStatus(len, status) */
+        ULONG st = RL(sp);
+        int n = SW(sp + 4), i, k = 0;
+        for (i = 0; i < MAXCH; i++) if (Ch[i].chan) k++;
+        if (st && n > 0) memset((void *)st, 0, n);
+        if (st && n >= 2) WW(st, 4);                                    /* smMaxCPULoad */
+        if (st && n >= 4) WW(st + 2, k);                                /* smNumChannels */
+        WW(sp + pop, noErr);
+        return sp + pop;
+    }
+    case 0x00000008: WW(sp + pop, StartFilePlay(sp)); return sp + pop;     /* SndStartFilePlay (13 words) */
+    case 0x00040008: {                                                      /* SndPauseFilePlay(chan): toggles */
+        Chan *c = Find(RL(sp), 0);
+        WORD e = noErr;
+        if (!c || !c->buf || !c->playing) ;                                 /* nothing playing */
+        else if (!c->paused) {
+            unsigned long long now = ProfNow();
+            c->remainE = c->endE > now ? c->endE - now : 0;
+            AHI_SetFreq(Idx(c), 0, Actrl, AHISF_IMM);
+            c->paused = 1;
+        } else {
+            ULONG ef = EClockFreq();
+            c->endE = ProfNow() + c->remainE;
+            c->endLo = RL(LM_Ticks) + (ULONG)(c->remainE * 60 / ef);
+            c->endLo = c->endLo ? c->endLo - 1 : 0;
+            AHI_SetFreq(Idx(c), c->hz, Actrl, AHISF_IMM);
+            c->paused = 0;
+        }
+        WW(sp + pop, e);
+        return sp + pop;
+    }
+    case 0x00080008: {                                                      /* SndStopFilePlay(chan, quietNow) */
+        Chan *c = Find(RL(sp + 2), 0);
+        { static int n; if (n++ < 40) Log("SndStopFilePlay chan $%08lX quietNow %d: %s\n", RL(sp + 2), RB(sp), c && c->playing ? "playing" : "not playing"); }
+        if (c) {
+            if (!RB(sp) && !c->paused) WaitIdle(c, "SndStopFilePlay");
+            StopSound(c);
+        }
+        WW(sp + pop, noErr);
+        return sp + pop;
+    }
+    case 0x00180008: WW(RL(sp), 1); WW(sp + 4, noErr); return sp + 4;       /* SndGetSysBeepState(VAR state) */
+    case 0x001C0008: WW(sp + 2, noErr); return sp + 2;                      /* SndSetSysBeepState(state) */
+    case 0x00200008: {                                                      /* SndPlayDoubleBuffer(chan, paramPtr) */
+        Chan *c;
+        SoundOpen();
+        c = Find(RL(sp + 4), 1);
+        if (c && RL(sp)) DbStart(c, RL(sp));
+        WW(sp + 8, noErr);
+        return sp + 8;
+    }
+    case 0x00240018: case 0x002C0018: WL(RL(sp), 0x01000100); WW(sp + pop, noErr); return sp + pop;  /* Get volumes */
+    case 0x00280018: case 0x00300018: WW(sp + pop, noErr); return sp + pop;                         /* Set volumes */
+    case 0x00040018: WL(RL(sp), 20); WW(sp + pop, noErr); return sp + pop; /* GetSoundHeaderOffset */
+    case 0x00000010: case 0x00000014: WL(sp, 0x03008000); return sp;    /* MACEVersion, SPBVersion */
+    case 0x00480014: {
+        /* SetupSndHeader(sndHandle, numChannels, sampleRate, sampleSize, compressionType, baseNote,
+         * numBytes, VAR headerLen): a format 1 'snd ' with one bufferCmd, then a standard or extended
+         * sound header for numBytes of samples that follow it. Warcraft II's movie player builds one
+         * per audio chunk; answering it as "no sound input" left headerLen unset - the intro crash. */
+        ULONG lenp = RL(sp), nbytes = RL(sp + 4), rate = RL(sp + 16), h = RL(sp + 22), p, hd;
+        UWORD note = RW(sp + 8), ssize = RW(sp + 14), nch = RW(sp + 20);
+        ULONG ctype = RL(sp + 10);
+        int ext = nch != 1 || ssize != 8 || (ctype && ctype != 0x4E4F4E45 /* 'NONE' */ && ctype != 0x72617720 /* 'raw ' */);
+        int hlen = 20 + (ext ? 64 : 22);
+        static int said;
+        if (!said++) Log("SetupSndHeader: %d channel(s), %d bits, rate $%08lX, type $%08lX, %ld bytes -> %s header\n",
+                         nch, ssize, rate, ctype, nbytes, ext ? "extended" : "standard");
+        if (h && (p = RL(h)) && MMGetHandleSize(h) >= hlen) {
+            WW(p, 1); WW(p + 2, 1);                     /* format 1, one modifier */
+            WW(p + 4, 5); WL(p + 6, nch == 2 ? 0xC0 : 0x80);   /* sampledSynth, initStereo/initMono */
+            WW(p + 10, 1);                              /* one command */
+            WW(p + 12, 0x8051); WW(p + 14, 0); WL(p + 16, 20);   /* bufferCmd, header at offset 20 */
+            hd = p + 20;
+            memset((void *)hd, 0, hlen - 20);
+            WL(hd + 8, rate);
+            WB(hd + 21, note ? note : 60);
+            if (!ext) { WL(hd + 4, nbytes); WB(hd + 20, 0); }       /* stdSH: length */
+            else {
+                ULONG frame = nch * ((ssize + 7) / 8);
+                WL(hd + 4, nch); WB(hd + 20, 0xFF);                 /* extSH: numChannels */
+                WL(hd + 22, frame ? nbytes / frame : nbytes);       /* numFrames */
+                WW(hd + 48, ssize);
+            }
+        }
+        if (lenp) WW(lenp, hlen);
+        WW(sp + pop, noErr);
+        return sp + pop;
+    }
+    }
+    if ((d0 & 0xFFFF) == 0x0014) {
+        /* the Sound Input Manager (SPBGetIndexedDevice, SPBOpenDevice, SndRecord, ...): no input
+         * device. Answering noErr made Warcraft II list devices 1, 2, 3 ... for ever. */
+        static int said;
+        if (!said++) Log("SoundDispatch $%08lX: sound input, none here (siBadSoundInDevice)\n", d0);
+        if (pop < 64) WW(sp + pop, -221);
+        return sp + pop;
+    }
+    {
+        static int n;
+        if (n++ < 16) Log("SoundDispatch $%08lX: not implemented, noErr\n", d0);
+    }
+    if (pop < 64) WW(sp + pop, noErr);
+    return sp + pop;
+}
+
+void SoundCleanup(void)
+{
+    int i;
+    for (i = 0; i < MAXCH; i++) if (Ch[i].chan) { StopSound(&Ch[i]); Ch[i].chan = 0; }
+    if (Actrl) { AHI_ControlAudio(Actrl, AHIC_Play, FALSE, TAG_DONE); AHI_FreeAudio(Actrl); }
+    Actrl = 0;
+    if (AHIBase) CloseDevice((struct IORequest *)AhiIO);
+    AHIBase = 0;
+    AhiOK = 0;
+    if (AhiIO) DeleteIORequest((struct IORequest *)AhiIO);
+    AhiIO = 0;
+    if (AhiPort) DeleteMsgPort(AhiPort);
+    AhiPort = 0;
+}
+
+void SoundInstallTraps(void)
+{
+    SetTB(0xA807, T_SndNewChannel);
+    SetTB(0xA801, T_SndDisposeChannel);
+    SetTB(0xA805, T_SndPlay);
+    SetTB(0xA803, T_SndDoCommand);
+    SetTB(0xA804, T_SndDoImmediate);
+    SetTB(0xA806, T_SndControl);
+    SetTB(0xA9C8, T_SysBeep);
+    SetTB(0xA800, T_SoundDispatch);
+}

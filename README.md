@@ -1,0 +1,285 @@
+# Execintosh
+
+Execintosh runs 68k Macintosh games directly on AmigaOS. There is no Mac emulation and no Mac
+ROM: the game's own 68k code runs on the Amiga's CPU, and Execintosh supplies the Mac Toolbox it
+calls (QuickDraw, windows, menus, dialogs, sound, files and more) on top of AmigaOS.
+
+It is made for particular games and grows game by game. Other 68k Mac programs may run, but
+expect missing pieces.
+
+| Game | State |
+|---|---|
+| Warcraft: Orcs & Humans | plays, including two players over TCP/IP |
+| Warcraft II: Tides of Darkness (1.22, 1.23) | plays, two players over TCP/IP |
+| The Settlers II (1.1) | plays to its map and further |
+| SimCity 2000 Special Edition | plays: building, scrolling, windows, graphs |
+| Sid Meier's Colonization | runs to the game map, with music and sound |
+| Sid Meier's Civilization (1.1) | runs to the map and the city screen |
+
+## What you need
+
+* AmigaOS 3.1 or newer (tested mostly on 3.2) with a 68020 or better. A 68030 or 68060 is
+  recommended.
+* An 8-bit 640x480 screen: RTG (Picasso96/CyberGraphX) or AGA. On AGA, Execintosh does its own
+  chunky-to-planar conversion.
+* About 20 MB of Fast RAM free: 16 MB for the Mac heap (`HEAP=16384`), the rest for
+  Execintosh and the game's program and resources (Warcraft uses about 20 MB in all).
+* AHI for sound (optional).
+* The fonts `helvetica.font`, `times.font` and `courier.font` in `FONTS:` (they come with
+  AmigaOS).
+* Optional: your own Mac's System file in `FONTS:Mac`, for the Mac's Chicago, Geneva and Monaco
+  (see Mac fonts below).
+* For two-player games: a TCP/IP stack (bsdsocket.library).
+* The game itself, from its Mac CD or disk, as a disk image or as files.
+
+## Installing Execintosh
+
+1. Unpack the archive where you want it, for example to `Work:`. This gives a drawer
+   `Work:Execintosh`.
+2. Open that drawer on Workbench. **Execintosh** in it is the game list.
+
+## The game list
+
+Double-click **Execintosh** in the Execintosh drawer. The window "Execintosh - Mac games" lists
+your games:
+
+* **Play**, or a double-click on a game, starts it.
+* **Add from image...** adds a game from an image of its Mac CD or disk.
+* **Add from folder...** adds a game whose Mac folder is already on the Amiga.
+* **Games** shows the drawer your games go to; **Change...** picks another one. The first time
+  it is a drawer `Games` in the Execintosh drawer (it is made when the first game is added).
+
+The game list needs gadtools.library and asl.library (part of AmigaOS). Starting a game from it
+needs workbench.library 44 (OS 3.5 or newer); on OS 3.1 the game is started from a Shell window
+instead.
+
+## Adding a game
+
+You need the game in one of two forms: an image of its Mac CD or disk (see "Images MacBrowse
+can read" below), or its Mac folder already copied to the Amiga, with its `._` files.
+
+### Step by step: from a CD or disk image
+
+1. Double-click **Execintosh** in the Execintosh drawer. The game list opens.
+2. Optional: to put your games somewhere else than `Games` in the Execintosh drawer, click
+   **Change...** and choose that drawer. This is kept for next time.
+3. Click **Add from image...**.
+4. In the file requester, choose the image file (for example `SimCity.cdr`, or the `.cue` of a
+   `.cue`/`.bin` CD) and click **OK**.
+5. A list shows the folders on the image. Click the game's folder, then **OK** (or double-click
+   it). Choose **(the whole disk)** when the game is not in a folder of its own, or when the CD
+   is the game (The Settlers II).
+6. If the folder has more than one program, a second list asks which one starts the game.
+   Choose it and click **OK**. With one program this step is skipped.
+7. A requester asks whether the game needs its CD while it plays. Click **Yes** for most CD
+   games (SimCity 2000, Warcraft II, The Settlers II), **No** for games that run from their
+   files alone (Warcraft, Civilization, Colonization). With Yes the image must stay where it is,
+   because the game reads it while it plays.
+8. A window "Adding a game" shows the copying. This can take a few minutes for a CD. When it
+   says **Done**, close the window.
+9. The game is now in the list. Click it and click **Play**.
+
+### Step by step: from a Mac folder already on the Amiga
+
+Use this when you copied the game over yourself, for example with MacMount and Workbench.
+
+1. Double-click **Execintosh** in the Execintosh drawer.
+2. Click **Add from folder...**.
+3. In the requester, go into the game's Mac folder (the one with the program in it) and click
+   **OK**.
+4. If there is more than one program (or Execintosh cannot tell which files are programs), a list
+   asks which one starts the game. Choose it and click **OK**.
+5. Answer whether the game needs its CD while it plays. With **Yes** a second requester asks for
+   the CD image (or a drawer with the CD's files).
+6. When the "Adding a game" window says **Done**, close it. The game is in the list.
+
+The folder is copied into the games drawer. If it is in the games drawer itself already, it is
+moved instead of copied.
+
+### More games
+
+Repeat the steps for each game. Each game gets a drawer of its own in the games drawer, named
+after its Mac folder (a trailing " Folder" is left out, so "Warcraft II Folder" gives
+`Warcraft II`). If a game's drawer is there already, nothing is changed: delete or rename the
+old drawer first to add the game again.
+
+### Playing without the game list
+
+Each game's drawer has its own **Execintosh** icon: open the drawer (for example
+`Work:Execintosh/Games/Warcraft`) on Workbench and double-click it. The Mac files are in a folder
+beside it that has no icon. From the Shell:
+
+```
+Execute "Work:Execintosh/Games/Warcraft/Play"
+```
+
+### Adding a game from the Shell
+
+`InstallGame` does the same as the Add buttons. Open a Shell and go to the Execintosh drawer:
+
+```
+CD Work:Execintosh
+```
+
+From an image:
+
+1. Look at what is on the image (give the image and the drawer for your games):
+
+   ```
+   Execute InstallGame Work:Images/SimCity.cdr Work:Games
+   ```
+
+2. Install the game's folder and name the program in it:
+
+   ```
+   Execute InstallGame Work:Images/SimCity.cdr Work:Games FOLDER "SimCity 2000#?" APP "SimCity 2000#?Edition" CD
+   ```
+
+   * `Work:Games`: the drawer for your games. It is made if it is not there.
+   * `FOLDER`: the Mac folder to copy, as the list showed it (`":"` for the whole disk).
+   * `APP`: the program inside that folder that starts the game.
+   * `CD`: add it if the game needs its CD while it plays. The image must then stay where it is.
+   * `#?` stands for any characters, handy for signs like ® that are hard to type.
+
+From a Mac folder already on the Amiga:
+
+```
+Execute InstallGame Work:Downloads/Colonization Work:Games APP Colonization
+```
+
+Without `APP` it lists the files in the folder so you can see the program's name. If the game needs
+its CD, add `CDIMAGE Work:Images/game.cdr` (an image, or a drawer with the CD's files).
+
+### Images MacBrowse can read
+
+MacBrowse, MacMount and MacHFS-Handler come with Execintosh (from the MacBrowse project, GPL-3.0,
+https://github.com/lainejones/MacBrowse). They read Mac disk images without a Mac:
+
+* `.iso`, `.cdr`, `.toast`, `.img`, `.hfv` and DiskCopy 4.2 images (HFS)
+* CD images with raw 2352-byte sectors: give the `.cue` (or the `.bin`)
+* Images with an Apple partition map. Use `PARTS` to list the partitions and `PART n` to choose one.
+
+HFS+ is not supported. Most 68k-era game CDs are HFS.
+
+### By hand
+
+Execintosh needs:
+
+* the application and its resource fork, either as AppleDouble (`name` plus `._name`, as MacBrowse
+  `GET ... MODE DOUBLE` and the MacHFS-Handler give it) or as `name.rsrc`
+* the files and folders the game expects next to it
+* its CD, if it needs one: a drawer, a mounted volume or the image file (`CD=`)
+
+You can mount an image with `MacMount HFV0: <image> RO` and copy the files with any tool, such as
+the Workbench, Directory Opus or the Shell. Keep the `._name` files. Then put Execintosh and its
+icon in a drawer and set the icon up with `SETICON` (below).
+
+## Starting Execintosh
+
+```
+Execintosh [DIR] [APP=name] [CD=...] [HEAP=kbytes] [CUE=file.cue] [PEER=host[:port]] [NETPORT=n] [LOG=file] [SETICON] [DRAWERNAME] [GAMENAME] [LAUNCHER]
+```
+
+* `DIR`: the drawer with the game. The default is the drawer Execintosh is in.
+* `APP`: the application's file name, which may be an AmigaDOS pattern. The default is
+  `Warcraft`.
+* `CD`: the game's CD.
+  * `CD="Volume name=Work:CD"` uses a drawer (or a mounted volume) as the Mac volume of that
+    name.
+  * `CD=Work:Images/game.cdr` mounts the image read-only for as long as the game runs (the name
+    comes from the image). This needs MacMount and MacHFS-Handler next to Execintosh, or in C:
+    and L:.
+  * A `.cue` also gives the CD's track list to games that check their CD's tracks.
+* `HEAP`: the Mac heap in KB. 16384 is right for these games.
+* `CUE`: the CD's track list from a `.cue`, when `CD` is a drawer.
+* `PEER` and `NETPORT`: two players over TCP/IP (Warcraft, Warcraft II).
+* `LOG`: write a log there. This is useful for a bug report.
+* `SETICON`: do not start the game; write `APP`, `CD`, `HEAP` and (when the game is not in
+  Execintosh's own drawer) `DIR` into the tool types of this Execintosh's icon (other tool types
+  stay), and give Execintosh's drawer and the one above it a drawer icon where they have none.
+  InstallGame does this. Example: `Work:Games/Warcraft/Execintosh Work:Games/Warcraft/Warcraft APP=Warcraft SETICON`
+* `DRAWERNAME`: do not start the game; print the name of the drawer `DIR`, or return WARN when
+  it is not a drawer. InstallGame uses it.
+* `GAMENAME`: do not start the game; print the name InstallGame gives the game's drawer for the
+  folder `DIR`. InstallGame uses it.
+* `LAUNCHER`: open the game list (see above).
+
+From Workbench, the same options are tool types of the Execintosh icon. Copy Execintosh and its
+icon into the game's drawer and set the `APP`, `CD` and `HEAP` tool types, by hand in Information or
+with `SETICON`.
+
+## Notes on the games
+
+These are the commands that were tested, run in the Execintosh drawer. Use your own image
+names and paths.
+
+* **SimCity 2000 Special Edition**, from its CD image. The first start asks for a name for the
+  registration.
+
+  ```
+  Execute InstallGame Work:Images/SimCity.cdr Work:Games FOLDER "SimCity 2000#?" APP "SimCity 2000#?Edition" CD
+  ```
+
+* **Warcraft II**, from its CD image. The CD's "Warcraft II Folder" is a complete game, version
+  1.23. It plays its movies from the CD.
+
+  ```
+  Execute InstallGame Work:Images/WarcraftII.toast Work:Games FOLDER "Warcraft II Folder" APP "Warcraft II" CD
+  ```
+
+* **The Settlers II**, from its CD image (`.cue`/`.bin`), plus the 1.1 update. Copy the whole
+  CD (`FOLDER ":"`), then put the 1.1 application from the update disk image next to it.
+  Giving the CD as the `.cue` also gives the game the CD's track list, which it checks. CD music
+  is not played.
+
+  ```
+  Execute InstallGame Work:Images/Settlers2.cue Work:Games FOLDER ":" APP "Settlers II 1.1" CD
+  MacBrowse Work:Images/S2Update11.hfv GET "Settlers II 1.1" TO "Work:Games/Settlers II/Settlers II" MODE DOUBLE
+  ```
+
+* **Warcraft: Orcs & Humans**, from a Mac disk image that has the game installed (`Warcraft`
+  and `War Data`). It does not need the CD.
+
+  ```
+  Execute InstallGame Work:Images/MacHD.hfv Work:Games FOLDER "Warcraft" APP "Warcraft"
+  ```
+
+## Known limits
+
+* No CD audio (music tracks): games that play their music from the CD are silent.
+* Only one screen mode (640x480, 256 colours).
+* HFS+ images cannot be read.
+* Text uses a Mac bitmap font when there is one at the asked size (the game's own, then
+  `FONTS:Mac`); otherwise, and for TrueType-only fonts such as Charcoal, an Amiga font of a similar
+  size. Italic, outline and shadow are not drawn in Mac fonts.
+
+## Mac fonts
+
+Games that bring their own bitmap fonts (Civilization's CivTimes) use them as they are. Buttons and
+dialogs use the Mac's system font, Chicago, which is part of the Mac's System file and cannot come
+with Execintosh. To use it, copy the resource fork of the System file from your own Mac system disk
+into a drawer `FONTS:Mac`, for example with MacBrowse from a System 7 or Mac OS 8 disk image:
+
+    MakeDir FONTS:Mac
+    MacBrowse Work:MacOS8.hfv GET "System Folder:System" TO FONTS:Mac MODE RSRC
+
+Execintosh reads every file in `FONTS:Mac` (a raw resource fork, a font suitcase or an AppleDouble
+`._` file) and keeps only the bitmap fonts: from a System file Chicago 12, Geneva 9 and 12 and
+Monaco 9. Without `FONTS:Mac` those are drawn with Amiga fonts.
+
+Some games use the Mac's Helvetica and Times (Colonization does, for all its text). Those are
+suitcases in the Mac's Fonts folder; copy them too for the Mac's bitmap sizes (9, 10, 12, 14, 18
+and 24):
+
+    MacBrowse Work:MacOS8.hfv GET "System Folder:Fonts:Helvetica" "System Folder:Fonts:Times" TO FONTS:Mac MODE RSRC
+
+Sizes a suitcase has only as TrueType (16, for example) still use the Amiga font of that size.
+
+## Building
+
+Execintosh is built with amiga-gcc (bebbo) in WSL: `./build.sh` gives `out/Execintosh`.
+`docs/loader.md` has the details and the test tools.
+
+## Licence
+
+GPL-3.0, see `LICENSE`. The bundled MacBrowse, MacMount and MacHFS-Handler are GPL-3.0 as well (https://github.com/lainejones/MacBrowse).

@@ -1,0 +1,490 @@
+/* display.c - Execintosh: show the 640x480 chunky screen buffer. First version: an 8-bitplane AGA
+ * (or RTG, whatever the mode database gives) 640-wide interlaced screen; rows that changed since the
+ * last refresh are converted with WriteChunkyPixels, and the palette is loaded when the colour table
+ * seed changes. Refreshed from the Time Manager poll (VBlank), every DISP_EVERY frames. */
+#include <exec/exec.h>
+#include <intuition/intuition.h>
+#include <intuition/screens.h>
+#include <graphics/gfx.h>
+#include <graphics/modeid.h>
+#include <graphics/displayinfo.h>
+#include <proto/exec.h>
+#include <proto/intuition.h>
+#include <proto/graphics.h>
+#include <proto/dos.h>
+#include <string.h>
+#include "mac.h"
+
+#define SCRW 640
+#define SCRH 480
+#define DISP_EVERY 5             /* VBlanks between refreshes of a big change */
+#define SMALL_AREA (160 * 160)    /* a change this small (a cursor, a button) goes up at the next VBlank */
+
+extern UBYTE *Screen;
+extern ULONG CTSeed;
+void QDGetClut(int i, UWORD *rgb);
+int InputOpen(struct Screen *scr);
+void InputClose(void);
+void InputPoll(void);
+
+struct IntuitionBase *IntuitionBase;
+struct GfxBase *GfxBase;
+static struct Screen *Scr;
+static UBYTE *Shadow;
+static ULONG LastSeed = ~0UL;
+static int Frame, Top;
+static int DL, DT, DR = SCRW, DB = SCRH;   /* dirty box since the last refresh (all at first) */
+static ULONG Pal[2 + 256 * 3];
+static int UseC2P;              /* the screen is a standard 8-plane bitmap: Execintosh's own c2p */
+static ULONG Refreshes, RefSmall, RefBig, RefDirect;   /* counted for PROF */
+static ULONG StCalls, StCuts, StFull, StWcp, StWcpKB, StBytes;   /* PROF: refresh calls, sweeps cut by the budget, full passes, WriteChunkyPixels calls */
+static unsigned long long StWcpT, StGapMax, StLast;
+
+/* ---- chunky to planar: 32 pixels -> 8 plane longs by five merge steps (tools/c2ptest.c checks
+ * the sequence against a naive conversion) ---- */
+#define MERGE(a, b, s, m) { ULONG t_ = (((a) >> (s)) ^ (b)) & (m); (b) ^= t_; (a) ^= t_ << (s); }
+int C2PRow(const ULONG *src, ULONG *shadow, LONG offset, UBYTE **planes, LONG nblocks);   /* c2p.s */
+static int C2P(int l, int t, int r, int b)
+{
+    int n = 0;
+    {   /* the assembler loop (c2p.s); the C one below stays as its reference */
+        struct BitMap *bm = Scr->RastPort.BitMap;
+        int y;
+        for (y = t; y < b; y++)
+            n += C2PRow((const ULONG *)(Screen + y * SCRW + l), (ULONG *)(Shadow + y * SCRW + l),
+                        (Top + y) * bm->BytesPerRow + (l >> 3), (UBYTE **)bm->Planes, (r - l) >> 5);
+        return n;
+    }
+    struct BitMap *bm = Scr->RastPort.BitMap;
+    ULONG bpr = bm->BytesPerRow;
+    int y, x;
+    for (y = t; y < b; y++) {
+        const ULONG *src = (const ULONG *)(Screen + y * SCRW + l);
+        ULONG *sh = (ULONG *)(Shadow + y * SCRW + l);
+        ULONG off = (Top + y) * bpr + (l >> 3);
+        ULONG *p0 = (ULONG *)(bm->Planes[0] + off), *p1 = (ULONG *)(bm->Planes[1] + off);
+        ULONG *p2 = (ULONG *)(bm->Planes[2] + off), *p3 = (ULONG *)(bm->Planes[3] + off);
+        ULONG *p4 = (ULONG *)(bm->Planes[4] + off), *p5 = (ULONG *)(bm->Planes[5] + off);
+        ULONG *p6 = (ULONG *)(bm->Planes[6] + off), *p7 = (ULONG *)(bm->Planes[7] + off);
+        for (x = l; x < r; x += 32, src += 8, sh += 8, p0++, p1++, p2++, p3++, p4++, p5++, p6++, p7++) {
+            if (src[0] == sh[0] && src[1] == sh[1] && src[2] == sh[2] && src[3] == sh[3] &&
+                src[4] == sh[4] && src[5] == sh[5] && src[6] == sh[6] && src[7] == sh[7]) continue;
+            sh[0] = src[0]; sh[1] = src[1]; sh[2] = src[2]; sh[3] = src[3];
+            sh[4] = src[4]; sh[5] = src[5]; sh[6] = src[6]; sh[7] = src[7];
+            n++;
+            {
+            register ULONG a0 = src[7], a1 = src[6], a2 = src[5], a3 = src[4];
+            register ULONG a4 = src[3], a5 = src[2], a6 = src[1], a7 = src[0];
+            MERGE(a0, a4, 16, 0x0000FFFF); MERGE(a1, a5, 16, 0x0000FFFF);
+            MERGE(a2, a6, 16, 0x0000FFFF); MERGE(a3, a7, 16, 0x0000FFFF);
+            MERGE(a0, a2, 8, 0x00FF00FF); MERGE(a1, a3, 8, 0x00FF00FF);
+            MERGE(a4, a6, 8, 0x00FF00FF); MERGE(a5, a7, 8, 0x00FF00FF);
+            MERGE(a0, a1, 4, 0x0F0F0F0F); MERGE(a2, a3, 4, 0x0F0F0F0F);
+            MERGE(a4, a5, 4, 0x0F0F0F0F); MERGE(a6, a7, 4, 0x0F0F0F0F);
+            MERGE(a0, a4, 2, 0x33333333); MERGE(a1, a5, 2, 0x33333333);
+            MERGE(a2, a6, 2, 0x33333333); MERGE(a3, a7, 2, 0x33333333);
+            MERGE(a0, a2, 1, 0x55555555); MERGE(a1, a3, 1, 0x55555555);
+            MERGE(a4, a6, 1, 0x55555555); MERGE(a5, a7, 1, 0x55555555);
+            /* plane p is in a[((p >> 1) & 1) << 2 | (p & 1) << 1 | p >> 2] */
+            *p0 = a0; *p1 = a2; *p2 = a4; *p3 = a6;
+            *p4 = a1; *p5 = a3; *p6 = a5; *p7 = a7;
+            }
+        }
+    }
+    return n;
+}
+
+int DisplayOpen(void)
+{
+    ULONG mode;
+    IntuitionBase = (struct IntuitionBase *)OpenLibrary("intuition.library", 39);
+    GfxBase = (struct GfxBase *)OpenLibrary("graphics.library", 40);
+    if (!IntuitionBase || !GfxBase) return 0;
+    mode = BestModeID(BIDTAG_NominalWidth, SCRW, BIDTAG_NominalHeight, SCRH, BIDTAG_Depth, 8, TAG_DONE);
+    if (mode == INVALID_ID) mode = HIRESLACE_KEY;
+    Scr = OpenScreenTags(0, SA_Width, SCRW, SA_Height, SCRH, SA_Depth, 8, SA_DisplayID, mode,
+                         SA_Quiet, TRUE, SA_ShowTitle, FALSE, SA_Type, CUSTOMSCREEN, SA_Title, (ULONG)"Execintosh",
+                         TAG_DONE);
+    if (!Scr) { Log("display: cannot open a 640x480x8 screen\n"); return 0; }
+    InputOpen(Scr);
+    Shadow = AllocVec(SCRW * SCRH, MEMF_ANY);
+    if (Shadow) memset(Shadow, 0, SCRW * SCRH);         /* what the new screen shows: colour 0 everywhere */
+    Top = 0;
+    {
+        struct BitMap *bm = Scr->RastPort.BitMap;
+        UseC2P = GetBitMapAttr(bm, BMA_DEPTH) == 8 && (GetBitMapAttr(bm, BMA_FLAGS) & BMF_STANDARD) && !(bm->BytesPerRow & 3);
+    }
+    Log("display: screen mode $%08lX, %dx%d, %s\n", mode, Scr->Width, Scr->Height, UseC2P ? "own c2p (assembler)" : "WriteChunkyPixels");
+    return 1;
+}
+
+/* does a row differ from the shadow? n bytes, a multiple of 32, both long-aligned (rows start on a
+ * 32-pixel boundary): eight longs at a time instead of memcmp's bytes - the RTG sweep compares a lot */
+#define BLKDIFF(p, q) ((p)[0] != (q)[0] || (p)[1] != (q)[1] || (p)[2] != (q)[2] || (p)[3] != (q)[3] || \
+                       (p)[4] != (q)[4] || (p)[5] != (q)[5] || (p)[6] != (q)[6] || (p)[7] != (q)[7])
+/* returns 1 and widens *lo..*hi (block numbers, hi exclusive) to the first and last differing block */
+static int RowDiff(const UBYTE *a, const UBYTE *b, int n, int *lo, int *hi)
+{
+    const ULONG *p = (const ULONG *)a, *q = (const ULONG *)b;
+    int nb = n >> 5, i, j;
+    for (i = 0; i < nb; i++) if (BLKDIFF(p + i * 8, q + i * 8)) break;
+    if (i == nb) return 0;
+    for (j = nb - 1; j > i; j--) if (BLKDIFF(p + j * 8, q + j * 8)) break;
+    if (i < *lo) *lo = i;
+    if (j + 1 > *hi) *hi = j + 1;
+    return 1;
+}
+
+/* convert a box of the chunky buffer (screen coordinates); returns how many 32-pixel blocks (or rows
+ * with WriteChunkyPixels) had changed */
+static int Convert(int l, int t, int r, int b)
+{
+    int y, y0 = -1, n = 0, w, lo = 9999, hi = 0;
+    if (l < 0) l = 0;
+    if (t < 0) t = 0;
+    if (b > SCRH) b = SCRH;
+    l &= ~31; r = (r + 31) & ~31;
+    if (r > SCRW) r = SCRW;
+    if (r <= l || b <= t) return 0;
+    if (UseC2P) return C2P(l, t, r, b);                 /* compares, converts and copies to the shadow */
+    w = r - l;
+    for (y = t; y <= b; y++) {
+        int diff = y < b && RowDiff(Screen + y * SCRW + l, Shadow + y * SCRW + l, w, &lo, &hi);
+        if (diff && y0 < 0) y0 = y;
+        if (!diff && y0 >= 0) {   /* a run of changed rows: only its changed columns go to the card (a
+                                   * small change on a full-width sweep was sent as whole rows) */
+            int k, xl = l + lo * 32, xw = (hi - lo) * 32;
+            for (k = y0; k < y; k++) memcpy(Shadow + k * SCRW + xl, Screen + k * SCRW + xl, xw);
+            if (ProfOn) {
+                unsigned long long w0 = ProfNow();
+                WriteChunkyPixels(&Scr->RastPort, xl, Top + y0, xl + xw - 1, Top + y - 1, Screen + y0 * SCRW + xl, SCRW);
+                StWcpT += ProfNow() - w0; StWcp++; StBytes += (ULONG)xw * (y - y0);
+                while (StBytes >= 1024) { StBytes -= 1024; StWcpKB++; }
+            } else
+            WriteChunkyPixels(&Scr->RastPort, xl, Top + y0, xl + xw - 1, Top + y - 1, Screen + y0 * SCRW + xl, SCRW);
+            n += y - y0;
+            y0 = -1; lo = 9999; hi = 0;
+        }
+    }
+    return n;
+}
+
+/* the sweep for direct writes: reading the whole screen and its shadow is 600 KB of memory traffic per
+ * pass (25 ms on a 68060, several times that on a 68030), so of every 8 rows only two are compared; a
+ * tile is compared (and converted) in full when one of them differs. Returns the changed blocks/rows. */
+static int RowAny(int y)
+{
+    const ULONG *p = (const ULONG *)(Screen + y * SCRW), *q = (const ULONG *)(Shadow + y * SCRW);
+    int i;
+    for (i = 0; i < SCRW / 32; i++, p += 8, q += 8) if (BLKDIFF(p, q)) return 1;
+    return 0;
+}
+/* how many 32-pixel blocks of a box differ from the shadow (*nb: blocks in the box); nothing converted */
+static int Changed(int l, int t, int r, int b, int *nb)
+{
+    int y, x, n = 0;
+    if (l < 0) l = 0;
+    if (t < 0) t = 0;
+    if (b > SCRH) b = SCRH;
+    l &= ~31; r = (r + 31) & ~31;
+    if (r > SCRW) r = SCRW;
+    *nb = r > l && b > t ? ((r - l) >> 5) * (b - t) : 0;
+    for (y = t; y < b; y++)
+        for (x = l; x < r; x += 32) {
+            const ULONG *p = (const ULONG *)(Screen + y * SCRW + x), *q = (const ULONG *)(Shadow + y * SCRW + x);
+            if (BLKDIFF(p, q)) n++;
+        }
+    return n;
+}
+static int SweepBand(int t, int b)
+{
+    int y, n = 0, y0 = -1;      /* neighbouring changed tiles go up together: one call to the card, not one per tile */
+    for (y = t; y <= b; y += 8) {
+        int diff = y < b && (RowAny(y + 1) || RowAny(y + 5));
+        if (diff && y0 < 0) y0 = y;
+        if (!diff && y0 >= 0) { n += Convert(0, y0, SCRW, y > b ? b : y); y0 = -1; }
+    }
+    return n;
+}
+
+/* Called every VBlank. QuickDraw drawing marks a dirty box (ScreenDirty): a small one goes up at once,
+ * a big one every DISP_EVERY VBlanks. Programs may also write the screen memory directly (Warcraft II
+ * draws its cursor that way), so a band of rows is compared every VBlank as well; when a band finds
+ * changes nobody marked, "direct" mode follows for 5 s: wider bands (the whole screen in 20 VBlanks)
+ * and the area around the mouse every VBlank, so a cursor drawn by the program keeps up. */
+#define BAND_SLOW 16
+#define BAND_FAST 96
+#define DIRECT_VBL 250
+static int Band, Direct, BigWait = DISP_EVERY, JumpWait;
+unsigned long long ProfNow(void);              /* E clock ticks (about 709 kHz) */
+#define VBL_TICKS 14188                          /* one PAL VBlank in E clock ticks */
+static WORD LastMX = -1000, LastMY = -1000;
+
+/* ---- the Mac cursor: drawn by Execintosh into the picture that goes to the display, not left in the
+ * Mac's screen memory. Each refresh paints it into the screen buffer, converts, and puts the program's
+ * pixels back before returning, so the program never sees it (the Amiga pointer is blanked: it has
+ * only three colours, and those came from the Mac palette's entries 17-19). ---- */
+int CursorVisible(void);
+void CursorRemap(void);
+static UBYTE CurPix[256], CurMask[256], CurUnder[256];
+static int CurHX, CurHY, CurNew = 1, CurX = -1000, CurY = -1000, CurWas;
+void DisplayCursorImage(const UBYTE *pix, const UBYTE *msk, int hx, int hy)
+{
+    memcpy(CurPix, pix, 256); memcpy(CurMask, msk, 256);
+    CurHX = hx; CurHY = hy; CurNew = 1;
+}
+static void CurPaint(int x0, int y0, int put)
+{
+    int y, x;
+    for (y = 0; y < 16; y++) {
+        int yy = y0 + y;
+        if (yy < 0 || yy >= SCRH) continue;
+        for (x = 0; x < 16; x++) {
+            int xx = x0 + x, i = y * 16 + x;
+            if (xx < 0 || xx >= SCRW || !CurMask[i]) continue;
+            if (put) { CurUnder[i] = Screen[yy * SCRW + xx]; Screen[yy * SCRW + xx] = CurPix[i]; }
+            else Screen[yy * SCRW + xx] = CurUnder[i];
+        }
+    }
+}
+
+/* debug (with SHOTS): read the display's planes back and compare them with the shadow (what we think is
+ * shown) and with the Mac screen; logs the box of each kind of difference. The cursor is left out. */
+void DisplayCheck(void)
+{
+    struct BitMap *bm;
+    int x, y, n1 = 0, n2 = 0, l1 = SCRW, t1 = SCRH, r1 = -1, b1 = -1, l2 = SCRW, t2 = SCRH, r2 = -1, b2 = -1;
+    if (!Scr || !Screen || !Shadow || !UseC2P) return;
+    bm = Scr->RastPort.BitMap;
+    for (y = 0; y < SCRH; y++) {
+        ULONG off = (Top + y) * bm->BytesPerRow;
+        for (x = 0; x < SCRW; x++) {
+            int k, v = 0, i = y * SCRW + x;
+            UBYTE m = 0x80 >> (x & 7);
+            if (x >= CurX && x < CurX + 16 && y >= CurY && y < CurY + 16) continue;
+            for (k = 0; k < 8; k++) if (bm->Planes[k][off + (x >> 3)] & m) v |= 1 << k;
+            if (v != Shadow[i]) { n1++; if (x < l1) l1 = x; if (x > r1) r1 = x; if (y < t1) t1 = y; if (y > b1) b1 = y; }
+            if (Shadow[i] != Screen[i]) { n2++; if (x < l2) l2 = x; if (x > r2) r2 = x; if (y < t2) t2 = y; if (y > b2) b2 = y; }
+        }
+    }
+    if (n1) Log("displaycheck: display != shadow at %d pixels, box (%d,%d)-(%d,%d)\n", n1, l1, t1, r1, b1);
+    if (n2) Log("displaycheck: shadow != Mac screen at %d pixels, box (%d,%d)-(%d,%d)\n", n2, l2, t2, r2, b2);
+    if (!n1 && !n2) Log("displaycheck: all equal\n");
+}
+
+/* debug (ENV:ExecintoshBoxCheck): for 5 s after each mouse press, after every refresh, compare the
+ * display with the Mac screen in the area round the mouse and in a ring outside it; log the frames where
+ * they differ (the "box round the pointer") */
+static int PlaneAt(struct BitMap *bm, int x, int y)
+{
+    ULONG off = (Top + y) * bm->BytesPerRow + (x >> 3);
+    UBYTE m = 0x80 >> (x & 7);
+    int k, v = 0;
+    for (k = 0; k < 8; k++) if (bm->Planes[k][off] & m) v |= 1 << k;
+    return v;
+}
+static void BoxCheck(void)
+{
+    static int on = -1, wasdown;
+    static ULONG until;
+    extern int InputButton(void);
+    int down, x, y, in = 0, out = 0;
+    WORD mx, my;
+    struct BitMap *bm;
+    if (on < 0) { char v[4]; on =GetVar((STRPTR)"ExecintoshBoxCheck", (STRPTR)v, sizeof v, 0) >= 0; if (on) Log("boxcheck on\n"); }
+    if (!on || !UseC2P) return;
+    down = InputButton();
+    if (down && !wasdown) until = RL(LM_Ticks) + 300;
+    wasdown = down;
+    if ((LONG)(RL(LM_Ticks) - until) > 0) return;
+    bm = Scr->RastPort.BitMap;
+    mx = SW(LM_Mouse + 2); my = SW(LM_Mouse);
+    for (y = my - 80; y < my + 96; y += 2) {
+        if (y < 0 || y >= SCRH) continue;
+        for (x = mx - 80; x < mx + 96; x += 2) {
+            int inner;
+            if (x < 0 || x >= SCRW) continue;
+            if (x >= CurX && x < CurX + 16 && y >= CurY && y < CurY + 16) continue;
+            inner = x >= mx - 32 && x < mx + 48 && y >= my - 32 && y < my + 48;
+            if (PlaneAt(bm, x, y) != Screen[y * SCRW + x]) { if (inner) in++; else out++; }
+        }
+    }
+    if (in || out) Log("boxcheck t=%ld mouse %d,%d: display != Mac screen at %d inside, %d outside (Direct %d)\n", RL(LM_Ticks), mx, my, in, out, Direct);
+}
+
+/* the pointer moved: only the pixels under its old and new masks go to the display (from the Mac screen,
+ * which holds the pointer at its new place just now); the rest of their 32-pixel blocks is written as the
+ * display already shows it (the shadow). Converting the whole blocks from the Mac screen showed a small
+ * box of the new picture round the pointer while a new screen was still going up band by band. */
+static UBYTE ShownMask[256];
+static void CurBlocks(int x0, int y0, const UBYTE *mask)
+{
+    static ULONG tmp[(16 + 64) / 4];
+    struct BitMap *bm = Scr->RastPort.BitMap;
+    int y, x, l = x0 < 0 ? 0 : x0 & ~31, r = (x0 + 16 + 31) & ~31, w;
+    if (r > SCRW) r = SCRW;
+    if (r <= l) return;
+    w = r - l;
+    for (y = 0; y < 16; y++) {
+        int yy = y0 + y;
+        UBYTE *t = (UBYTE *)tmp;
+        if (yy < 0 || yy >= SCRH) continue;
+        memcpy(t, Shadow + yy * SCRW + l, w);
+        for (x = 0; x < 16; x++) {
+            int xx = x0 + x;
+            if (xx >= l && xx < r && mask[y * 16 + x]) t[xx - l] = Screen[yy * SCRW + xx];
+        }
+        C2PRow(tmp, (ULONG *)(Shadow + yy * SCRW + l), (Top + yy) * bm->BytesPerRow + (l >> 3), (UBYTE **)bm->Planes, w >> 5);
+    }
+}
+
+static void DisplayRefresh2(int force);
+void DisplayRefresh(int force)
+{
+    int cvis, cx, cy;
+    InputPoll();
+    if (!Scr || !Screen || !Shadow) return;
+    {   /* the cursor goes in first: every conversion below shows it */
+        WORD mx = SW(LM_Mouse + 2), my = SW(LM_Mouse);
+        if (CTSeed != LastSeed) CursorRemap();      /* (the screen's colours change below) */
+        cvis = CursorVisible();
+        cx = mx - CurHX; cy = my - CurHY;
+        if (cvis) CurPaint(cx, cy, 1);
+        if (cvis != CurWas || cx != CurX || cy != CurY || CurNew) {
+            if (UseC2P) {
+                if (CurWas) CurBlocks(CurX, CurY, ShownMask);   /* where it was: the program's pixels again */
+                if (cvis) { CurBlocks(cx, cy, CurMask); memcpy(ShownMask, CurMask, 256); }
+            } else {
+                if (CurWas) Convert(CurX, CurY, CurX + 16, CurY + 16);
+                if (cvis) Convert(cx, cy, cx + 16, cy + 16);
+            }
+            CurX = cx; CurY = cy; CurWas = cvis; CurNew = 0;
+        }
+    }
+    DisplayRefresh2(force);
+    if (cvis) CurPaint(cx, cy, 0);
+    BoxCheck();
+}
+static void DisplayRefresh2(int force)
+{
+    int dirty, small, l, t, r, b;
+    unsigned long long t0;
+    t0 = ProfOn ? ProfNow() : 0;
+    if (ProfOn) { StCalls++; if (StLast && t0 - StLast > StGapMax) StGapMax = t0 - StLast; StLast = t0; }
+    if (CTSeed != LastSeed) {   /* only the colours that changed (palette animation changes a few at a time) */
+        extern int ClutLo, ClutHi;
+        int i, lo = ClutLo, hi = ClutHi, n;
+        LastSeed = CTSeed;
+        ClutLo = 256; ClutHi = -1;
+        if (lo < 0 || hi > 255 || hi < lo) { lo = 0; hi = 255; }
+        n = hi - lo + 1;
+        Pal[0] = ((ULONG)n << 16) | lo;
+        for (i = 0; i < n; i++) {
+            UWORD c[3];
+            QDGetClut(lo + i, c);
+            Pal[1 + i * 3] = (ULONG)c[0] << 16 | c[0];
+            Pal[2 + i * 3] = (ULONG)c[1] << 16 | c[1];
+            Pal[3 + i * 3] = (ULONG)c[2] << 16 | c[2];
+        }
+        Pal[1 + n * 3] = 0;
+        LoadRGB32(&Scr->ViewPort, Pal);
+    }
+    l = DL; t = DT; r = DR; b = DB;
+    dirty = r > l && b > t;
+    small = dirty && (r - l) * (b - t) <= SMALL_AREA;
+    if (force || small || ++Frame >= BigWait) {
+        Frame = 0;
+        if (dirty) {
+            Refreshes++;
+            if (small) RefSmall++; else RefBig++;
+            DL = SCRW; DT = SCRH; DR = 0; DB = 0;
+            if (small) Convert(l, t, r, b);
+            else {   /* a big change: the next one waits twice as long as this took (2 to DISP_EVERY VBlanks) */
+                unsigned long long c0 = ProfNow();
+                Convert(l, t, r, b);
+                BigWait = 1 + (int)((ProfNow() - c0) * 2 / VBL_TICKS);   /* under half a VBlank: every VBlank */
+                if (BigWait > DISP_EVERY) BigWait = DISP_EVERY;
+            }
+            dirty = 0;
+        }
+    }
+    {   /* direct writes: the band (skipped while a marked change is still pending over it). Once a band
+         * finds a change, the sweep goes on over the rest of the screen in the same VBlank (up to half a
+         * VBlank of work), so a whole new picture, a highlighted button or a box goes up at once instead
+         * of growing band by band over 20 VBlanks (Settlers II draws everything directly) */
+        int scanned = 0, found = 0;
+        static int Behind, Since;   /* a pass was cut off and the sweep has not been all round since */
+        unsigned long long s0 = Direct ? ProfNow() : 0;
+        if (Direct && !Behind) {
+            /* the area around the mouse first, where a program-drawn cursor is: a change there (a
+             * clicked or highlighted button) starts the full sweep too, so the rest of the button does
+             * not wait for the band to come round. Not while the sweep is behind the program: then the
+             * area round the pointer was ahead of the rest of a new picture and showed as a box in the
+             * old one (in every game); it waits its turn in the bands instead */
+            WORD mx = SW(LM_Mouse + 2), my = SW(LM_Mouse);
+            int nb, ch = Changed(mx - 32, my - 32, mx + 48, my + 48, &nb);
+            if (ch * 2 > nb) {          /* most of it changed: a new picture, not a button - it goes up in
+                                         * band order with the rest, from just above the mouse */
+                Behind = 1; Since = 0;
+                Band = my < 64 ? 0 : my >= SCRH ? 0 : ((my - 64) / 96) * 96;
+            } else if (ch && Convert(mx - 32, my - 32, mx + 48, my + 48)) {   /* and the sweep starts just above the mouse */
+                RefDirect++; found = 1;
+                /* once per pass over the screen: a cursor that animates (the hourglass) changes here every
+                 * VBlank, and jumping back each time left the rest of the screen without updates */
+                if (JumpWait <= 0) { Band = my < 64 ? 0 : my >= SCRH ? 0 : ((my - 64) / 96) * 96; JumpWait = SCRH; }
+            }
+            if (LastMX != mx || LastMY != my) Convert(LastMX - 32, LastMY - 32, LastMX + 48, LastMY + 48);
+            LastMX = mx; LastMY = my;
+        }
+        if (Direct) Direct--;
+        do {
+            int rows = Direct ? BAND_FAST : BAND_SLOW, bt = Band, bb = Band + rows;   /* multiples of 8 */
+            if (bb > SCRH) bb = SCRH;
+            if (!dirty || bb <= DT || bt >= DB) {
+                if (SweepBand(bt, bb)) {
+                    if (!Direct) { Log("display: the program writes the screen directly\n"); s0 = ProfNow(); }
+                    Direct = DIRECT_VBL; RefDirect++; found = 1;
+                }
+            }
+            Band = bb >= SCRH ? 0 : bb;
+            scanned += bb - bt; JumpWait -= bb - bt;
+        } while (found && scanned < SCRH && ProfNow() - s0 < VBL_TICKS / 2);
+        if (found && scanned < SCRH) { Behind = 1; Since = 0; }
+        else if (Behind && (Since += scanned) >= SCRH) Behind = 0;
+        if (found) { if (scanned < SCRH) StCuts++; else StFull++; }
+        {   /* and 8 rows compared exactly, going round in 60 VBlanks: what the sampling misses */
+            static int Exact;
+            if (Convert(0, Exact, SCRW, Exact + 8)) { if (!Direct) Log("display: the program writes the screen directly\n"); Direct = DIRECT_VBL; RefDirect++; }
+            Exact = Exact + 8 >= SCRH ? 0 : Exact + 8;
+        }
+    }
+    if (ProfOn) Prof[PR_WCP] += ProfNow() - t0;
+}
+
+/* drawing into the screen buffer marks the area for the next refresh (screen coordinates) */
+void ScreenDirty(int l, int t, int r, int b)
+{
+    if (l < 0) l = 0;
+    if (t < 0) t = 0;
+    if (r > SCRW) r = SCRW;
+    if (b > SCRH) b = SCRH;
+    if (r <= l || b <= t) return;
+    if (l < DL) DL = l;
+    if (t < DT) DT = t;
+    if (r > DR) DR = r;
+    if (b > DB) DB = b;
+}
+
+void DisplayClose(void)
+{
+    if (ProfOn && Refreshes) Log("display: %lu marked refreshes (%lu small, %lu big), %lu direct-write updates\n", Refreshes, RefSmall, RefBig, RefDirect);
+    if (ProfOn) Log("display: %lu refresh calls (longest gap %lu ms); sweeps with changes: %lu complete, %lu cut by the time budget; WriteChunkyPixels %lu calls, %lu KB in %lu ms\n", StCalls, (ULONG)(StGapMax * 1000 / 709379), StFull, StCuts, StWcp, StWcpKB, (ULONG)(StWcpT * 1000 / 709379));
+    InputClose();
+    if (Scr) CloseScreen(Scr);
+    Scr = 0;
+    if (Shadow) FreeVec(Shadow);
+    Shadow = 0;
+    if (GfxBase) CloseLibrary((struct Library *)GfxBase);
+    if (IntuitionBase) CloseLibrary((struct Library *)IntuitionBase);
+    GfxBase = 0; IntuitionBase = 0;
+}

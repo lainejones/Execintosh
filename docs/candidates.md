@@ -1,0 +1,74 @@
+# 68k candidates from the Mac game collection
+
+Scanned 2026-11-22 with `tools/cpuscan.py` (and `tools/cpuscan2.py` for disk images packed in
+archives). The collection is "MacPPC-Mac68k-software-collection/DownloadFTPMACSoft/Mac OS Games"
+on the NAS: 811 files, 13 GB. Each archive was unpacked with unar and each disk image read with
+MacBrowse. Every application's resource fork was then classified:
+
+* **68k**: CODE resources only.
+* **fat**: CODE and a `cfrg`. It has 68k code, and Execintosh runs that part.
+* **ppc**: a `cfrg` and no CODE. This is PowerPC only and is out of reach.
+
+The scan found 1217 68k applications, 91 fat ones and 73 PowerPC-only ones. The full list is in
+`ref/mac-collection-cpu.tsv`, with one line per application: folder, file, application, class
+and the number of CODE resources.
+
+"Fits" says how close a game is to what already runs. Warcraft I and II, The Settlers II and
+SimCity 2000 are 2D games on QuickDraw and the Window/Dialog/Sound Managers, with some direct
+screen drawing. The more a game looks like them, the less is missing.
+
+## Popular and closest to what runs (2D strategy and simulation)
+
+| Game | Folder | CPU | Fits |
+|---|---|---|---|
+| Civilization | Civilization | 68k (20 CODE) | MicroProse 2D, menus and windows: close to SimCity |
+| Colonization | Colonization | fat (34) | same family as Civilization |
+| Railroad Tycoon | Railroad Tycoon | 68k (39) | MicroProse 2D |
+| Pirates! | Pirates | 68k (8) | MicroProse 2D |
+| Caesar II | Caesar | fat (4) | Impressions city builder |
+| Warlords | WarLords, Classic Games Collection | 68k (46) | turn-based strategy |
+| SimCity 2000 (the original, not the SE) | Maxis_ | 68k (16) | the same engine as SimCity 2000 SE |
+| SimAnt, SimEarth, SimLife, SimFarm | Maxis_ | 68k (13-41) | Maxis, the same kind of program as SimCity |
+| Theme Park | Maxis_ (MacThemePark) | 68k (19) | Bullfrog sim, 256 colours |
+| SimTower | Maxis_ | fat (16) | Maxis |
+| Lemmings, Oh No! More Lemmings, Holiday Lemmings | Lemmings | 68k (5) | small 2D, good first try |
+| Prince of Persia 1 and 2 | Prince Of Persia | 68k (5, 24) | 2D |
+| The Incredible Machine | Incredible Machine | 68k (15) | 2D |
+| Monopoly, Risk, Shanghai II, Tetris | (their folders) | 68k | simple 2D |
+
+## Popular adventures (68k; some are only in installer archives)
+
+| Game | Folder | CPU | Notes |
+|---|---|---|---|
+| The Secret of Monkey Island | Monkey Island | 68k (8) | SCUMM |
+| Day of the Tentacle, Sam & Max | (their folders) | installer, 68k (12) | The game is inside a VISE installer. It has to be installed on a Mac first (Basilisk). |
+| King's Quest VI, Space Quest, Leisure Suit Larry 1-6 | (their folders) | 68k (8-39) | Sierra |
+| Out of This World | Out Of This World | 68k (7) | 2D, draws directly |
+| Might and Magic | Might And Magic | 68k (35) | |
+
+## Popular action games (68k or fat, but fast drawing straight to the screen)
+
+These are the hardest: they push pixels directly every frame and some need sound tricks. They are
+68k-capable, though.
+
+| Game | Folder | CPU |
+|---|---|---|
+| Doom, Ultimate Doom, Doom II | Doom | fat (9) |
+| Marathon, Marathon 2, Marathon Infinity | Marathon | fat (25-30) |
+| Hexen | Hexen | fat (12) |
+| Dark Forces Special Edition | Dark Forces (image in archive) | fat (2) |
+| Abuse | Abuse | fat (13) |
+| Dark Castle, Shufflepuck Café, Maelstrom, Glider | (their folders) | 68k |
+| Falcon, Flight Simulator, Red Baron, Spectre | (their folders) | 68k |
+
+## Not possible (PowerPC only, or nothing found)
+
+* **PowerPC only:** Age of Empires (I and II), MDK, Oni, Tomb Raider II, Duke Nukem 3D,
+  Descent, Heretic, Carmageddon, Command & Conquer (only its demo is 68k), Starcraft,
+  MechWarrior 2 (the shell is PowerPC), Quake.
+* **Unreal, Unreal Tournament and Titanic:** nothing that runs was found. Unreal is PowerPC era
+  anyway.
+* **System Shock, Comanche and Terminal Velocity:** these are `.img` images that MacBrowse cannot
+  read (probably compressed Disk Copy 6 images). Their CPU is unknown.
+* **Settlers II and Titanic `.toast`:** not HFS. The Settlers II that runs comes from another
+  image.
