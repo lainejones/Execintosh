@@ -23,12 +23,13 @@
 #include <proto/icon.h>
 #include <workbench/startup.h>
 #include <workbench/workbench.h>
+#include <workbench/icon.h>
 #include <string.h>
 #include <stdio.h>
 #include "mac.h"
 
 extern struct ExecBase *SysBase;
-static const char Version[] __attribute__((used)) = "$VER: Execintosh 0.6 (24.11.2026)";
+static const char Version[] __attribute__((used)) = "$VER: Execintosh 0.7 (30.11.2026)";
 
 ULONG MacA5, MacStackLo, MacStackHi;
 ULONG PollLo, PollHi;           /* the running stack, for the VBlank poll (entry.s, thread.c) */
@@ -68,6 +69,7 @@ unsigned long long ProfNow(void);
 void TrapProfReport(ULONG efreq);
 
 void TraceStart(void);
+int ScrW = 640, ScrH = 480;            /* the Mac screen (mac.h) */
 static int Exiting;
 void QDDumpScreen(const char *path);
 void QDCleanup(void);
@@ -109,6 +111,16 @@ void MacExit(int code)
     MacExitAsm(code);
 }
 
+/* SCRIPT "shot": a screenshot now, named by the Mac's TickCount in seconds */
+void ScriptShot(void)
+{
+    char path[300], name[16];
+    sprintf(name, "shot%03ld", (long)(RL(LM_Ticks) / 60));
+    strcpy(path, AppDir);
+    AddPart(path, name, sizeof path);
+    QDDumpScreen(path);
+}
+
 void TimeCheck(void)
 {
     ULONG t = Ticks();
@@ -126,7 +138,8 @@ void TimeCheck(void)
     }
     if (TraceAt && t >= TraceAt) { TraceAt = 0; TraceStart(); }
     if (ExitTicks && t >= ExitTicks) {
-        Log("TIME is up (%ld s)\n", ExitTicks / 60);
+        Log("TIME is up (%ld s; Mac TickCount %ld s)\n", ExitTicks / 60, (long)(RL(LM_Ticks) / 60));
+        { extern void DumpMenus(void); DumpMenus(); }
         MacExit(0);
     }
 }
@@ -186,7 +199,7 @@ static void SetupLowMem(void)
     WW(LM_MBarHeight, 20);
     WW(LM_SysFontFam, 0);
     WW(LM_SysFontSiz, 12);
-    WW(LM_ApFontID, 1);
+    WW(LM_ApFontID, 3);                     /* the application font: Geneva */
     WL(LM_DoubleTime, 30);
     WL(LM_CaretTime, 32);
     WB(LM_KbdType, 2);
@@ -240,6 +253,30 @@ static int SetIcon(const char *cd, LONG *heap)
     }
     tt[n] = 0;
     dob->do_ToolTypes = tt;
+    {   /* the Mac program's own icon (appicon.c) instead of Execintosh's: a 4-colour planar image,
+         * and with icon.library 44+ (OS 3.5) the colour image with its own palette */
+        extern int AppIcon(const char *, const char *, UBYTE *, UBYTE *, UBYTE *);
+        static UBYTE pix[1024], pal[768], planes[256];
+        static struct Image img;
+        int nc = AppIcon(AppDir, AppName, pix, pal, planes);
+        if (nc) {
+            img.LeftEdge = img.TopEdge = 0; img.Width = img.Height = 32; img.Depth = 2;
+            img.ImageData = (UWORD *)planes; img.PlanePick = 3; img.PlaneOnOff = 0; img.NextImage = 0;
+            dob->do_Gadget.GadgetRender = &img;
+            dob->do_Gadget.SelectRender = 0;
+            dob->do_Gadget.Flags = (dob->do_Gadget.Flags & ~GFLG_GADGHIGHBITS) | GFLG_GADGHCOMP | GFLG_GADGIMAGE;
+            dob->do_Gadget.Width = 32; dob->do_Gadget.Height = 32;
+            if (IconBase->lib_Version >= 44) {
+                struct TagItem t[] = {
+                    {ICONCTRLA_SetWidth, 32}, {ICONCTRLA_SetHeight, 32},
+                    {ICONCTRLA_SetPaletteSize1, nc}, {ICONCTRLA_SetPalette1, (ULONG)pal},
+                    {ICONCTRLA_SetTransparentColor1, 0}, {ICONCTRLA_SetImageData1, (ULONG)pix},
+                    {ICONCTRLA_SetPaletteSize2, 0}, {ICONCTRLA_SetPalette2, 0},
+                    {ICONCTRLA_SetImageData2, 0}, {TAG_DONE, 0}};
+                IconControlA(dob, t);
+            }
+        }
+    }
     if (PutDiskObject((STRPTR)p, dob)) rc = 0;
     dob->do_ToolTypes = old;
     FreeDiskObject(dob);
@@ -276,7 +313,7 @@ static int SetIcon(const char *cd, LONG *heap)
 }
 int main(void)
 {
-    static LONG args[19];
+    static LONG args[21];
     struct RDArgs *rda;
     ULONG heap = 16 * 1024, above, below, jtsize, jtoff, code0;
     MacHandle h0;
@@ -284,14 +321,14 @@ int main(void)
     LONG rc = 20;
 
     {   /* parse the command line from GetArgStr(): libnix's startup has already read Input() */
-        static char line[512];
+        static char line[2048];
         struct RDArgs *src = AllocDosObject(DOS_RDARGS, 0);
         STRPTR a = GetArgStr();
         int n;
         static char tt[512];
         if (_WBenchMsg) {               /* Workbench: Execintosh's own tool types make the argument line */
-            static const char *keys[] = { "DIR", "HEAP", "PEER", "NETPORT", "LOG", "TIME", "SCRIPT", "SHOTS", "TRACEAT", "APP", "CD", "CUE", 0 };
-            static const char *sw[] = { "TRACE", "STRICT", "PROF", 0 };
+            static const char *keys[] = { "DIR", "HEAP", "PEER", "NETPORT", "LOG", "TIME", "SCRIPT", "SHOTS", "TRACEAT", "APP", "CD", "CUE", "SIZE", 0 };
+            static const char *sw[] = { "TRACE", "STRICT", "PROF", "WINDOW", 0 };
             struct Library *IconBase = OpenLibrary("icon.library", 36);
             struct WBArg *wa = _WBenchMsg->sm_ArgList;
             FromWB = 1;
@@ -316,7 +353,7 @@ int main(void)
             a = (STRPTR)tt;
         }
         n = a ? strlen(a) : 0;
-        if (n > 510) n = 510;
+        if (n > (int)sizeof line - 2) n = sizeof line - 2;
         memcpy(line, a ? (char *)a : "", n);
         if (!n || line[n - 1] != '\n') line[n++] = '\n';
         line[n] = 0;
@@ -324,7 +361,7 @@ int main(void)
         src->RDA_Source.CS_Buffer = line;
         src->RDA_Source.CS_Length = n;
         src->RDA_Source.CS_CurChr = 0;
-        rda = ReadArgs("DIR,HEAP/K/N,TRACE/S,TIME/K/N,STRICT/S,LOG/K,SCRIPT/K,SHOTS/K/N,TRACEAT/K/N,PROF/S,PEER/K,NETPORT/K/N,APP/K,CD/K,CUE/K,SETICON/S,DRAWERNAME/S,LAUNCHER/S,GAMENAME/S", args, src);
+        rda = ReadArgs("DIR,HEAP/K/N,TRACE/S,TIME/K/N,STRICT/S,LOG/K,SCRIPT/K,SHOTS/K/N,TRACEAT/K/N,PROF/S,PEER/K,NETPORT/K/N,APP/K,CD/K,CUE/K,SETICON/S,DRAWERNAME/S,LAUNCHER/S,GAMENAME/S,WINDOW/S,SIZE/K", args, src);
         if (!rda) {
             char m[200];
             Fault(IoErr(), (STRPTR)"Execintosh", (STRPTR)m, sizeof m);
@@ -447,6 +484,21 @@ int main(void)
     if (args[8]) TraceAt = *(LONG *)args[8] * 60;
     ProfOn = args[9] != 0;
     { extern void NetSetup(const char *, LONG); NetSetup((char *)args[10], args[11] ? *(LONG *)args[11] : 0); }
+    {   /* WINDOW: the Mac screen in a Workbench window, 640x480; SIZE=WxH: another size there;
+         * SIZE=MAX: as big as the Workbench screen allows. (Read here, before FreeArgs: SIZE's string
+         * lives in the RDArgs buffer, and read after it, SIZE=MAX was lost now and then - a 640x480 window.) */
+        extern int WindowMode, WantW, WantH;
+        WindowMode = args[19] != 0;
+        if (args[20]) {
+            const char *z = (const char *)args[20];
+            int w = 0, h = 0;
+            if (*z == 'm' || *z == 'M' || *z == 'f' || *z == 'F') { w = -1; h = -1; z = ""; }     /* MAX (or FULL) */
+            while (*z >= '0' && *z <= '9') w = w * 10 + (*z++ - '0');
+            if (*z == 'x' || *z == 'X') z++;
+            while (*z >= '0' && *z <= '9') h = h * 10 + (*z++ - '0');
+            WantW = w; WantH = h;
+        }
+    }
     FreeArgs(rda); FreeDosObject(DOS_RDARGS, rda);   /* (our own RDArgs: FreeArgs leaves it) */
 
     if (!CheckMachine()) return 20;
@@ -459,8 +511,8 @@ int main(void)
     if (!SavedLow) goto out;
     CopyMem((APTR)0, SavedLow, LM_END);     /* (put back at exit) */
 
+    SetupLowMem();                          /* first: it clears low memory, MemInit sets the zone globals */
     if (!MemInit(heap * 1024)) { Say("Not enough memory for the Mac heap (HEAP= in KB, default 16384)."); goto out_low; }
-    SetupLowMem();
     TrapInit();
     { extern void WatchdogStart(void); WatchdogStart(); }
     MemInstallTraps();

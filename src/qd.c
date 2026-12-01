@@ -16,8 +16,6 @@
 #include "mac.h"
 #include "rgn.h"
 
-#define SCRW 640
-#define SCRH 480
 
 UBYTE *Screen;                      /* frame buffer, SCRW x SCRH */
 ULONG MainGD;                       /* GDHandle */
@@ -26,6 +24,7 @@ static ULONG MainCT;                /* CTabHandle */
 static ULONG CurGD;
 static ULONG QDGlobals;             /* address of thePort in the A5 world */
 ULONG CTSeed = 100;
+static int ITabDirty = 1;               /* the device inverse table needs building (ITabCheck) */
 int ClutLo = 0, ClutHi = 255;        /* device colours changed since the display last loaded them (display.c) */
 static int MapFlush;                /* DisposeGWorld: forget the CopyBits colour-map cache */
 
@@ -83,9 +82,13 @@ static ULONG DevCT(void) { return DEREF(MainCT); }
 UBYTE ClutAnimated[256];
 static ULONG DevCT(void);
 /* nearest entry of colour table ct (a ColorTable, not a handle) */
+extern ULONG CTSeed;
+static struct CtC { ULONG key; UBYTE idx; } CtCache[2048];
+static ULONG CtCacheSeed, CtCacheGen, CtAnimGen;       /* CtAnimGen: the animated-entry flags changed */
 int CtIdx(ULONG ct, UWORD r, UWORD g, UWORD b)
 {
     int i, best = 0, n = RW(ct + 6) + 1, dev = ct == DevCT();
+    struct CtC *ch = 0;
     LONG bd = 0x7FFFFFFF;
     if (n > 256) n = 256;
     /* like the Palette Manager: black is 255 and white is 0 when those entries still hold them */
@@ -93,6 +96,16 @@ int CtIdx(ULONG ct, UWORD r, UWORD g, UWORD b)
         return 255;
     if ((r & g & b) >= 0xFF00 && RW(ct + 10) >= 0xFF00 && RW(ct + 12) >= 0xFF00 && RW(ct + 14) >= 0xFF00)
         return 0;
+    if (dev) {
+        /* the screen's table: answers are remembered until its colours change. A picture with a
+         * 256-entry colour table asks 256 times, and Word 5.1 draws 42 such pictures for one new
+         * document - 65000 comparisons each, 0.2 s a picture on a 68060 */
+        ULONG key = ((ULONG)(r >> 8) << 16) | ((ULONG)(g >> 8) << 8) | (b >> 8);
+        if (CtCacheSeed != CTSeed || CtCacheGen != CtAnimGen) { memset(CtCache, 0, sizeof CtCache); CtCacheSeed = CTSeed; CtCacheGen = CtAnimGen; }
+        ch = &CtCache[(key * 2654435761UL) >> 21];
+        if (ch->key == (key | 0x80000000UL)) return ch->idx;
+        ch->key = key | 0x80000000UL;
+    }
     for (i = 0; i < n; i++) {
         ULONG e = ct + 8 + i * 8;
         LONG dr, dg, db, d;
@@ -101,6 +114,7 @@ int CtIdx(ULONG ct, UWORD r, UWORD g, UWORD b)
         d = dr * dr * 3 + dg * dg * 4 + db * db * 2;
         if (d < bd) { bd = d; best = i; if (!d) break; }
     }
+    if (ch) ch->idx = best;
     return best;
 }
 /* nearest index in the main device's colour table */
@@ -260,9 +274,87 @@ static int ClipSpans(const Clip *c, WORD y, WORD l, WORD r, WORD *out)
 }
 static void ClipFree(Clip *c) { if (c->complex) RgnFree(&c->rg); }
 
+/* a window's visible picture (its visRgn, not its clipRgn), kept by local position: MoveWindow carries
+ * it to the new place as the Mac does. Without it, a moved dialog of Photoshop 4.0 kept what was on the
+ * screen there - Photoshop redraws only some of its items on the update. */
+void ScreenDirty(int l, int t, int r, int b);
+typedef struct { R4 r; LONG w; UBYTE *pix, *ok; } VisSave;
+static int VisClip(ULONG port, Clip *cl, R4 *k)
+{
+    static ULONG wide;
+    ULONG clip = RL(port + 28);
+    k->t = SW(port + 16); k->l = SW(port + 18); k->b = SW(port + 20); k->r = SW(port + 22);
+    if (k->b <= k->t || k->r <= k->l || (LONG)(k->b - k->t) * (k->r - k->l) > (LONG)SCRW * SCRH) return 0;
+    if (!wide && (wide = NewRgnH())) RgnSet(wide, -32767, -32767, 32767, 32767);
+    if (wide) WL(port + 28, wide);
+    ClipMake(cl, port, k, 0);
+    WL(port + 28, clip);
+    return 1;
+}
+void *QDVisSave(ULONG port)
+{
+    Bits b;
+    Clip cl;
+    R4 k;
+    VisSave *v;
+    WORD sp[2 * MAXX];
+    int y, si, ns;
+    if (!port || !RL(port + 2)) return 0;
+    BitsOf(port + 2, &b);
+    if (b.depth != 8 || b.base != Screen || !VisClip(port, &cl, &k)) return 0;
+    v = AllocVec(sizeof *v + 2 * (LONG)(k.b - k.t) * (k.r - k.l), MEMF_ANY | MEMF_CLEAR);
+    if (!v) { ClipFree(&cl); return 0; }
+    v->r = k; v->w = k.r - k.l;
+    v->pix = (UBYTE *)(v + 1); v->ok = v->pix + (LONG)(k.b - k.t) * v->w;
+    for (y = k.t; y < k.b; y++)
+        for (ns = ClipSpans(&cl, y, k.l, k.r, sp), si = 0; si < ns; si += 2) {
+            LONG o = (LONG)(y - k.t) * v->w + (sp[si] - k.l);
+            memcpy(v->pix + o, b.base + (LONG)(y - b.top) * b.rb + (sp[si] - b.left), sp[si + 1] - sp[si]);
+            memset(v->ok + o, 1, sp[si + 1] - sp[si]);
+        }
+    ClipFree(&cl);
+    return v;
+}
+void QDVisRestore(ULONG port, void *vp)
+{
+    VisSave *v = vp;
+    Bits b;
+    Clip cl;
+    R4 k;
+    WORD sp[2 * MAXX];
+    int y, x, si, ns;
+    if (!v) return;
+    BitsOf(port + 2, &b);
+    if (b.depth == 8 && b.base == Screen && VisClip(port, &cl, &k)) {
+        if (k.t < v->r.t) k.t = v->r.t;
+        if (k.l < v->r.l) k.l = v->r.l;
+        if (k.b > v->r.b) k.b = v->r.b;
+        if (k.r > v->r.r) k.r = v->r.r;
+        for (y = k.t; y < k.b; y++)
+            for (ns = ClipSpans(&cl, y, k.l, k.r, sp), si = 0; si < ns; si += 2)
+                for (x = sp[si]; x < sp[si + 1]; x++) {
+                    LONG o = (LONG)(y - v->r.t) * v->w + (x - v->r.l);
+                    if (v->ok[o]) b.base[(LONG)(y - b.top) * b.rb + (x - b.left)] = v->pix[o];
+                }
+        ClipFree(&cl);
+        if (k.b > k.t && k.r > k.l) ScreenDirty(k.l - b.left, k.t - b.top, k.r - b.left, k.b - b.top);
+    }
+    FreeVec(v);
+}
+
 void ScreenDirty(int l, int t, int r, int b);
 static int PortFg(ULONG port) { return IsCPort(port) ? (RL(port + 80) & 0xFF) : OldColorIdx(RL(port + 80)); }
 static int PortBk(ULONG port) { return IsCPort(port) ? (RL(port + 84) & 0xFF) : OldColorIdx(RL(port + 84)); }
+/* a port's colours in a 1-bit bitmap: 1 = black (the nearer of black and white, as the Mac's 1-bit
+ * inverse table gives). By the colour, not the index: a program's own colour table need not have
+ * white at 0 (Railroad Tycoon's world screen came out in the window colour instead of black) */
+static int Bit1(ULONG port, int bk)
+{
+    ULONG c;
+    if (!IsCPort(port)) return RL(port + (bk ? 84 : 80)) != 30;         /* whiteColor */
+    c = port + (bk ? 42 : 36);
+    return (ULONG)RW(c) + RW(c + 2) + RW(c + 4) < 3 * 0x8000UL;
+}
 
 /* a pattern source: either 8 bytes of 1-bit pattern, or an 8-bit pixel pattern */
 typedef struct { const UBYTE *bits; UBYTE *pix; LONG prb; int w, h; } Pat;
@@ -273,12 +365,36 @@ static void PatFromPixPat(ULONG pph, Pat *p)
     p->bits = 0; p->pix = 0;
     if (RW(pp) == 1 && RL(pp + 2) && RL(pp + 6)) {
         ULONG pm = DEREF(RL(pp + 2));
-        if (RW(pm + 32) == 8) {
+        int depth = RW(pm + 32);
+        p->h = SW(pm + 10) - SW(pm + 6);
+        p->w = SW(pm + 12) - SW(pm + 8);
+        if (depth == 8 && DEREF(RL(pp + 6))) {
             p->pix = (UBYTE *)DEREF(RL(pp + 6));
             p->prb = RW(pm + 4) & 0x3FFF;
-            p->h = SW(pm + 10) - SW(pm + 6);
-            p->w = SW(pm + 12) - SW(pm + 8);
             if (p->w > 0 && p->h > 0) return;
+        } else if ((depth == 1 || depth == 2 || depth == 4) && p->w > 0 && p->h > 0 && p->w <= 64 && p->h <= 64
+                   && DEREF(RL(pp + 6))) {
+            /* a 1/2/4-bit pattern (Photoshop 4.0's dialog and palette backgrounds): expanded through its
+             * own colour table to screen indexes; two buffers, for a pen and a back pattern at once */
+            static UBYTE buf[2][64 * 64];
+            static int which;
+            UBYTE map[16], *o = buf[which ^= 1];
+            const UBYTE *src = (const UBYTE *)DEREF(RL(pp + 6));
+            ULONG ct = RL(pm + 42) ? DEREF(RL(pm + 42)) : 0;
+            LONG rb = RW(pm + 4) & 0x3FFF;
+            int i, x, y, n = 1 << depth, ppb = 8 / depth;
+            for (i = 0; i < n; i++) {
+                if (ct && i <= SW(ct + 6)) map[i] = Color2Idx(RW(ct + 10 + i * 8), RW(ct + 12 + i * 8), RW(ct + 14 + i * 8));
+                else map[i] = i == 0 ? Color2Idx(0xFFFF, 0xFFFF, 0xFFFF) : Color2Idx(0, 0, 0);
+            }
+            for (y = 0; y < p->h; y++)
+                for (x = 0; x < p->w; x++) {
+                    UBYTE b = src[y * rb + x / ppb];
+                    int sh = 8 - depth * (x % ppb + 1);
+                    o[y * p->w + x] = map[(b >> sh) & (n - 1)];
+                }
+            p->pix = o; p->prb = p->w;
+            return;
         }
         p->pix = 0;
     }
@@ -317,6 +433,8 @@ static void FillAreaMask2(ULONG port, R4 rc, const Pat *pat, int mode, ULONG mas
     if (!port) return;
     BitsOf(port + 2, &b);
     if (b.depth == 1) {                                 /* 1-bit bitmap (masks): set bit = black */
+        /* the colours count: Photoshop 4's Type Tool draws white text on black */
+        int fgb = Bit1(port, 0), bkb = Bit1(port, 1);
         ClipMake(&cl, port, &rc, mask);
         rc = cl.box;
         mode &= 0x3F;
@@ -331,10 +449,10 @@ static void FillAreaMask2(ULONG port, R4 rc, const Pat *pat, int mode, ULONG mas
                 else on = (pat->bits[(y - b.top) & 7] >> (7 - (px & 7))) & 1;
                 on ^= notp;
                 switch (mode) {
-                case 8: if (on) *d |= bit; else *d &= ~bit; break;
-                case 9: if (on) *d |= bit; break;
+                case 8: if (on ? fgb : bkb) *d |= bit; else *d &= ~bit; break;
+                case 9: if (on) { if (fgb) *d |= bit; else *d &= ~bit; } break;
                 case 10: if (on) *d ^= bit; break;
-                case 11: if (on) *d &= ~bit; break;
+                case 11: if (on) { if (bkb) *d |= bit; else *d &= ~bit; } break;
                 }
             }
         ClipFree(&cl);
@@ -394,6 +512,62 @@ static void FillR(R4 r, ULONG pat8)
 static int RgnRecording;
 static RgnB RecRgn;
 static void RecShape(R4 r, int ow, int oh);
+/* lines drawn while a region is open: their edges, filled even-odd at CloseRgn (as QuickDraw does,
+ * a line from v0 to v1 inverts everything to its right on rows v0..v1-1). Railroad Tycoon's WDEF 303
+ * outlines its windows' torn bottom edge this way. */
+static WORD *RecEdge;
+static int RecEdges, RecEdgeMax;
+static void RecLine(WORD v0, WORD h0, WORD v, WORD h)
+{
+    if (v0 == v) return;                    /* a horizontal line inverts nothing */
+    if (RecEdges == RecEdgeMax) {
+        int m = RecEdgeMax ? RecEdgeMax * 2 : 256;
+        WORD *n = AllocVec(m * 8, MEMF_ANY);
+        if (!n) return;
+        if (RecEdge) { memcpy(n, RecEdge, RecEdges * 8); FreeVec(RecEdge); }
+        RecEdge = n; RecEdgeMax = m;
+    }
+    RecEdge[RecEdges * 4] = v0; RecEdge[RecEdges * 4 + 1] = h0;
+    RecEdge[RecEdges * 4 + 2] = v; RecEdge[RecEdges * 4 + 3] = h;
+    RecEdges++;
+}
+static void RecLinesClose(void)
+{
+    WORD top = 32767, bot = -32768, y;
+    int i, k, a, b;
+    RgnB sh, row, out;
+    if (!RecEdges) return;
+    for (i = 0; i < RecEdges; i++) {
+        WORD v0 = RecEdge[i * 4], v1 = RecEdge[i * 4 + 2];
+        if (v0 < top) top = v0;
+        if (v1 < top) top = v1;
+        if (v0 > bot) bot = v0;
+        if (v1 > bot) bot = v1;
+    }
+    RgnFromRect(&sh, 0, 0, 0, 0);
+    for (y = top; y < bot; y++) {
+        LONG xs[64];
+        k = 0;
+        for (i = 0; i < RecEdges && k < 64; i++) {
+            LONG v0 = RecEdge[i * 4], h0 = RecEdge[i * 4 + 1], v1 = RecEdge[i * 4 + 2], h1 = RecEdge[i * 4 + 3];
+            if (v0 > v1) { LONG t = v0; v0 = v1; v1 = t; t = h0; h0 = h1; h1 = t; }
+            if (y < v0 || y >= v1) continue;
+            xs[k++] = h0 + (h1 - h0) * (y - v0) / (v1 - v0);
+        }
+        for (a = 1; a < k; a++) for (b = a; b > 0 && xs[b - 1] > xs[b]; b--) { LONG t = xs[b]; xs[b] = xs[b - 1]; xs[b - 1] = t; }
+        for (a = 0; a + 1 < k; a += 2) {
+            if (xs[a + 1] <= xs[a]) continue;
+            RgnFromRect(&row, y, xs[a], y + 1, xs[a + 1]);
+            RgnOp(&sh, &row, &out, RGN_UNION);
+            RgnFree(&sh); RgnFree(&row);
+            sh = out;
+        }
+    }
+    RgnOp(&RecRgn, &sh, &out, RGN_XOR);
+    RgnFree(&RecRgn); RgnFree(&sh);
+    RecRgn = out;
+    RecEdges = 0;
+}
 static void FrameR(R4 r)
 {
     ULONG port = ThePort();
@@ -413,6 +587,10 @@ static void FrameR(R4 r)
 /* line from the pen location to (v,h), moving the pen (and adding to an open polygon) */
 static ULONG PolyH;
 static void PolyLine(WORD v0, WORD h0, WORD v, WORD h);
+static ULONG PicH, PicPort;
+static void PicLine(ULONG p, WORD v0, WORD h0, WORD v, WORD h);
+static void PicText(ULONG p, const UBYTE *s, int n);
+static void PicRect(int op, ULONG rect, ULONG pat);
 static void LineToPt(WORD v, WORD h)
 {
     ULONG port = ThePort();
@@ -421,7 +599,9 @@ static void LineToPt(WORD v, WORD h)
     if (!port) return;
     v0 = SW(port + 48); h0 = SW(port + 50);
     WW(port + 48, v); WW(port + 50, h);
+    if (PicH) PicLine(port, v0, h0, v, h);
     if (PolyH) PolyLine(v0, h0, v, h);
+    if (RgnRecording) { RecLine(v0, h0, v, h); return; }
     ph = SW(port + 52); pw = SW(port + 54);
     if (pw <= 0 || ph <= 0 || SW(port + 66) < 0) return;
     if (v0 == v || h0 == h) {           /* straight: one rectangle */
@@ -464,6 +644,7 @@ static void QDCopyBits2(ULONG srcbm, ULONG dstbm, ULONG srcr, ULONG dstr, int mo
     ULONG port = ThePort();
     int fg, bk, transp, si, ns;
     const UBYTE *cm;
+    UBYTE pmap[16];
     Clip cl;
     WORD sp[2 * MAXX];
     BitsOf(srcbm, &s);
@@ -471,8 +652,46 @@ static void QDCopyBits2(ULONG srcbm, ULONG dstbm, ULONG srcr, ULONG dstr, int mo
     RdRect(srcr, &sr);
     RdRect(dstr, &dr);
     if (REmpty(&sr) || REmpty(&dr)) return;
-    if (d.depth != 8) { Once("CopyBits to a non-8-bit destination"); return; }
-    if (s.depth != 8 && s.depth != 1) { Once("CopyBits from a 2/4/16/32-bit source"); return; }
+    if (d.depth != 8 && d.depth != 1) { Once("CopyBits to a 2/4/16/32-bit destination"); return; }
+    if (s.depth == 16 || s.depth == 32) {
+        /* a 16/32-bit source (Photoshop 4.0's filter previews): the source rectangle as an 8-bit pixmap
+         * in the screen's colours, then copied as usual */
+        R4 ss = sr;
+        UBYTE pm[50], *b8;
+        LONG w, h, rb8;
+        ULONG lastc = 0xFFFFFFFF;
+        int lasti = 0;
+        if (ss.t < s.top) ss.t = s.top;
+        if (ss.l < s.left) ss.l = s.left;
+        if (ss.b > s.bottom) ss.b = s.bottom;
+        if (ss.r > s.right) ss.r = s.right;
+        w = ss.r - ss.l; h = ss.b - ss.t;
+        if (w <= 0 || h <= 0 || !s.base) return;
+        rb8 = (w + 3) & ~3;
+        if (!(b8 = AllocVec(rb8 * h, MEMF_ANY))) return;
+        for (y = 0; y < h; y++) {
+            const UBYTE *row = s.base + (LONG)(ss.t + y - s.top) * s.rb;
+            for (x = 0; x < w; x++) {
+                UWORD r, g, b;
+                ULONG cc;
+                if (s.depth == 32) { const UBYTE *px = row + (ss.l + x - s.left) * 4; r = px[1]; g = px[2]; b = px[3]; }
+                else { UWORD v = (row[(ss.l + x - s.left) * 2] << 8) | row[(ss.l + x - s.left) * 2 + 1];
+                       r = ((v >> 10) & 31) * 255 / 31; g = ((v >> 5) & 31) * 255 / 31; b = (v & 31) * 255 / 31; }
+                cc = ((ULONG)r << 16) | (g << 8) | b;
+                if (cc != lastc) { lastc = cc; lasti = Color2Idx(r * 0x101, g * 0x101, b * 0x101); }
+                b8[y * rb8 + x] = lasti;
+            }
+        }
+        memset(pm, 0, sizeof pm);
+        WL(pm, (ULONG)b8);
+        WW(pm + 4, rb8 | 0x8000);
+        WW(pm + 6, ss.t); WW(pm + 8, ss.l); WW(pm + 10, ss.b); WW(pm + 12, ss.r);
+        WW(pm + 32, 8); WW(pm + 34, 1); WW(pm + 36, 8);
+        QDCopyBits2((ULONG)pm, dstbm, srcr, dstr, mode, mask);
+        FreeVec(b8);
+        return;
+    }
+    if (s.depth != 8 && s.depth != 4 && s.depth != 2 && s.depth != 1) { Once("CopyBits from an odd-depth source"); return; }
     sw = sr.r - sr.l; sh = sr.b - sr.t; dw = dr.r - dr.l; dh = dr.b - dr.t;
     /* clip: destination bounds, the current port's clip if drawing into its bits, the mask */
     c.t = d.top; c.l = d.left; c.b = d.bottom; c.r = d.right;
@@ -487,11 +706,44 @@ static void QDCopyBits2(ULONG srcbm, ULONG dstbm, ULONG srcr, ULONG dstr, int mo
     if (d.base == Screen) ScreenDirty(k.l - d.left, k.t - d.top, k.r - d.left, k.b - d.top);
     { extern int TraceOn; static int nb; if (TraceOn && d.base == Screen && k.b > 475 && k.t < k.b && nb < 12) { void CurTrapLog(const char *); char m[120]; nb++;
         sprintf(m, "copybits to (%d,%d)-(%d,%d) mode %d", k.l, k.t, k.r, k.b, mode); CurTrapLog(m); } }
+    { extern int TraceOn; static int nt; if (TraceOn && nt < 6000) { void CurTrapLog(const char *); char m[160]; nt++;
+        sprintf(m, "copybits %d-bit base $%08lX rb %ld (%ld,%ld)-(%ld,%ld) -> %d-bit rb %ld %s (%ld,%ld)-(%ld,%ld) mode %d%s", s.depth, (ULONG)s.base, (long)s.rb,
+            (long)sr.l, (long)sr.t, (long)sr.r, (long)sr.b, d.depth, (long)d.rb, d.base == Screen ? "screen" : "off",
+            (long)dr.l, (long)dr.t, (long)dr.r, (long)dr.b, mode, mask ? " mask" : ""); CurTrapLog(m); } }
     if (CopyBitsDebug > 0) {
         CopyBitsDebug--;
         Log("CopyBits d(%d,%d,%d,%d) s(%d,%d,%d,%d) %d-bit->%d-bit dstbase %s mode %d mask %s -> clip (%d,%d,%d,%d)\n",
             dr.t, dr.l, dr.b, dr.r, sr.t, sr.l, sr.b, sr.r, s.depth, d.depth,
             d.base == Screen ? "screen" : "other", mode, mask ? "yes" : "no", k.t, k.l, k.b, k.r);
+    }
+    if (d.depth == 1) {
+        /* into a 1-bit bitmap (Ms. MacPerson draws its sprite mask sheets, version 1 pictures, into one
+         * and makes regions of them with BitMapToRegion). A deeper source pixel is black unless it is
+         * index 0 (white). Modes: srcCopy/srcOr/srcXor/srcBic, +4 = the source inverted; transparent
+         * acts as srcOr, others as srcCopy. */
+        int op = mode == 36 ? 1 : (mode & ~7) ? 0 : (mode & 3), inv = !(mode & ~7) && (mode & 4);
+        for (y = k.t; y < k.b; y++) {
+            LONG syy = sr.t + (dh == sh ? y - dr.t : (y - dr.t) * sh / dh);
+            const UBYTE *srow;
+            UBYTE *drow = d.base + (y - d.top) * d.rb;
+            if (syy < s.top || syy >= s.bottom) continue;
+            srow = s.base + (syy - s.top) * s.rb;
+            for (ns = ClipSpans(&cl, y, k.l, k.r, sp), si = 0; si < ns; si += 2)
+                for (x = sp[si]; x < sp[si + 1]; x++) {
+                    LONG sx = sr.l + (dw == sw ? x - dr.l : (x - dr.l) * sw / dw) - s.left, dx = x - d.left;
+                    int sb, db, m = 0x80 >> (dx & 7);
+                    if (sx < 0 || sx >= s.right - s.left) continue;
+                    if (s.depth == 1) sb = (srow[sx >> 3] >> (7 - (sx & 7))) & 1;
+                    else if (s.depth == 8) sb = srow[sx] != 0;
+                    else { LONG bit = sx * s.depth; sb = ((srow[bit >> 3] >> (8 - s.depth - (bit & 7))) & ((1 << s.depth) - 1)) != 0; }
+                    sb ^= inv;
+                    db = (drow[dx >> 3] & m) != 0;
+                    db = op == 0 ? sb : op == 1 ? (db | sb) : op == 2 ? (db ^ sb) : (db & !sb);
+                    if (db) drow[dx >> 3] |= m; else drow[dx >> 3] &= ~m;
+                }
+        }
+        ClipFree(&cl);
+        return;
     }
     fg = port ? PortFg(port) : 255;
     bk = port ? PortBk(port) : 0;
@@ -533,6 +785,52 @@ static void QDCopyBits2(ULONG srcbm, ULONG dstbm, ULONG srcr, ULONG dstr, int mo
             }
             if (!ident) cm = cmap;
         }
+    }
+    if (s.depth == 4 || s.depth == 2) {
+        /* 2/4-bit source (Railroad Tycoon builds its map in 4-bit pixmaps): each source colour to the
+         * nearest destination index; without a colour table, 0 = background, the rest = foreground */
+        int i, n = 1 << s.depth;
+        ULONG dct = d.ct ? d.ct : DevCT();
+        for (i = 0; i < n; i++) pmap[i] = i ? fg : bk;
+        if (s.ct && dct) {
+            int ns2 = RW(s.ct + 6) + 1;
+            for (i = 0; i < ns2 && i < 256; i++) {
+                ULONG e = s.ct + 8 + i * 8;
+                int idx = (RW(s.ct + 4) & 0x8000) ? i : (RW(e) & 0xFF);
+                if (idx < n) pmap[idx] = CtIdx(dct, RW(e + 2), RW(e + 4), RW(e + 6));
+            }
+        }
+    }
+    if ((s.depth == 4 || s.depth == 2) && sw == dw && sh == dh && (mode == 0 || mode == 8)) {
+        /* fast path for 2/4-bit sources, unscaled srcCopy: Railroad Tycoon copies its map after every
+         * step of building the world */
+        int dsh = s.depth, msk = (1 << dsh) - 1;
+        for (y = k.t; y < k.b; y++) {
+            LONG syy = sr.t + (y - dr.t);
+            const UBYTE *srow;
+            if (syy < s.top || syy >= s.bottom) continue;
+            srow = s.base + (syy - s.top) * s.rb;
+            for (ns = ClipSpans(&cl, y, k.l, k.r, sp), si = 0; si < ns; si += 2) {
+                LONG x0 = sp[si], x1 = sp[si + 1], sx = sr.l + (x0 - dr.l) - s.left, n;
+                UBYTE *dp;
+                if (sx < 0) { x0 -= sx; sx = 0; }
+                if (sx + (x1 - x0) > s.right - s.left) x1 = x0 + (s.right - s.left - sx);
+                n = x1 - x0;
+                if (n <= 0) continue;
+                dp = d.base + (y - d.top) * d.rb + (x0 - d.left);
+                if (dsh == 4) {
+                    const UBYTE *q = srow + (sx >> 1);
+                    if (sx & 1) { *dp++ = pmap[*q++ & 15]; n--; }
+                    while (n >= 2) { UBYTE b = *q++; dp[0] = pmap[b >> 4]; dp[1] = pmap[b & 15]; dp += 2; n -= 2; }
+                    if (n) *dp = pmap[*q >> 4];
+                } else {
+                    LONG bit = sx * 2;
+                    while (n--) { *dp++ = pmap[(srow[bit >> 3] >> (6 - (bit & 7))) & msk]; bit += 2; }
+                }
+            }
+        }
+        ClipFree(&cl);
+        return;
     }
     if (s.depth == 8 && sw == dw && sh == dh && (mode == 0 || mode == 8 || transp)) {
         /* fast path: no scaling, 8-bit source: whole spans at a time. Within one bitmap (ScrollRect,
@@ -576,9 +874,14 @@ static void QDCopyBits2(ULONG srcbm, ULONG dstbm, ULONG srcr, ULONG dstr, int mo
             UBYTE v;
             int on;
             if (sx < s.left || sx >= s.right) continue;
-            if (s.depth == 8) {
-                v = srow[sx - s.left];
-                if (cm) v = cm[v];
+            if (s.depth == 8 || s.depth == 4 || s.depth == 2) {
+                if (s.depth == 8) {
+                    v = srow[sx - s.left];
+                    if (cm) v = cm[v];
+                } else {
+                    int bit = (sx - s.left) * s.depth;
+                    v = pmap[(srow[bit >> 3] >> (8 - s.depth - (bit & 7))) & ((1 << s.depth) - 1)];
+                }
                 switch (mode) {
                 case 0: case 8: *dp = v; break;
                 case 1: if (v) *dp = v; break;                      /* srcOr: white (0) leaves the destination */
@@ -725,6 +1028,7 @@ static void MakeDevice(void)
     if (!Screen || !MainCT || !MainPM || !MainGD) Fatal("no memory for the screen");
     memset(Screen, 255, SCRW * SCRH);       /* index 255 is black in Mac colour tables: the parts the game never draws stay black */
     MMSetFlags(MainCT, MPF_LOCK, 0); MMSetFlags(MainPM, MPF_LOCK, 0); MMSetFlags(MainGD, MPF_LOCK, 0);
+    { extern MacHandle MMNoDispose[3]; MMNoDispose[0] = MainCT; MMNoDispose[1] = MainPM; MMNoDispose[2] = MainGD; }
     ct = RL(MainCT);
     DefaultClut(ct);
     WL(ct, CTSeed);
@@ -748,6 +1052,8 @@ static void MakeDevice(void)
     WL(LM_DeviceList, MainGD);
     WL(LM_TheGDevice, MainGD);
     WL(LM_ScrnBase, (ULONG)Screen);
+    WW(0x106, SCRW);                        /* ScreenRow: bytes per screen row (games that draw to the screen
+                                             * step rows by it: Railroad Tycoon's text) */
 }
 
 static ULONG T_InitGraf(Regs *r, ULONG sp)
@@ -791,6 +1097,15 @@ static ULONG T_ClosePort(Regs *r, ULONG sp)
 }
 static ULONG T_SetPort(Regs *r, ULONG sp) { SetThePort(RL(sp)); return sp + 4; }
 static ULONG T_GetPort(Regs *r, ULONG sp) { WL(RL(sp), ThePort()); return sp + 4; }
+/* SetPortPix(pixMapHandle): the current colour port draws into that pixel map from now on. Microsoft
+ * Word 5.1 draws every line of text and its ruler into an offscreen pixel map this way and copies it
+ * to the window (unimplemented, the copy brought noise and no text) */
+static ULONG T_SetPortPix(Regs *r, ULONG sp)
+{
+    ULONG p = ThePort(), pm = RL(sp);
+    if (p && IsCPort(p) && pm) WL(p + 2, pm);
+    return sp + 4;
+}
 static ULONG T_SetPortBits(Regs *r, ULONG sp)
 {
     ULONG p = ThePort();
@@ -815,9 +1130,14 @@ static ULONG T_SetOrigin(Regs *r, ULONG sp)
     WORD v = SW(sp), h = SW(sp + 2), dv = v - SW(p + 16), dh = h - SW(p + 18);
     WW(p + 16, v); WW(p + 18, h); WW(p + 20, SW(p + 20) + dv); WW(p + 22, SW(p + 22) + dh);
     SetBoundsOrigin(p, dv, dh);
-    {   /* the visRgn moves with it */
-        R4 x; RgnBox(RL(p + 24), &x);
-        if (!REmpty(&x)) RgnSet(RL(p + 24), x.t + dv, x.l + dh, x.b + dv, x.r + dh);
+    {   /* the visRgn moves with it - all of it: a window partly covered keeps its shape (Photoshop 4 sets
+         * the origin before each redraw of its document; made a rectangle, its image went over the
+         * "Save changes?" alert in front) */
+        ULONG h = RL(p + 24);
+        if (RgnIsRect(h)) {
+            R4 x; RgnBox(h, &x);
+            if (!REmpty(&x)) RgnSet(h, x.t + dv, x.l + dh, x.b + dv, x.r + dh);
+        } else { RgnB a; RgnDecode(h, &a); RgnOffset(&a, dv, dh); RgnEncode(&a, h); RgnFree(&a); }
     }
     return sp + 4;
 }
@@ -850,18 +1170,32 @@ static ULONG T_GetClip(Regs *r, ULONG sp) { CopyRgnH(RL(ThePort() + 28), RL(sp))
 
 static ULONG T_PenSize(Regs *r, ULONG sp) { ULONG p = ThePort(); WW(p + 52, SW(sp)); WW(p + 54, SW(sp + 2)); return sp + 4; }
 static ULONG T_PenMode(Regs *r, ULONG sp) { WW(ThePort() + 56, SW(sp)); return sp + 2; }
+/* a Pattern argument that is a pattern field of the current port itself (pnPat at 58, bkPat at 32,
+ * fillPixPat at 62). In a colour port those fields hold PixPat handles, not bits: Photoshop 4.0's palette
+ * WDEF calls PenPat(&port->pnPat) on the Window Manager port - an old-style port on the Mac, a colour
+ * port here - and framed its title bars in a pattern made of two handle addresses, different in every
+ * build. The bits of that PixPat instead. */
+static ULONG PatArg(ULONG pat)
+{
+    ULONG p = ThePort(), h = 0;
+    if (!p || !IsCPort(p)) return pat;
+    if (pat == p + 58) h = RL(p + 58);
+    else if (pat == p + 32) h = RL(p + 32);
+    else if (pat == p + 62) h = RL(p + 62);
+    return h && RL(h) ? RL(h) + 20 : pat;
+}
 static ULONG T_PenPat(Regs *r, ULONG sp)
 {
-    ULONG p = ThePort();
-    if (IsCPort(p)) SetPixPatBits(RL(p + 58), (UBYTE *)RL(sp));
-    else memcpy((void *)(p + 58), (void *)RL(sp), 8);
+    ULONG p = ThePort(), pat = PatArg(RL(sp));
+    if (IsCPort(p)) SetPixPatBits(RL(p + 58), (UBYTE *)pat);
+    else memcpy((void *)(p + 58), (void *)pat, 8);
     return sp + 4;
 }
 static ULONG T_BackPat(Regs *r, ULONG sp)
 {
-    ULONG p = ThePort();
-    if (IsCPort(p)) SetPixPatBits(RL(p + 32), (UBYTE *)RL(sp));
-    else memcpy((void *)(p + 32), (void *)RL(sp), 8);
+    ULONG p = ThePort(), pat = PatArg(RL(sp));
+    if (IsCPort(p)) SetPixPatBits(RL(p + 32), (UBYTE *)pat);
+    else memcpy((void *)(p + 32), (void *)pat, 8);
     return sp + 4;
 }
 static ULONG T_PenNormal(Regs *r, ULONG sp)
@@ -898,7 +1232,23 @@ static ULONG T_Line(Regs *r, ULONG sp) { ULONG p = ThePort(); LineToPt(SW(p + 48
 static ULONG T_TextFont(Regs *r, ULONG sp) { WW(ThePort() + 68, SW(sp)); return sp + 2; }
 /* TextFace(face): Pascal pushes the Style byte in the high byte of its word, C (StyleParameter, a short)
  * in the low byte - SimCity 2000's bold labels came out plain */
-static ULONG T_TextFace(Regs *r, ULONG sp) { UWORD v = RW(sp); WB(ThePort() + 70, (v & 0xFF) ? v & 0x7F : (v >> 8) & 0x7F); return sp + 2; }
+/* a Style argument (TextFace, SetItemStyle): which byte of the pushed word holds it */
+UBYTE StyleArg(Regs *r, UWORD v)
+{
+    int k, by = -1;
+    /* the push before the trap decides: move.b/clr.b -(sp) = Pascal, the byte in the high half and junk
+     * below it (Photoshop 4.0's popup CDEF: junk bit 2, its Format text came out underlined);
+     * move.w/clr.w -(sp) = C. 0, 1 or 2 extension words are tried. (r->pc is past the trap word.) */
+    if (!(r->pc & 1))
+        for (k = 4; k <= 8 && by < 0; k += 2) {
+            UWORD op = RW(r->pc - k);
+            if ((op >> 8) == 0x1F || op == 0x4227) by = 1;
+            else if ((op >> 8) == 0x3F || op == 0x4267) by = 0;
+        }
+    if (by < 0) by = !(v & 0xFF);                       /* (unknown: the old guess) */
+    return (by ? v >> 8 : v) & 0x7F;
+}
+static ULONG T_TextFace(Regs *r, ULONG sp) { WB(ThePort() + 70, StyleArg(r, RW(sp))); return sp + 2; }
 static ULONG T_TextMode(Regs *r, ULONG sp) { WW(ThePort() + 72, SW(sp)); return sp + 2; }
 static ULONG T_TextSize(Regs *r, ULONG sp) { WW(ThePort() + 74, SW(sp)); return sp + 2; }
 static ULONG T_SpaceExtra(Regs *r, ULONG sp) { WL(ThePort() + 76, RL(sp)); return sp + 4; }
@@ -917,10 +1267,30 @@ void QDTextPlot(ULONG port, WORD v, WORD h, const UBYTE *mask, int w, int hgt, i
     int x, y, fg, bk, mode = SW(port + 72) & 7, si, ns;
     WORD sp[2 * MAXX];
     BitsOf(port + 2, &b);
-    if (b.depth != 8) return;
+    if (b.depth != 8 && b.depth != 1) return;
     k.t = v; k.l = h; k.b = v + hgt; k.r = h + w;
     ClipMake(&cl, port, &k, 0);
     k = cl.box;
+    if (b.depth == 1) {                     /* a 1-bit port: set bit = black; the port's colours count */
+        int fgb = Bit1(port, 0), bkb = Bit1(port, 1);
+        for (y = k.t; y < k.b; y++)
+        for (ns = ClipSpans(&cl, y, k.l, k.r, sp), si = 0; si < ns; si += 2) {
+            const UBYTE *mrow = mask + (y - v) * rowbytes;
+            UBYTE *drow = b.base + (LONG)(y - b.top) * b.rb;
+            for (x = sp[si]; x < sp[si + 1]; x++) {
+                int mx = x - h, on = (mrow[mx >> 3] >> (7 - (mx & 7))) & 1, px = x - b.left;
+                UBYTE bit = 0x80 >> (px & 7), *d = drow + (px >> 3);
+                switch (mode) {
+                case 0: if (on ? fgb : bkb) *d |= bit; else *d &= ~bit; break;
+                case 2: if (on) *d ^= bit; break;
+                case 3: if (on) { if (bkb) *d |= bit; else *d &= ~bit; } break;
+                default: if (on) { if (fgb) *d |= bit; else *d &= ~bit; } break;
+                }
+            }
+        }
+        ClipFree(&cl);
+        return;
+    }
     if (b.base == Screen) ScreenDirty(k.l - b.left, k.t - b.top, k.r - b.left, k.b - b.top);
     fg = PortFg(port); bk = PortBk(port);
     for (y = k.t; y < k.b; y++)
@@ -1021,6 +1391,7 @@ static void DrawTxt(const UBYTE *s, int n)
     ULONG p = ThePort();
     int w;
     if (!p || n <= 0) return;
+    if (PicH) PicText(p, s, n);
     w = SW(p + 66) >= 0 ? TextDraw(s, n) : TextWidthOf(s, n);
     WW(p + 50, SW(p + 50) + w);
 }
@@ -1048,7 +1419,7 @@ void QDTextBox(const UBYTE *s, LONG len, ULONG box, int just)
         if (end < len && s[end] != '\r' && brk > st) end = brk;
         w = TextWidthOf(s + st, end - st);
         WW(p + 48, y);
-        WW(p + 50, just > 0 ? b.l + (b.r - b.l - w) / 2 : just < 0 ? b.r - w : b.l);
+        WW(p + 50, just == 1 ? b.l + (b.r - b.l - w) / 2 : just == -1 ? b.r - w : b.l);    /* -2: teFlushLeft */
         DrawTxt(s + st, end - st);
         i = end;
         if (i < len && (s[i] == '\r' || s[i] == ' ')) i++;
@@ -1061,18 +1432,81 @@ void QDTextAt(WORD v, WORD h, const UBYTE *s, int n) { ULONG p = ThePort(); if (
 static ULONG T_DrawChar(Regs *r, ULONG sp) { UBYTE c = RB(sp + 1); DrawTxt(&c, 1); return sp + 2; }
 static ULONG T_DrawString(Regs *r, ULONG sp) { UBYTE *s = (UBYTE *)RL(sp); DrawTxt(s + 1, s[0]); return sp + 4; }
 static ULONG T_DrawText(Regs *r, ULONG sp) { DrawTxt((UBYTE *)RL(sp + 4) + SW(sp + 2), SW(sp)); return sp + 8; }
-static ULONG T_CharWidth(Regs *r, ULONG sp) { UBYTE c = RB(sp + 1); WW(sp + 2, TextWidthOf(&c, 1)); return sp + 2; }
-static ULONG T_StringWidth(Regs *r, ULONG sp) { UBYTE *s = (UBYTE *)RL(sp); WW(sp + 4, TextWidthOf(s + 1, s[0])); return sp + 4; }
-static ULONG T_TextWidth(Regs *r, ULONG sp) { WW(sp + 8, TextWidthOf((UBYTE *)RL(sp + 4) + SW(sp + 2), SW(sp))); return sp + 8; }
-static ULONG T_GetFontInfo(Regs *r, ULONG sp) { TextFontInfo(RL(sp)); return sp + 4; }
+/* the Font Manager's width table (WidthTabHandle $B2A, WidthPtr $B10): 256 Fixed character widths of the
+ * current port's font, then fID, size and face (Inside Macintosh: Text, the WidthTable record). The Mac
+ * fills it whenever text is measured; programs read it straight from low memory - Microsoft Word 5.1 calls
+ * CharWidth and then takes every width from it to place the insertion point (with no table every width
+ * was 0 and a click anywhere in a line went to its end). Kept up to date by the measuring calls, with the
+ * widths of the last few fonts cached. */
+static ULONG WTabH;
+static struct { int used; WORD font, size; UBYTE face; ULONG w[256]; } WCache[6];
+static int WCacheNext;
+static void WidthTab(void)
+{
+    ULONG p = ThePort(), t;
+    WORD font, size;
+    UBYTE face;
+    int i;
+    if (!p) return;
+    if (!WTabH && !(WTabH = MMNewHandle(1072, 1))) return;
+    if (!(t = RL(WTabH))) return;
+    font = SW(p + 68); face = RB(p + 70); size = SW(p + 74);
+    WL(0xB2A, WTabH); WL(0xB10, t);
+    if (SW(t + 1036) == font && SW(t + 1038) == size && RB(t + 1041) == face && RW(t + 1070) == 256) return;
+    for (i = 0; i < 6; i++) if (WCache[i].used && WCache[i].font == font && WCache[i].size == size && WCache[i].face == face) break;
+    if (i == 6) {
+        i = WCacheNext; WCacheNext = (WCacheNext + 1) % 6;
+        { extern void TextWidths(ULONG *); TextWidths(WCache[i].w); }
+        WCache[i].used = 1; WCache[i].font = font; WCache[i].size = size; WCache[i].face = face;
+    }
+    memcpy((void *)t, WCache[i].w, 1024);
+    WL(t + 1028, RL(p + 76));                   /* sExtra */
+    WW(t + 1036, font); WW(t + 1038, size); WW(t + 1040, face);   /* fID, fSize, face */
+    WL(t + 1044, 0x00010001); WL(t + 1048, 0x00010001);           /* inNumer, inDenom 1:1 */
+    WW(t + 1052, font); WB(t + 1059, face);     /* aFID, aFace */
+    /* vOutput, hOutput, vFactor, hFactor: 8.8 fixed point, 1.0 = $100 (Word scales every width by hOutput/256) */
+    WW(t + 1060, 0x100); WW(t + 1062, 0x100); WW(t + 1064, 0x100); WW(t + 1066, 0x100);
+    WW(t + 1068, size); WW(t + 1070, 256);      /* aSize, tabSize */
+}
+static ULONG T_CharWidth(Regs *r, ULONG sp) { UBYTE c = RB(sp + 1); WidthTab(); WW(sp + 2, TextWidthOf(&c, 1)); return sp + 2; }
+static ULONG T_StringWidth(Regs *r, ULONG sp) { UBYTE *s = (UBYTE *)RL(sp); WidthTab(); WW(sp + 4, TextWidthOf(s + 1, s[0])); return sp + 4; }
+static ULONG T_TextWidth(Regs *r, ULONG sp) { WidthTab(); WW(sp + 8, TextWidthOf((UBYTE *)RL(sp + 4) + SW(sp + 2), SW(sp))); return sp + 8; }
+static ULONG T_GetFontInfo(Regs *r, ULONG sp) { WidthTab(); TextFontInfo(RL(sp)); return sp + 4; }
+/* FontMetrics(VAR FMetricRec): ascent, descent, leading, widMax as Fixed, then a width table handle
+ * (256 Fixed character widths first). Photoshop 4's Type Tool measures text with it */
+static ULONG T_FontMetrics(Regs *r, ULONG sp)
+{
+    ULONG m = RL(sp);
+    WORD asc, desc, wid, lead;
+    TextFontInfo(m);
+    asc = SW(m); desc = SW(m + 2); wid = SW(m + 4); lead = SW(m + 6);
+    WL(m, (ULONG)asc << 16); WL(m + 4, (ULONG)desc << 16); WL(m + 8, (ULONG)lead << 16); WL(m + 12, (ULONG)wid << 16);
+    WidthTab();
+    WL(m + 16, WTabH);
+    return sp + 4;
+}
 
 /* rectangles */
 static void RArg(ULONG a, R4 *x) { RdRect(a, x); }
-static ULONG T_PaintRect(Regs *r, ULONG sp) { R4 x; RArg(RL(sp), &x); PaintR(x); return sp + 4; }
-static ULONG T_EraseRect(Regs *r, ULONG sp) { R4 x; RArg(RL(sp), &x); EraseR(x); return sp + 4; }
-static ULONG T_InvertRect(Regs *r, ULONG sp) { R4 x; RArg(RL(sp), &x); InvertR(x); return sp + 4; }
-static ULONG T_FrameRect(Regs *r, ULONG sp) { R4 x; RArg(RL(sp), &x); FrameR(x); return sp + 4; }
-static ULONG T_FillRect(Regs *r, ULONG sp) { R4 x; RArg(RL(sp + 4), &x); FillR(x, RL(sp)); return sp + 8; }
+/* (while a picture is recorded the pen is hidden - OpenPicture's HidePen - and a rectangle is only recorded) */
+#define PICHIDDEN() (PicH && ThePort() == PicPort && SW(PicPort + 66) < 0)
+static ULONG T_PaintRect(Regs *r, ULONG sp) { R4 x; RArg(RL(sp), &x); if (PicH) PicRect(0x31, RL(sp), 0); if (!PICHIDDEN()) PaintR(x); return sp + 4; }
+static ULONG T_EraseRect(Regs *r, ULONG sp) { R4 x; RArg(RL(sp), &x); if (PicH) PicRect(0x32, RL(sp), 0); if (!PICHIDDEN()) EraseR(x); return sp + 4; }
+static ULONG T_InvertRect(Regs *r, ULONG sp) { R4 x; RArg(RL(sp), &x); if (PicH) PicRect(0x33, RL(sp), 0); if (!PICHIDDEN()) InvertR(x); return sp + 4; }
+static ULONG T_FrameRect(Regs *r, ULONG sp) { R4 x; RArg(RL(sp), &x); if (PicH) PicRect(0x30, RL(sp), 0); if (!PICHIDDEN()) FrameR(x); return sp + 4; }
+/* MapPt(VAR pt, srcRect, dstRect), MapRect(VAR r, srcRect, dstRect): a point in srcRect to the same place
+ * in dstRect. Microsoft Word 5.1's Print Preview scales its pages with them (auto-stubbed, the page
+ * filled the window and nothing was at its place). */
+static void MapXY(ULONG pt, ULONG src, ULONG dst)
+{
+    LONG sh = SW(src + 4) - SW(src), sw = SW(src + 6) - SW(src + 2), dh = SW(dst + 4) - SW(dst), dw = SW(dst + 6) - SW(dst + 2);
+    if (sh) WW(pt, (WORD)(((LONG)SW(pt) - SW(src)) * dh / sh + SW(dst)));
+    if (sw) WW(pt + 2, (WORD)(((LONG)SW(pt + 2) - SW(src + 2)) * dw / sw + SW(dst + 2)));
+}
+static ULONG T_MapPt(Regs *r, ULONG sp) { MapXY(RL(sp + 8), RL(sp + 4), RL(sp)); return sp + 12; }
+static ULONG T_MapRect(Regs *r, ULONG sp) { MapXY(RL(sp + 8), RL(sp + 4), RL(sp)); MapXY(RL(sp + 8) + 4, RL(sp + 4), RL(sp)); return sp + 12; }
+/* recorded too: Word 5.1 shades table cells and paragraphs with it (missing in Print Preview before) */
+static ULONG T_FillRect(Regs *r, ULONG sp) { R4 x; ULONG pat = PatArg(RL(sp)); RArg(RL(sp + 4), &x); if (PicH) PicRect(0x34, RL(sp + 4), pat); if (!PICHIDDEN()) FillR(x, pat); return sp + 8; }
 static ULONG T_FillCRect(Regs *r, ULONG sp)
 {
     R4 x; Pat p;
@@ -1134,6 +1568,7 @@ static void Shape(R4 r, int ow, int oh, int op, ULONG pat8)
     if (ow > r.r - r.l) ow = r.r - r.l;
     if (oh > r.b - r.t) oh = r.b - r.t;
     if (RgnRecording && op == 4) { RecShape(r, ow, oh); return; }
+    if (PICHIDDEN()) return;                    /* a picture open: the pen is hidden, nothing on the screen */
     switch (op) {
     case 1: PortPat(port, BACK, &p); mode = 8; break;
     case 2: p.bits = all; p.pix = 0; mode = 10; break;
@@ -1204,7 +1639,7 @@ static void PolyDraw(ULONG ph, int op, ULONG pat8)
     static const UBYTE all[8] = { 255, 255, 255, 255, 255, 255, 255, 255 };
     if (!port || !ph || !RL(ph)) return;
     n = (SW(RL(ph)) - 10) / 4;
-    if (n < 2) return;
+    if (n < 2 || PICHIDDEN()) return;
     if (op == 4) {
         WORD sv = SW(port + 48), sh = SW(port + 50);
         pp = RL(ph) + 10;
@@ -1449,7 +1884,10 @@ static void FillRgnWith(ULONG h, int which, ULONG pat8, int mode)
     ULONG port = ThePort();
     Pat p;
     R4 x;
-    if (!port) return;
+    /* a picture open: the pen is hidden, so nothing reaches the screen, as on the Mac. Word 5.1 records
+     * its ribbon's grey background (PaintRgn) into a picture; drawn here, ScrollRect later carried it
+     * into the document under the ruler as grey blocks */
+    if (!port || PICHIDDEN()) return;
     RgnBox(h, &x);
     if (pat8) { p.bits = (const UBYTE *)pat8; p.pix = 0; }
     else if (which >= 0) PortPat(port, which, &p);
@@ -1459,13 +1897,14 @@ static void FillRgnWith(ULONG h, int which, ULONG pat8, int mode)
 static ULONG T_PaintRgn(Regs *r, ULONG sp) { FillRgnWith(RL(sp), PEN, 0, ThePort() ? SW(ThePort() + 56) : 8); return sp + 4; }
 static ULONG T_EraseRgn(Regs *r, ULONG sp) { FillRgnWith(RL(sp), BACK, 0, 8); return sp + 4; }
 static ULONG T_InvertRgn(Regs *r, ULONG sp) { FillRgnWith(RL(sp), -1, 0, 10); return sp + 4; }
-static ULONG T_FrameRgn(Regs *r, ULONG sp) { R4 x; RgnBox(RL(sp), &x); FrameR(x); return sp + 4; }
-static ULONG T_FillRgn(Regs *r, ULONG sp) { FillRgnWith(RL(sp + 4), FILL, RL(sp), 8); return sp + 8; }
+static ULONG T_FrameRgn(Regs *r, ULONG sp) { R4 x; RgnBox(RL(sp), &x); if (!PICHIDDEN()) FrameR(x); return sp + 4; }
+static ULONG T_FillRgn(Regs *r, ULONG sp) { FillRgnWith(RL(sp + 4), FILL, PatArg(RL(sp)), 8); return sp + 8; }
 static ULONG T_OpenRgn(Regs *r, ULONG sp)          /* starts recording; the pen is hidden meanwhile */
 {
     ULONG p = ThePort();
     if (RgnRecording) RgnFree(&RecRgn);
     RgnFromRect(&RecRgn, 0, 0, 0, 0);
+    RecEdges = 0;
     RgnRecording = 1;
     if (p) WW(p + 66, SW(p + 66) - 1);
     return sp;
@@ -1474,11 +1913,32 @@ static ULONG T_CloseRgn(Regs *r, ULONG sp)
 {
     ULONG p = ThePort();
     if (!RgnRecording) { RgnSet(RL(sp), 0, 0, 0, 0); return sp + 4; }
+    RecLinesClose();
     RgnEncode(&RecRgn, RL(sp));
     RgnFree(&RecRgn);
     RgnRecording = 0;
     if (p) WW(p + 66, SW(p + 66) + 1);
     return sp + 4;
+}
+
+/* BitMapToRegion(region, bMap): OSErr. The set pixels of a 1-bit BitMap or PixMap, in its bounds'
+ * coordinates (Ms. MacPerson builds its sprite masks this way). pixmapTooDeepErr for deeper pixels,
+ * rgnTooBigErr if a row has more runs than our bands hold. */
+static ULONG T_BitMapToRegion(Regs *r, ULONG sp)
+{
+    ULONG rgn = RL(sp + 4);
+    Bits b;
+    RgnB g;
+    WORD err = 0;
+    BitsOf(RL(sp), &b);
+    if (b.depth != 1) err = -148;
+    else {
+        if (RgnFromBits(&g, b.base, b.rb, b.top, b.left, b.bottom, b.right)) err = -500;
+        RgnEncode(&g, rgn);
+        RgnFree(&g);
+    }
+    WW(sp + 8, err);
+    return sp + 8;
 }
 
 /* coordinates */
@@ -1612,6 +2072,7 @@ void QDSetClut(int start, int n, const UWORD *rgb)
     }
     if (n > 0) { if (start < ClutLo) ClutLo = start; if (start + n - 1 > ClutHi) ClutHi = start + n - 1 > 255 ? 255 : start + n - 1; }
     WL(ct, ++CTSeed);
+    ITabDirty = 1;
 }
 /* palette animation (AnimateEntry/AnimatePalette): the colours change on the screen, but the device
  * table keeps its ctSeed, as on the Mac. Otherwise every CopyBits from a GWorld made with the old seed
@@ -1621,14 +2082,14 @@ void QDAnimClut(int start, int n, const UWORD *rgb)
 {
     ULONG ct = DevCT(), seed = RL(ct);
     int i;
-    for (i = start; i < start + n && i < 256; i++) if (!ClutAnimated[i]) { ClutAnimated[i] = 1; MapFlush = 1; }
+    for (i = start; i < start + n && i < 256; i++) if (!ClutAnimated[i]) { ClutAnimated[i] = 1; MapFlush = 1; CtAnimGen++; }
     QDSetClut(start, n, rgb);
     WL(ct, seed);
 }
 /* a palette was activated: its pmAnimated entries are the animated ones from now on */
 void QDSetAnimated(int i, int on)
 {
-    if (i > 0 && i < 255 && ClutAnimated[i] != (on != 0)) { ClutAnimated[i] = on != 0; MapFlush = 1; }
+    if (i > 0 && i < 255 && ClutAnimated[i] != (on != 0)) { ClutAnimated[i] = on != 0; MapFlush = 1; CtAnimGen++; }
 }
 void QDGetClut(int i, UWORD *rgb)
 {
@@ -1650,9 +2111,30 @@ static ULONG T_SetEntries(Regs *r, ULONG sp)
 }
 
 /* devices */
-static ULONG T_GetMainDevice(Regs *r, ULONG sp) { WL(sp, MainGD); return sp; }
-static ULONG T_GetDeviceList(Regs *r, ULONG sp) { WL(sp, MainGD); return sp; }
-static ULONG T_GetGDevice(Regs *r, ULONG sp) { WL(sp, CurGD); return sp; }
+/* the main device's inverse table (gdITable): 4 bits per component, index = r4 g4 b4, each cell the
+ * nearest colour of the device table. Photoshop 4 converts colours with it itself (a table of zeros
+ * made its layer thumbnails dotted grey instead of white). Rebuilt when the device colours changed,
+ * the next time a program asks for the device. */
+static void ITabBuild(ULONG ith, ULONG ct)
+{
+    ULONG t;
+    int i;
+    if (!ith || MMSetHandleSize(ith, 6 + 4096) || !(t = RL(ith))) return;
+    WL(t, RL(ct)); WW(t + 4, 4);
+    for (i = 0; i < 4096; i++)
+        WB(t + 6 + i, CtIdx(ct, ((i >> 8) & 15) * 0x1111, ((i >> 4) & 15) * 0x1111, (i & 15) * 0x1111));
+}
+static void ITabCheck(void)
+{
+    ULONG gd;
+    if (!ITabDirty || !MainGD || !(gd = RL(MainGD))) return;
+    ITabDirty = 0;
+    ITabBuild(RL(gd + 6), DevCT());
+}
+static ULONG T_GetMainDevice(Regs *r, ULONG sp) { ITabCheck(); WL(sp, MainGD); return sp; }
+static ULONG T_GetDeviceList(Regs *r, ULONG sp) { ITabCheck(); WL(sp, MainGD); return sp; }
+static ULONG T_GetMaxDevice(Regs *r, ULONG sp) { WL(sp + 4, MainGD); return sp + 4; }   /* (globalRect): one screen */
+static ULONG T_GetGDevice(Regs *r, ULONG sp) { ITabCheck(); WL(sp, CurGD); return sp; }
 static ULONG T_SetGDevice(Regs *r, ULONG sp) { CurGD = RL(sp); WL(LM_TheGDevice, CurGD); return sp + 4; }
 static ULONG T_GetNextDevice(Regs *r, ULONG sp) { WL(sp + 4, 0); return sp + 4; }
 static ULONG T_TestDeviceAttribute(Regs *r, ULONG sp)
@@ -1673,11 +2155,45 @@ static ULONG T_SetDeviceAttribute(Regs *r, ULONG sp)
     }
     return sp + 8;
 }
-static ULONG T_MakeITable(Regs *r, ULONG sp) { return sp + 10; }
+/* MakeITable(cTabH, iTabH, res): an inverse table (always 4-bit resolution); nil: the device's */
+static ULONG T_MakeITable(Regs *r, ULONG sp)
+{
+    ULONG gd = MainGD ? RL(MainGD) : 0, ith = RL(sp + 2), cth = RL(sp + 6);
+    if (!ith && gd) ith = RL(gd + 6);
+    ITabBuild(ith, cth && RL(cth) ? RL(cth) : DevCT());
+    return sp + 10;
+}
 static ULONG T_GetGrayRgnHandle(Regs *r, ULONG sp) { WL(sp, RL(LM_GrayRgn)); return sp; }
 
 /* pixel patterns, pixmaps */
-static ULONG T_NewPixPat(Regs *r, ULONG sp) { WL(sp, NewPixPatOld(PatBlack)); return sp; }
+/* NewPixMap's PixMap has a colour table of its own (a copy of the screen's), as on the Mac: a program
+ * may dispose it and put in its own (Photoshop 4.0) */
+static ULONG NewPixMapOwnCT(void)
+{
+    ULONG pmh = NewPixMapH(), ct;
+    if (!pmh) return 0;
+    ct = MMNewHandle(MMGetHandleSize(MainCT), 0);
+    if (ct) memcpy((void *)RL(ct), (void *)RL(MainCT), MMGetHandleSize(MainCT));
+    WL(RL(pmh) + 42, ct);
+    return pmh;
+}
+/* NewPixPat: a full colour pattern (type 1) with its own PixMap, empty pattern data and the black
+ * 1-bit pattern; the program fills it in (Photoshop 4.0 reads patMap's pmTable straight away) */
+static ULONG T_NewPixPat(Regs *r, ULONG sp)
+{
+    ULONG h = MMNewHandle(28, 1), pp;
+    if (h) {
+        pp = RL(h);
+        WW(pp, 1);
+        WL(pp + 2, NewPixMapOwnCT());
+        WL(pp + 6, MMNewHandle(0, 0));
+        WL(pp + 10, MMNewHandle(0, 0));
+        WW(pp + 14, -1);
+        memcpy((void *)(pp + 20), PatBlack, 8);
+    }
+    WL(sp, h);
+    return sp;
+}
 static ULONG T_DisposePixPat(Regs *r, ULONG sp) { return sp + 4; }
 static ULONG T_GetPixPat(Regs *r, ULONG sp)
 {
@@ -1688,7 +2204,20 @@ static ULONG T_GetPixPat(Regs *r, ULONG sp)
 }
 static ULONG T_PenPixPat(Regs *r, ULONG sp) { ULONG p = ThePort(); if (IsCPort(p)) WL(p + 58, RL(sp)); return sp + 4; }
 static ULONG T_BackPixPat(Regs *r, ULONG sp) { ULONG p = ThePort(); if (IsCPort(p)) WL(p + 32, RL(sp)); return sp + 4; }
-static ULONG T_NewPixMap(Regs *r, ULONG sp) { WL(sp, NewPixMapH()); return sp; }
+/* SetStdProcs/SetStdCProcs(VAR procs): the standard bottleneck routines, as callable stubs of the
+ * Std* traps (Photoshop 4.0 fills a CQDProcs record this way) */
+static const UWORD StdProcTraps[20] = {
+    0xA882, 0xA890, 0xA8A0, 0xA8AF, 0xA8B6, 0xA8BD, 0xA8C5, 0xA8D1, 0xA8EB, 0xA8F1, 0xA8ED, 0xA8EE, 0xA8F0,
+    0xABF8, 0, 0, 0, 0, 0, 0 };   /* text line rect rRect oval arc poly rgn bits comment txMeas getPic putPic; opcode, newProc1-6 */
+static void StdProcs(ULONG p, int n)
+{
+    extern ULONG TrapStub(UWORD trap);
+    int i;
+    for (i = 0; i < n; i++) WL(p + 4 * i, StdProcTraps[i] ? TrapStub(StdProcTraps[i]) : 0);
+}
+static ULONG T_SetStdProcs(Regs *r, ULONG sp) { if (RL(sp)) StdProcs(RL(sp), 13); return sp + 4; }
+static ULONG T_SetStdCProcs(Regs *r, ULONG sp) { if (RL(sp)) StdProcs(RL(sp), 20); return sp + 4; }
+static ULONG T_NewPixMap(Regs *r, ULONG sp) { WL(sp, NewPixMapOwnCT()); return sp; }
 static ULONG T_DisposePixMap(Regs *r, ULONG sp) { return sp + 4; }
 static ULONG T_CopyPixMap(Regs *r, ULONG sp)
 {
@@ -1700,7 +2229,211 @@ static ULONG T_CopyPixMap(Regs *r, ULONG sp)
 static ULONG T_GetPicture(Regs *r, ULONG sp) { WL(sp + 2, ResGet(0x50494354, SW(sp), 0)); return sp + 2; }
 void QDDrawPicture(ULONG pich, ULONG dst);
 static ULONG T_DrawPicture(Regs *r, ULONG sp) { QDDrawPicture(RL(sp + 4), RL(sp)); return sp + 8; }
-static ULONG T_KillPicture(Regs *r, ULONG sp) { return sp + 4; }
+/* ---- pictures: recording (OpenPicture ... ClosePicture) and the drawing commands of DrawPicture ----
+ * Text, lines and rectangles drawn in the port between OpenPicture and ClosePicture are written down as
+ * a version 2 picture; pict.c's DrawPicture gives the same opcodes back to PicPlay, which draws them
+ * scaled from the picture's frame to the destination. Microsoft Word 5.1's Print Preview records each
+ * page this way and plays it into the small page on the screen (without OpenPicture it said "Not enough
+ * memory to preview page"). The drawing also happens in the port while it is recorded, as on the Mac. */
+static ULONG PicMine[8];
+static LONG PicLen;
+static struct { WORD tf, ts, tm; UBYTE face; WORD psv, psh, pm; UBYTE pat[8]; UWORD fg[3]; int any; } PicSt;
+static void PicPut(const void *d, int n)
+{
+    if (!PicH || MMSetHandleSize(PicH, PicLen + n)) { PicH = 0; return; }
+    memcpy((void *)(RL(PicH) + PicLen), d, n);
+    PicLen += n;
+}
+static void PicW(UWORD w) { UBYTE b[2]; b[0] = w >> 8; b[1] = w; PicPut(b, 2); }
+static void PicFgOf(ULONG p, UWORD *c)
+{
+    if (IsCPort(p)) { c[0] = RW(p + 36); c[1] = RW(p + 38); c[2] = RW(p + 40); }
+    else OldToRGB(RL(p + 80), c);
+}
+static const UBYTE *PicPenPat(ULONG p) { return IsCPort(p) ? (RL(p + 58) && RL(RL(p + 58)) ? (const UBYTE *)(RL(RL(p + 58)) + 20) : PatBlack) : (const UBYTE *)(p + 58); }
+/* what changed in the port since the last command: the colour, and the text or the pen settings */
+static void PicState(ULONG p, int text)
+{
+    UWORD c[3];
+    int first = !(PicSt.any & (text ? 1 : 2));
+    PicFgOf(p, c);
+    if (!PicSt.any || memcmp(c, PicSt.fg, 6)) { PicW(0x001A); PicW(c[0]); PicW(c[1]); PicW(c[2]); memcpy(PicSt.fg, c, 6); }
+    if (text) {
+        if (first || PicSt.tf != SW(p + 68)) { PicSt.tf = SW(p + 68); PicW(0x0003); PicW(PicSt.tf); }
+        if (first || PicSt.face != RB(p + 70)) { PicSt.face = RB(p + 70); PicW(0x0004); PicW(PicSt.face << 8); }
+        if (first || PicSt.tm != SW(p + 72)) { PicSt.tm = SW(p + 72); PicW(0x0005); PicW(PicSt.tm); }
+        if (first || PicSt.ts != SW(p + 74)) { PicSt.ts = SW(p + 74); PicW(0x000D); PicW(PicSt.ts); }
+    } else {
+        const UBYTE *pat = PicPenPat(p);
+        if (first || PicSt.psv != SW(p + 52) || PicSt.psh != SW(p + 54)) { PicSt.psv = SW(p + 52); PicSt.psh = SW(p + 54); PicW(0x0007); PicW(PicSt.psv); PicW(PicSt.psh); }
+        if (first || PicSt.pm != SW(p + 56)) { PicSt.pm = SW(p + 56); PicW(0x0008); PicW(PicSt.pm); }
+        if (first || memcmp(PicSt.pat, pat, 8)) { memcpy(PicSt.pat, pat, 8); PicW(0x0009); PicPut(pat, 8); }
+    }
+    PicSt.any |= text ? 1 : 2;
+}
+static int PicOn(ULONG p) { return PicH && p == PicPort && RL(p + 96) == PicH; }
+static void PicText(ULONG p, const UBYTE *s, int n)
+{
+    if (!PicOn(p) || n <= 0) return;
+    PicState(p, 1);
+    while (n > 0 && PicH) {
+        int k = n > 255 ? 255 : n;
+        UBYTE c = k;
+        PicW(0x0028); PicW(SW(p + 48)); PicW(SW(p + 50)); PicPut(&c, 1); PicPut(s, k);
+        if (PicLen & 1) { c = 0; PicPut(&c, 1); }
+        if (k < n) WW(p + 50, SW(p + 50));      /* (a run longer than 255: the rest at the same point - rare) */
+        s += k; n -= k;
+    }
+}
+static void PicPen(ULONG p)
+{
+    PicState(p, 0);
+}
+static void PicLine(ULONG p, WORD v0, WORD h0, WORD v, WORD h)
+{
+    if (!PicOn(p)) return;
+    PicPen(p);
+    PicW(0x0020); PicW(v0); PicW(h0); PicW(v); PicW(h);
+}
+static void PicRect(int op, ULONG rect, ULONG pat)
+{
+    ULONG p = ThePort();
+    if (!p || !PicOn(p)) return;
+    PicPen(p);
+    if (op == 0x34 && pat) { PicW(0x000A); PicPut((void *)pat, 8); }
+    PicW(op); PicPut((void *)rect, 8);
+}
+static ULONG T_OpenPicture(Regs *r, ULONG sp)
+{
+    ULONG p = ThePort(), h = 0, fr = RL(sp);
+    if (p && !PicH && (h = MMNewHandle(10, 1))) {
+        static const UBYTE hd[4] = { 0x00, 0x11, 0x02, 0xFF };
+        int i;
+        PicH = h; PicPort = p; PicLen = 0; PicSt.any = 0;
+        PicW(0); PicPut((void *)fr, 8);                 /* picSize (set at the end), picFrame */
+        PicPut(hd, 4);
+        PicW(0x0C00); PicW(0xFFFE); PicW(0); PicW(72); PicW(0); PicW(72); PicW(0); PicPut((void *)fr, 8); PicW(0x4578); PicW(0x6563);   /* reserved: "Exec", see pict.c */
+        PicW(0x0001); PicW(10); PicPut((void *)fr, 8);  /* the clip: the frame */
+        for (i = 7; i > 0; i--) PicMine[i] = PicMine[i - 1];
+        PicMine[0] = h;
+        if (PicH) { WL(p + 96, h); WW(p + 66, SW(p + 66) - 1); }   /* HidePen, as OpenPicture does: nothing drawn while recording */
+        else { h = 0; PicPort = 0; }
+    }
+    { static int n; if (n < 12) { n++; Log("OpenPicture port $%08lX frame %d,%d,%d,%d -> $%08lX\n", p, SW(fr), SW(fr + 2), SW(fr + 4), SW(fr + 6), h); } }
+    WL(sp + 4, h);
+    return sp + 4;
+}
+static ULONG T_ClosePicture(Regs *r, ULONG sp)
+{
+    ULONG p = ThePort();
+    { static int n; if (n < 12) { n++; Log("ClosePicture port $%08lX, recording %s, %ld bytes\n", p, PicH ? "ok" : PicPort ? "LOST (out of memory)" : "none", PicLen); } }
+    if (PicH) {
+        PicW(0x00FF);
+        if (PicH) WW(RL(PicH), (UWORD)PicLen);
+    }
+    /* the pen back even when the recording was lost on the way (PicPut: no memory to grow it) */
+    if (PicPort) { WL(PicPort + 96, 0); WW(PicPort + 66, SW(PicPort + 66) + 1); }   /* ShowPen */
+    else if (p) WL(p + 96, 0);
+    PicH = 0; PicPort = 0;
+    return sp;
+}
+/* KillPicture: a picture recorded here is freed; one from a resource stays (the Resource Manager's) */
+static ULONG T_KillPicture(Regs *r, ULONG sp)
+{
+    int i;
+    for (i = 0; i < 8; i++) if (PicMine[i] && PicMine[i] == RL(sp) && PicMine[i] != PicH) { MMDisposeHandle(PicMine[i]); PicMine[i] = 0; }
+    return sp + 4;
+}
+
+/* DrawPicture's drawing commands. PicPlayBegin keeps the port's pen, text and colour settings and
+ * PicPlayEnd puts them back; PicPlay draws one command (operands at d), 0 = not one of these. */
+static struct { ULONG port; WORD f[4], d[4]; WORD tv, th, ts; UBYTE save[40], pat[8], fill[8]; UBYTE fg[6]; ULONG fgi; int on; } PP;
+static WORD PicX(WORD h) { LONG w = PP.f[3] - PP.f[1]; return w > 0 ? (WORD)(PP.d[1] + ((LONG)h - PP.f[1]) * (PP.d[3] - PP.d[1]) / w) : h; }
+static WORD PicY(WORD v) { LONG w = PP.f[2] - PP.f[0]; return w > 0 ? (WORD)(PP.d[0] + ((LONG)v - PP.f[0]) * (PP.d[2] - PP.d[0]) / w) : v; }
+static UWORD PW(const UBYTE *d) { return (d[0] << 8) | d[1]; }
+void QDPicPlayBegin(const WORD *frame, ULONG dst)
+{
+    ULONG p = ThePort();
+    PP.on = 0;
+    if (!p) return;
+    PP.port = p; PP.on = 1;
+    memcpy(PP.f, frame, 8);
+    PP.d[0] = SW(dst); PP.d[1] = SW(dst + 2); PP.d[2] = SW(dst + 4); PP.d[3] = SW(dst + 6);
+    memcpy(PP.save, (void *)(p + 48), 30);              /* pnLoc ... txSize, spExtra */
+    memcpy(PP.pat, PicPenPat(p), 8);
+    memcpy(PP.fg, (void *)(p + 36), 6); PP.fgi = RL(p + 80);
+    PP.ts = SW(p + 74); PP.tv = PP.f[0]; PP.th = PP.f[1];
+}
+void QDPicPlayEnd(void)
+{
+    ULONG p = PP.port;
+    if (!PP.on) return;
+    PP.on = 0;
+    if (IsCPort(p)) {
+        ULONG h = RL(p + 58);
+        memcpy((void *)(p + 48), PP.save, 10); memcpy((void *)(p + 66), PP.save + 18, 12);
+        WL(p + 58, h); SetPixPatBits(h, PP.pat);
+        memcpy((void *)(p + 36), PP.fg, 6);
+    } else memcpy((void *)(p + 48), PP.save, 30);
+    WL(p + 80, PP.fgi);
+}
+static void PicPlayText(WORD v, WORD h, const UBYTE *s, int n)
+{
+    ULONG p = PP.port;
+    LONG fh = PP.f[2] - PP.f[0], sz = PP.ts ? PP.ts : 12;
+    extern int TextScaleNum, TextScaleDen;
+    PP.tv = v; PP.th = h;
+    WW(p + 48, PicY(v)); WW(p + 50, PicX(h));
+    if (fh > 0 && PP.d[2] - PP.d[0] < fh && sz * (PP.d[2] - PP.d[0]) / fh < 9) {
+        /* too small for a font of that size: the text at its own size, shrunk (text.c) */
+        WW(p + 74, (WORD)sz);
+        TextScaleNum = PP.d[2] - PP.d[0]; TextScaleDen = fh;
+        DrawTxt(s, n);
+        TextScaleNum = TextScaleDen = 0;
+        return;
+    }
+    if (fh > 0) sz = sz * (PP.d[2] - PP.d[0]) / fh;
+    if (sz < 1) sz = 1;
+    WW(p + 74, (WORD)sz);
+    DrawTxt(s, n);
+}
+int QDPicPlay(UWORD op, const UBYTE *d)
+{
+    ULONG p = PP.port;
+    R4 x;
+    if (!PP.on || ThePort() != p) return 0;
+    switch (op) {
+    case 0x0003: WW(p + 68, PW(d)); return 1;
+    case 0x0004: WB(p + 70, d[0]); return 1;
+    case 0x0005: WW(p + 72, PW(d)); return 1;
+    case 0x000D: PP.ts = PW(d); return 1;
+    case 0x0007: {
+        LONG fh = PP.f[2] - PP.f[0], fw = PP.f[3] - PP.f[1], v = (WORD)PW(d), h = (WORD)PW(d + 2);
+        if (fh > 0) v = v * (PP.d[2] - PP.d[0]) / fh;
+        if (fw > 0) h = h * (PP.d[3] - PP.d[1]) / fw;
+        WW(p + 52, v < 1 && PW(d) ? 1 : (WORD)v); WW(p + 54, h < 1 && PW(d + 2) ? 1 : (WORD)h);
+        return 1;
+    }
+    case 0x0008: WW(p + 56, PW(d)); return 1;
+    case 0x0009: if (IsCPort(p)) SetPixPatBits(RL(p + 58), d); else memcpy((void *)(p + 58), d, 8); return 1;
+    case 0x001A: if (IsCPort(p)) SetFg(p, PW(d), PW(d + 2), PW(d + 4)); else WL(p + 80, (PW(d) | PW(d + 2) | PW(d + 4)) < 0x8000 ? 33 : 30); return 1;
+    case 0x0028: PicPlayText(PW(d), PW(d + 2), d + 5, d[4]); return 1;
+    case 0x0029: PicPlayText(PP.tv, PP.th + d[0], d + 2, d[1]); return 1;
+    case 0x002A: PicPlayText(PP.tv + d[0], PP.th, d + 2, d[1]); return 1;
+    case 0x002B: PicPlayText(PP.tv + d[1], PP.th + d[0], d + 3, d[2]); return 1;
+    case 0x0020:
+        WW(p + 48, PicY(PW(d))); WW(p + 50, PicX(PW(d + 2)));
+        LineToPt(PicY(PW(d + 4)), PicX(PW(d + 6)));
+        return 1;
+    case 0x000A: memcpy(PP.fill, d, 8); return 1;                  /* FillPat, for fillRect */
+    case 0x0030: case 0x0031: case 0x0032: case 0x0033: case 0x0034:
+        x.t = PicY(PW(d)); x.l = PicX(PW(d + 2)); x.b = PicY(PW(d + 4)); x.r = PicX(PW(d + 6));
+        if (op == 0x30) FrameR(x); else if (op == 0x31) PaintR(x); else if (op == 0x32) EraseR(x);
+        else if (op == 0x33) InvertR(x); else FillR(x, (ULONG)PP.fill);
+        return 1;
+    }
+    return 0;
+}
 
 /* ---- GWorlds (QDExtensions, selector in d0: high word = argument bytes) ---- */
 
@@ -1709,7 +2442,10 @@ static ULONG NewGW(R4 *b, int depth, ULONG ctab)
     ULONG p = MMNewPtr(108 + 64, 1), pmh, pm, buf, cth;
     LONG w = b->r - b->l, h = b->b - b->t, rb = (w + 3) & ~3;
     if (!p) return 0;
-    if (depth != 0 && depth != 8) Log("NewGWorld: depth %d requested, using 8\n", depth);
+    /* 1-bit: a real 1-bit pixmap. Photoshop 4's Type Tool draws its text into one at 4x size and
+     * reads the bits itself to make the anti-aliased text */
+    if (depth == 1) rb = ((w + 15) >> 4) * 2;
+    else if (depth != 0 && depth != 8) Log("NewGWorld: depth %d requested, using 8\n", depth);
     buf = MMNewPtr(rb * h, 1);
     pmh = NewPixMapH();
     if (!buf || !pmh) return 0;
@@ -1721,8 +2457,14 @@ static ULONG NewGW(R4 *b, int depth, ULONG ctab)
     WW(p + 16, b->t); WW(p + 18, b->l); WW(p + 20, b->b); WW(p + 22, b->r);
     RgnSet(RL(p + 24), b->t, b->l, b->b, b->r);
     WL(p + 108, MainGD);
-    /* own colour table: a copy of the one given, or the standard 8-bit table */
-    if (ctab && RL(ctab)) {
+    /* own colour table: a copy of the one given, or the standard 8-bit table - also when another
+     * depth was asked for (Photoshop 4.0 asks for 1-bit ones): a 2-colour table cannot describe our
+     * 8-bit pixels */
+    if (depth == 1) {
+        WW(pm + 32, 1); WW(pm + 34, 1); WW(pm + 36, 1);
+        cth = MMNewHandle(8 + 2 * 8, 1);            /* white, black */
+        if (cth) { ULONG t = RL(cth); WW(t + 6, 1); WW(t + 8, 0); WW(t + 10, 0xFFFF); WW(t + 12, 0xFFFF); WW(t + 14, 0xFFFF); WW(t + 16, 1); }
+    } else if (ctab && RL(ctab) && (depth == 0 || depth == 8)) {
         ULONG n = MMGetHandleSize(ctab);
         cth = MMNewHandle(n, 0);
         if (cth) memcpy((void *)RL(cth), (void *)RL(ctab), n);
@@ -1853,6 +2595,7 @@ void QDInstallTraps(void)
     SetTB(0xA873, T_SetPort);
     SetTB(0xA874, T_GetPort);
     SetTB(0xA875, T_SetPortBits);
+    SetTB(0xAA06, T_SetPortPix);
     SetTB(0xA876, T_PortSize);
     SetTB(0xA877, T_MovePortTo);
     SetTB(0xA878, T_SetOrigin);
@@ -1885,11 +2628,14 @@ void QDInstallTraps(void)
     SetTB(0xA88C, T_StringWidth);
     SetTB(0xA886, T_TextWidth);
     SetTB(0xA88B, T_GetFontInfo);
+    SetTB(0xA835, T_FontMetrics);
     SetTB(0xA8A1, T_FrameRect);
     SetTB(0xA8A2, T_PaintRect);
     SetTB(0xA8A3, T_EraseRect);
     SetTB(0xA8A4, T_InvertRect);
     SetTB(0xA8A5, T_FillRect);
+    SetTB(0xA8F9, T_MapPt);
+    SetTB(0xA8FA, T_MapRect);
     SetTB(0xAA0E, T_FillCRect);
     SetTB(0xA8B7, T_FrameOval);
     SetTB(0xA8B8, T_PaintOval);
@@ -1913,6 +2659,7 @@ void QDInstallTraps(void)
     SetTB(0xA8EC, T_CopyBits);
     SetTB(0xA8EB, T_StdBits);
     SetTB(0xA8EF, T_ScrollRect);
+    SetTB(0xA8D7, T_BitMapToRegion);
     SetTB(0xA8D8, T_NewRgn);
     SetTB(0xA8D9, T_DisposeRgn);
     SetTB(0xA8DC, T_CopyRgn);
@@ -1955,6 +2702,7 @@ void QDInstallTraps(void)
     SetTB(0xAA3F, T_SetEntries);
     SetTB(0xAA2A, T_GetMainDevice);
     SetTB(0xAA29, T_GetDeviceList);
+    SetTB(0xAA27, T_GetMaxDevice);
     SetTB(0xAA32, T_GetGDevice);
     SetTB(0xAA31, T_SetGDevice);
     SetTB(0xAA2B, T_GetNextDevice);
@@ -1967,11 +2715,15 @@ void QDInstallTraps(void)
     SetTB(0xAA0A, T_PenPixPat);
     SetTB(0xAA0B, T_BackPixPat);
     SetTB(0xAA03, T_NewPixMap);
+    SetTB(0xA8EA, T_SetStdProcs);
+    SetTB(0xAA4E, T_SetStdCProcs);
     SetTB(0xAA04, T_DisposePixMap);
     SetTB(0xAA05, T_CopyPixMap);
     SetTB(0xA9BC, T_GetPicture);
     SetTB(0xA8F6, T_DrawPicture);
     SetTB(0xA8F5, T_KillPicture);
+    SetTB(0xA8F3, T_OpenPicture);
+    SetTB(0xA8F4, T_ClosePicture);
     SetTB(0xAB1D, T_QDExtensions);
     (void)T_GetGrayRgnHandle;
 }

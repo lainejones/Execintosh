@@ -57,6 +57,18 @@ static double Rint(double x)            /* round to nearest, ties to even */
     return fmod(f, 2.0) == 0 ? f : f + 1;
 }
 
+/* to an integer by the environment's rounding direction (bits 13-14: nearest, upward, downward, toward
+ * zero). Always to nearest before: Photoshop 4.0 maps screen points to image pixels this way, and a
+ * pencil line drawn at 66.7% landed on rows its reduced view leaves out */
+static double RoundEnv(double x)
+{    switch ((Env >> 13) & 3) {
+    case 1: return ceil(x);
+    case 2: return floor(x);
+    case 3: return x < 0 ? ceil(x) : floor(x);
+    }
+    return Rint(x);
+}
+
 static double Get(ULONG a, int fmt)
 {
     union { ULONG l[2]; double d; float f; } u;
@@ -82,11 +94,11 @@ static void Put(double x, ULONG a, int fmt)
     case F_EXT: DToExt(x, a); break;
     case F_DBL: u.d = x; WL(a, u.l[0]); WL(a + 4, u.l[1]); break;
     case F_SGL: u.f = (float)x; WL(a, u.l[0]); break;
-    case F_INT: x = Rint(x); WW(a, isnan(x) || x < -32768 || x > 32767 ? 0x8000 : (UWORD)(WORD)x); break;
-    case F_LNG: x = Rint(x); WL(a, isnan(x) || x < -2147483648.0 || x > 2147483647.0 ? 0x80000000UL : (ULONG)(LONG)x); break;
+    case F_INT: x = RoundEnv(x); WW(a, isnan(x) || x < -32768 || x > 32767 ? 0x8000 : (UWORD)(WORD)x); break;
+    case F_LNG: x = RoundEnv(x); WL(a, isnan(x) || x < -2147483648.0 || x > 2147483647.0 ? 0x80000000UL : (ULONG)(LONG)x); break;
     case F_COMP: {
         long long v;
-        x = Rint(x);
+        x = RoundEnv(x);
         v = isnan(x) || fabs(x) >= 9.2e18 ? (long long)0x8000000000000000ULL : (long long)x;
         WL(a, (ULONG)(v >> 32)); WL(a + 4, (ULONG)v);
         break;
@@ -155,7 +167,7 @@ static ULONG T_FP68K(Regs *r, ULONG sp)
     switch (o) {
     /* one operand (the destination): pop 6 */
     case 0x12: DToExt(sqrt(ExtToD(dst)), dst); return sp + 6;              /* FOSQRT */
-    case 0x14: DToExt(Rint(ExtToD(dst)), dst); return sp + 6;              /* FORTI */
+    case 0x14: DToExt(RoundEnv(ExtToD(dst)), dst); return sp + 6;          /* FORTI */
     case 0x16: d = ExtToD(dst); DToExt(d < 0 ? ceil(d) : floor(d), dst); return sp + 6;   /* FOTTI */
     case 0x0D: WW(dst, RW(dst) ^ 0x8000); return sp + 6;                   /* FONEG */
     case 0x0F: WW(dst, RW(dst) & 0x7FFF); return sp + 6;                   /* FOABS */
@@ -164,7 +176,9 @@ static ULONG T_FP68K(Regs *r, ULONG sp)
         else if (isnan(d) || isinf(d)) DToExt(fabs(d), dst);
         else { int e; frexp(d, &e); DToExt(e - 1, dst); }
         return sp + 6;
-    case 0x01: Env = RW(dst); return sp + 6;                               /* FOSETENV */
+    case 0x01: Env = RW(dst);                                              /* FOSETENV */
+        { static UWORD seen; if ((Env & 0x6000) && !(seen & (1 << ((Env >> 13) & 3)))) { seen |= 1 << ((Env >> 13) & 3); Log("SANE rounding direction %d set\n", (Env >> 13) & 3); } }
+        return sp + 6;
     case 0x03: WW(dst, Env); return sp + 6;                                /* FOGETENV */
     case 0x05: Halt = RL(dst); return sp + 6;                              /* FOSETHV */
     case 0x07: WL(dst, Halt); return sp + 6;                               /* FOGETHV */
@@ -206,7 +220,69 @@ static ULONG T_FP68K(Regs *r, ULONG sp)
     return sp + 10;
 }
 
+/* Pack5 = Elems68K, the elementary functions (Photoshop 2.0). Operands are extended, by address:
+ * opword, dst (one operand), then src for $8000 opwords (dst := f(dst, src); xpwri's src is a 16-bit
+ * integer), then a third for $C000 ones (compound/annuity: dst := f(src = rate, third = periods)). */
+static ULONG T_Elems68K(Regs *r, ULONG sp)
+{
+    UWORD op = RW(sp);
+    ULONG dst = RL(sp + 2), src = RL(sp + 6), thr = RL(sp + 10);
+    double x = ExtToD(dst), y;
+    int pop = 6 + ((op & 0x8000) ? 4 : 0) + ((op & 0xC000) == 0xC000 ? 4 : 0);
+    switch (op & 0x1F) {
+    case 0x00: x = log(x); break;                               /* FOLNX */
+    case 0x02: x = log(x) / M_LN2; break;                       /* FOLOG2X */
+    case 0x04: x = log1p(x); break;                             /* FOLN1X */
+    case 0x06: x = log1p(x) / M_LN2; break;                     /* FOLOG21X */
+    case 0x08: x = exp(x); break;                               /* FOEXPX */
+    case 0x0A: x = pow(2.0, x); break;                          /* FOEXP2X */
+    case 0x0C: x = expm1(x); break;                             /* FOEXP1X */
+    case 0x0E: x = pow(2.0, x) - 1.0; break;                    /* FOEXP21X */
+    case 0x10: x = pow(x, (double)SW(src)); break;              /* FOXPWRI */
+    case 0x12: x = pow(x, ExtToD(src)); break;                  /* FOXPWRY */
+    case 0x14: x = pow(1.0 + ExtToD(src), ExtToD(thr)); break;  /* FOCOMPOUNDX */
+    case 0x16: y = ExtToD(src);                                 /* FOANNUITYX */
+        x = y == 0 ? ExtToD(thr) : (1.0 - pow(1.0 + y, -ExtToD(thr))) / y; break;
+    case 0x18: x = sin(x); break;                               /* FOSINX */
+    case 0x1A: x = cos(x); break;                               /* FOCOSX */
+    case 0x1C: x = tan(x); break;                               /* FOTANX */
+    case 0x1E: x = atan(x); break;                              /* FOATANX */
+    default:
+        if (!Said[op & 0x1F]++) Log("Pack5 (Elems68K) opword $%04X not done\n", op);
+        return sp + pop;
+    }
+    DToExt(x, dst);
+    return sp + pop;
+}
+/* FORANDX ($0020): x := (7^5 * x) mod (2^31 - 1), the SANE random number generator */
+static ULONG T_Pack5(Regs *r, ULONG sp)
+{
+    if (RW(sp) == 0x0020) { ULONG dst = RL(sp + 2); DToExt(fmod(16807.0 * ExtToD(dst), 2147483647.0), dst); return sp + 6; }
+    return T_Elems68K(r, sp);
+}
+
+/* Fix2X/Frac2X(x): Extended - x on top, then the address of the result, which stays on the stack
+ * (a Pascal function result: only x is popped; popping both left Photoshop 4.0's stack 4 bytes off
+ * per call). X2Fix/X2Frac(VAR x): the extended's address on top, the Fixed/Fract result above it;
+ * out of range gives the largest value of that sign */
+static ULONG T_Fix2X(Regs *r, ULONG sp) { DToExt((LONG)RL(sp) / 65536.0, RL(sp + 4)); return sp + 4; }
+static ULONG T_Frac2X(Regs *r, ULONG sp) { DToExt((LONG)RL(sp) / 1073741824.0, RL(sp + 4)); return sp + 4; }
+static LONG ToFixed(double d)
+{
+    if (isnan(d)) return 0x7FFFFFFF;
+    if (d >= 2147483647.0) return 0x7FFFFFFF;
+    if (d <= -2147483648.0) return (LONG)0x80000000;
+    return (LONG)(d < 0 ? d - 0.5 : d + 0.5);
+}
+static ULONG T_X2Fix(Regs *r, ULONG sp) { WL(sp + 4, ToFixed(ExtToD(RL(sp)) * 65536.0)); return sp + 4; }
+static ULONG T_X2Frac(Regs *r, ULONG sp) { WL(sp + 4, ToFixed(ExtToD(RL(sp)) * 1073741824.0)); return sp + 4; }
+
 void SaneInstallTraps(void)
 {
+    SetTB(0xA843, T_Fix2X);
+    SetTB(0xA844, T_X2Fix);
+    SetTB(0xA845, T_Frac2X);
+    SetTB(0xA846, T_X2Frac);
     SetTB(0xA9EB, T_FP68K);
+    SetTB(0xA9EC, T_Pack5);
 }

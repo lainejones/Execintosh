@@ -5,6 +5,8 @@
 #include <dos/dos.h>
 #include <proto/exec.h>
 #include <proto/dos.h>
+#include <stdio.h>
+#include <math.h>
 #include <string.h>
 #include "mac.h"
 
@@ -15,6 +17,12 @@ extern struct ExecBase *SysBase;
 /* ---- OS utilities ---- */
 
 static void T_StripAddress(Regs *r, UWORD t) { }
+/* ADB Manager: no ADB devices (the mouse and keyboard are the Amiga's). Photoshop 4.0's Pressure
+ * Support extension asks GetADBInfo for a tablet at start; unimplemented, it stopped Execintosh. */
+static void T_CountADBs(Regs *r, UWORD t) { (void)t; r->d[0] = 0; }
+static void T_GetIndADB(Regs *r, UWORD t) { (void)t; r->d[0] = (ULONG)-1; }   /* no such device */
+static void T_ADBErr(Regs *r, UWORD t) { (void)t; r->d[0] = (ULONG)-1; }      /* GetADBInfo/SetADBInfo/ADBOp: error */
+static void T_ADBReInit(Regs *r, UWORD t) { (void)t; r->d[0] = 0; }
 static void T_Delay(Regs *r, UWORD t)
 {
     ULONG n = r->a[0];
@@ -30,6 +38,33 @@ static void T_CmpString(Regs *r, UWORD t)      /* EqualString: 0 = equal */
     for (i = 0; i < la; i++)
         if ((t & 0x0400) ? a[i] != b[i] : Lower(a[i]) != Lower(b[i])) { RES(r, 1); return; }
     RES(r, 0);
+}
+static UBYTE CaseChar(UBYTE c, int upper, int strip);
+static UBYTE StripChar(UBYTE c);
+/* RelString (A0, A1, D0 = lengths as for EqualString): -1/0/1. ,CASE ($0400) = case matters,
+ * ,MARKS ($0200) = diacriticals ignored */
+static void T_RelString(Regs *r, UWORD t)
+{
+    const UBYTE *a = (const UBYTE *)r->a[0], *b = (const UBYTE *)r->a[1];
+    int la = (UWORD)(r->d[0] >> 16), lb = (UWORD)r->d[0], i, res = 0;
+    for (i = 0; i < la && i < lb && !res; i++) {
+        UBYTE ca = a[i], cb = b[i];
+        if (t & 0x0200) { ca = StripChar(ca); cb = StripChar(cb); }
+        if (!(t & 0x0400)) { ca = CaseChar(ca, 1, 0); cb = CaseChar(cb, 1, 0); }
+        if (ca != cb) res = ca < cb ? -1 : 1;
+    }
+    if (!res && la != lb) res = la < lb ? -1 : 1;
+    RES(r, res);
+}
+/* GetString(id): the 'STR ' resource; NewString(s): a new StringHandle holding s */
+static ULONG T_GetString(Regs *r, ULONG sp) { WL(sp + 2, ResGet(0x53545220, SW(sp), 0)); return sp + 2; }
+static ULONG T_NewString(Regs *r, ULONG sp)
+{
+    const UBYTE *s = (const UBYTE *)RL(sp);
+    ULONG h = MMNewHandle(s[0] + 1, 0);
+    if (h) memcpy((void *)RL(h), s, s[0] + 1);
+    WL(sp + 4, h);
+    return sp + 4;
 }
 /* Mac Roman case and diacritics: each accented capital, its small letter, and the plain letter */
 static const UBYTE Accents[][3] = {
@@ -82,6 +117,50 @@ static void T_LwrText(Regs *r, UWORD t)
     }
     RES(r, 0);
 }
+/* SecondsToDate (D0 = seconds since 1904, A0 = DateTimeRec: year, month, day, hour, minute, second,
+ * dayOfWeek with 1 = Sunday) and DateToSeconds (A0 -> D0); Microsoft Word 5.1 */
+static int LeapY(int y) { return (y % 4 == 0 && y % 100 != 0) || y % 400 == 0; }
+static const UBYTE MonthLen[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+static ULONG T_Secs2Date(Regs *r, ULONG sp)
+{
+    ULONG s = r->d[0], days = s / 86400, rem = s % 86400, p = r->a[0];
+    int y = 1904, m = 0, dow = (days + 5) % 7 + 1;                   /* 1 Jan 1904 was a Friday */
+    for (;;) { ULONG n = LeapY(y) ? 366 : 365; if (days < n) break; days -= n; y++; }
+    for (;;) { ULONG n = MonthLen[m] + (m == 1 && LeapY(y)); if (days < n) break; days -= n; m++; }
+    WW(p, y); WW(p + 2, m + 1); WW(p + 4, days + 1);
+    WW(p + 6, rem / 3600); WW(p + 8, rem % 3600 / 60); WW(p + 10, rem % 60); WW(p + 12, dow);
+    return sp;
+}
+static ULONG T_Date2Secs(Regs *r, ULONG sp)
+{
+    ULONG p = r->a[0], days = 0;
+    int y = SW(p), m = SW(p + 2), i;
+    for (i = 1904; i < y; i++) days += LeapY(i) ? 366 : 365;
+    for (i = 0; i < m - 1 && i < 12; i++) days += MonthLen[i] + (i == 1 && LeapY(y));
+    days += SW(p + 4) - 1;
+    r->d[0] = days * 86400 + (ULONG)SW(p + 6) * 3600 + SW(p + 8) * 60 + SW(p + 10);
+    return sp;
+}
+/* Key1Trans / Key2Trans (low memory $29E, $2A2): the old keyboard translation routines, called
+ * directly - D2 = key code, D1 = modifiers (high byte), character back in D0. Microsoft Word 5.1 asks
+ * what the Return key gives; with nil there it jumped to address 0. The vectors point at a private
+ * trap and an rts. */
+#define KEYTRANS 0xAB81
+extern ULONG MacKeyChar(UWORD code);
+static ULONG T_KeyTrans(Regs *r, ULONG sp)
+{
+    r->d[0] = MacKeyChar((UWORD)((r->d[2] & 0x7F) | (r->d[1] & 0xFF00)));
+    return sp;
+}
+/* the PPC Toolbox (program linking; selector in D0): there is none. Gestalt 'ppc ' says so, but
+ * Microsoft Word 5.1 calls PPCInit all the same; it gets an error and goes on */
+static void T_PPC(Regs *r, UWORD t)
+{
+    static int said;
+    if (!said++) Log("PPC Toolbox call %ld: no PPC Toolbox, error -900\n", (long)(WORD)r->d[0]);
+    if (r->a[0]) WW(r->a[0] + 16, (UWORD)-900);      /* ioResult */
+    RES(r, -900);                                   /* notInitErr */
+}
 static void T_SysEnvirons(Regs *r, UWORD t)
 {
     ULONG p = r->a[0];
@@ -114,7 +193,15 @@ static void T_Gestalt(Regs *r, UWORD t)
     switch (sel) {
     case OST('v','e','r','s'): v = 2; break;
     case OST('e','v','n','t'): v = 1; break;                 /* AppleEvents present */
-    case OST('q','t','i','m'): v = 0x02108000; break;        /* QuickTime 2.1 (EnterMovies only; see T_Movies) */                 /* Gestalt Manager version */
+    case OST('q','t','i','m'): v = 0x02108000; break;        /* QuickTime 2.1 (EnterMovies only; see T_Movies) */
+    /* always there on System 7.5; Photoshop 4.0 refuses to start ("lacks the required hardware or
+     * system software") unless all four answer */
+    case OST('s','c','r','i'): v = 0x0750; break;            /* Script Manager version */
+    case OST('e','d','t','n'): v = 1; break;                 /* Edition Manager present (Pack11 says initErr) */
+    case OST('h','e','l','p'): v = 1; break;                 /* Help Manager present (balloons always off) */
+    case OST('a','l','i','s'): v = 1; break;                 /* Alias Manager present */
+    case OST('s','t','d','f'): v = 1; break;                 /* StandardGetFile/StandardPutFile/Custom... present
+                                                                (Photoshop 4.0 only beeps at Save without it) */
     case OST('s','y','s','v'): v = 0x0755; break;
     case OST('s','y','s','a'): v = 1; break;                 /* 68k */
     case OST('q','d',' ',' '): v = 0x0230; break;            /* 32-bit Color QuickDraw 1.3 */
@@ -180,7 +267,15 @@ int AENextEvent(ULONG e);
 int WinNextEvent(ULONG e, UWORD mask);
 static ULONG T_GetNextEvent(Regs *r, ULONG sp)
 {
-    int peek = !(r->pc && RW(r->pc - 2) == 0xA970);         /* EventAvail only looks */
+    /* EventAvail only looks. Which of the two this is: the trap being handled, not the word before the
+     * return address - a GetNextEvent patch (one of Photoshop 4.0's plug-ins) calls the original through
+     * a stub, and that GetNextEvent was taken for an EventAvail: the mouse-up after OK never left the
+     * queue and Photoshop waited for it forever */
+    UWORD tr; ULONG tpc;
+    extern void CurTrapInfo(UWORD *trap, ULONG *pc);
+    int peek;
+    CurTrapInfo(&tr, &tpc);
+    peek = (tr & 0x0BFF) == 0x0971 ? 1 : (tr & 0x0BFF) == 0x0970 ? 0 : !(r->pc && RW(r->pc - 2) == 0xA970);
     /* the Mac's order: activate events, then the queue (mouse, keys), then update events - an update
      * the program does not clear (SimCity 2000's newspaper loop ignores the other windows' updates)
      * must not hide the mouse clicks behind it */
@@ -195,6 +290,20 @@ static ULONG T_GetNextEvent(Regs *r, ULONG sp)
 }
 static ULONG T_WaitNextEvent(Regs *r, ULONG sp)
 {
+    /* the Mac's WaitNextEvent gets its event through GetNextEvent - the program's patch of it included.
+     * Photoshop 4.0's patch turns an activate event for a palette into one for its front document; past
+     * it, the document stayed inactive after a filter's Progress window */
+    extern ULONG TrapPatchTB(UWORD trap);
+    extern ULONG Call68kStack(ULONG addr, ULONG args, ULONG nbytes);
+    ULONG gne = TrapPatchTB(0xA970);
+    if (gne) {
+        UWORD a[4];
+        LONG res;
+        a[0] = RL(sp + 8) >> 16; a[1] = RL(sp + 8); a[2] = RW(sp + 12); a[3] = 0;
+        res = Call68kStack(gne, (ULONG)a, 8);
+        BOOLRES(sp + 14, ((res >> 24) & 0xFF) != 0);
+        return sp + 14;
+    }
     if (AENextEvent(RL(sp + 8)) || WinNextEvent(RL(sp + 8), RW(sp + 12) & (1 << 8)) || InputEvent(RL(sp + 8), RW(sp + 12), 0)
         || WinNextEvent(RL(sp + 8), RW(sp + 12) & (1 << 6))) { BOOLRES(sp + 14, 1); return sp + 14; }
     NullEvent(RL(sp + 8)); BOOLRES(sp + 14, 0); return sp + 14;
@@ -219,9 +328,16 @@ void CursorRemap(void)
     DisplayCursorImage(pix, CurMsk, CurHX, CurHY);
 }
 /* a 1-bit cursor: data and mask (16 words each) and the hot spot (v, h) */
+static UWORD LastBW[32];
+static int LastHV, LastHH, LastBWOK;     /* the 1-bit cursor now set (0 after a colour cursor) */
 static void CursorBW(const UWORD *data, const UWORD *mask, int hv, int hh)
 {
     int y, x;
+    /* the cursor that is set already: nothing to do. Word 5.1 calls SetCursor on every pass of its
+     * main loop; matching 256 pixels to the colour table each time took most of the time of a new
+     * document (over 20 seconds on the A4000) */
+    if (LastBWOK && hv == LastHV && hh == LastHH && !memcmp(LastBW, data, 32) && !memcmp(LastBW + 16, mask, 32)) return;
+    memcpy(LastBW, data, 32); memcpy(LastBW + 16, mask, 32); LastHV = hv; LastHH = hh; LastBWOK = 1;
     for (y = 0; y < 16; y++)
         for (x = 0; x < 16; x++) {
             int i = y * 16 + x, d = data[y] & (0x8000 >> x), m = mask[y] & (0x8000 >> x);
@@ -275,7 +391,7 @@ static ULONG T_SetCCursor(Regs *r, ULONG sp)
             else CurRGB[i * 3] = CurRGB[i * 3 + 1] = CurRGB[i * 3 + 2] = d1 ? 0 : 0xFFFF;
         }
     CurHX = SW(c + 86); CurHY = SW(c + 84);
-    CursorRemap();
+    LastBWOK = 0; CursorRemap();
     return sp + 4;
 }
 static ULONG T_InitCursor(Regs *r, ULONG sp) { ArrowCursor(); CursorInit(); return sp; }
@@ -306,6 +422,254 @@ static ULONG T_ShowCursor(Regs *r, ULONG sp)
 }
 static ULONG T_Pop4(Regs *r, ULONG sp) { return sp + 4; }
 
+/* Munger(h, offset, ptr1, len1, ptr2, len2): LONG (Photoshop's window titles). Finds ptr1/len1 in h
+ * from offset (ptr1 NIL: the target is len1 bytes at offset; len1 < 0: up to the end); ptr2 NIL
+ * returns where the target is; otherwise it is replaced by ptr2/len2 and the offset after the
+ * replacement is returned. Not found / offset past the end: negative. */
+static ULONG T_Munger(Regs *r, ULONG sp)
+{
+    LONG len2 = RL(sp), len1 = RL(sp + 8), off = RL(sp + 16);
+    ULONG p2 = RL(sp + 4), p1 = RL(sp + 12), h = RL(sp + 20);
+    LONG size = MMGetHandleSize(h), at = -1;
+    if (!h || !RL(h) || off < 0 || off > size) { WL(sp + 24, (ULONG)-1); return sp + 24; }
+    if (!p1) {
+        at = off;
+        if (len1 < 0 || off + len1 > size) len1 = size - off;
+    } else {
+        LONG i;
+        if (len1 < 0) len1 = 0;
+        if (!len1) at = off;
+        else for (i = off; i + len1 <= size; i++)
+            if (!memcmp((UBYTE *)RL(h) + i, (UBYTE *)p1, len1)) { at = i; break; }
+    }
+    if (at < 0 || !p2) { WL(sp + 24, at); return sp + 24; }
+    if (len2 < 0) len2 = 0;
+    if (len2 != len1) {
+        LONG ns = size - len1 + len2;
+        if (len2 > len1 && MMSetHandleSize(h, ns)) { WL(sp + 24, (ULONG)-1); return sp + 24; }
+        memmove((UBYTE *)RL(h) + at + len2, (UBYTE *)RL(h) + at + len1, size - at - len1);
+        if (len2 < len1) MMSetHandleSize(h, ns);
+    }
+    if (len2) memmove((UBYTE *)RL(h) + at, (UBYTE *)p2, len2);
+    WL(sp + 24, at + len2);
+    return sp + 24;
+}
+
+/* ---- Pack6, International Utilities (Photoshop 2.0), US conventions: no 'itl' resources without a System
+ * file, so IUGetIntl builds them ---- */
+
+static ULONG Itl0, Itl1;
+static const char *const DayNm[7] = { "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
+static const char *const MonNm[12] = { "January", "February", "March", "April", "May", "June", "July",
+                                       "August", "September", "October", "November", "December" };
+static void PStr(UBYTE *d, const char *s) { d[0] = strlen(s); memcpy(d + 1, s, d[0]); }
+static ULONG IntlRes(int id)
+{
+    UBYTE *p;
+    int i;
+    if (id == 0) {
+        static const UBYTE i0[32] = { '.', ',', ';', '$', 0, 0, 0xD0, 0, 0x40, '/', 0xFF, 0, 'A', 'M', 0, 0,
+                                      'P', 'M', 0, 0, ':', 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0x00, 0x01 };
+        if (!Itl0 && (Itl0 = MMNewHandle(32, 1))) memcpy((UBYTE *)RL(Itl0), i0, 32);
+        return Itl0;
+    }
+    if (id != 1) return 0;
+    if (Itl1 || !(Itl1 = MMNewHandle(332, 1))) return Itl1;
+    p = (UBYTE *)RL(Itl1);
+    for (i = 0; i < 7; i++) PStr(p + 16 * i, DayNm[i]);
+    for (i = 0; i < 12; i++) PStr(p + 112 + 16 * i, MonNm[i]);
+    p[304] = 0; p[305] = 0x00; p[306] = 0xFF; p[307] = 3;  /* suppressDay, lngDateFmt, dayLeading0, abbrLen */
+    p[312] = 1; p[313] = ',';  p[314] = ' ';              /* st1 ", "  (st0..st4 are 4-byte strings) */
+    p[316] = 1; p[317] = ' ';                              /* st2 " " */
+    p[320] = 2; p[321] = ','; p[322] = ' ';                /* st3 ", " */
+    p[328] = 0x00; p[329] = 0x01;                          /* intl1Vers */
+    return Itl1;
+}
+/* Mac seconds since 1904 -> y, m (1-12), d, h, mi, s, weekday (0 = Sunday) */
+static void MacDate(ULONG secs, int *y, int *mo, int *d, int *h, int *mi, int *s, int *wd)
+{
+    static const UBYTE ml[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    ULONG days = secs / 86400, t = secs % 86400;
+    int yy = 1904, m = 0;
+    *wd = (days + 5) % 7;                                  /* 1 Jan 1904 was a Friday */
+    for (;;) { int yl = (yy & 3) ? 365 : 366; if (days < (ULONG)yl) break; days -= yl; yy++; }
+    for (;;) { int l = ml[m] + (m == 1 && !(yy & 3)); if (days < (ULONG)l) break; days -= l; m++; }
+    *y = yy; *mo = m + 1; *d = days + 1; *h = t / 3600; *mi = t / 60 % 60; *s = t % 60;
+}
+static ULONG T_Pack6(Regs *r, ULONG sp)
+{
+    UWORD sel = RW(sp);
+    sp += 2;
+    switch (sel) {
+    case 0: case 14: {                          /* IUDate(P)String(dateTime, form, VAR result) */
+        int y, mo, d, h, mi, s, wd;
+        UBYTE form = RB(sp + 4);
+        char b[64];
+        MacDate(RL(sp + (sel ? 10 : 6)), &y, &mo, &d, &h, &mi, &s, &wd);
+        if (form == 0) sprintf(b, "%d/%d/%02d", mo, d, y % 100);
+        else if (form == 1) sprintf(b, "%.3s, %.3s %d, %d", DayNm[wd], MonNm[mo - 1], d, y);
+        else sprintf(b, "%s, %s %d, %d", DayNm[wd], MonNm[mo - 1], d, y);
+        PStr((UBYTE *)RL(sp), b);
+        return sp + (sel ? 14 : 10);
+    }
+    case 2: case 16: {                          /* IUTime(P)String(dateTime, wantSeconds, VAR result) */
+        int y, mo, d, h, mi, s, wd;
+        char b[32];
+        MacDate(RL(sp + (sel ? 10 : 6)), &y, &mo, &d, &h, &mi, &s, &wd);
+        if (RB(sp + 4)) sprintf(b, "%d:%02d:%02d %s", (h + 11) % 12 + 1, mi, s, h < 12 ? "AM" : "PM");
+        else sprintf(b, "%d:%02d %s", (h + 11) % 12 + 1, mi, h < 12 ? "AM" : "PM");
+        PStr((UBYTE *)RL(sp), b);
+        return sp + (sel ? 14 : 10);
+    }
+    case 4: WW(sp, 0); return sp;               /* IUMetric: FALSE */
+    case 6: WL(sp + 2, IntlRes(SW(sp))); return sp + 2;   /* IUGetIntl(theID): Handle */
+    case 8: return sp + 10;                     /* IUSetIntl(refNum, theID, intlHandle): ignored */
+    case 10: case 12: {                         /* IUMag(ID)String(aPtr, bPtr, aLen, bLen): -1/0/1 */
+        const UBYTE *a = (const UBYTE *)RL(sp + 8), *b = (const UBYTE *)RL(sp + 4);
+        int la = RW(sp + 2), lb = RW(sp), i, res = 0;
+        for (i = 0; i < la && i < lb && !res; i++) {
+            int ca = sel == 12 ? a[i] : CaseChar(a[i], 1, 1), cb = sel == 12 ? b[i] : CaseChar(b[i], 1, 1);
+            if (ca != cb) res = ca < cb ? -1 : 1;
+        }
+        if (!res && la != lb) res = la < lb ? -1 : 1;
+        WW(sp + 12, res);
+        return sp + 12;
+    }
+    }
+    Fatal("Pack6 (International Utilities) selector %d not implemented", sel);
+    return sp;
+}
+
+/* Pack11, the Edition Manager (publish and subscribe): InitEditionPack answers editionMgrInitErr, so a
+ * program (Photoshop 2.0) leaves it alone; anything else is an error too */
+static ULONG T_Pack11(Regs *r, ULONG sp)
+{
+    UWORD sel = r->d[0];
+    int args = (sel >> 8) * 2;
+    /* InitEditionPack (0) succeeds now that Gestalt 'edtn' says present (Photoshop 4.0 stops at
+     * start-up otherwise); the rest - publishers and subscribers - say editionMgrInitErr */
+    if ((sel & 0xFF) != 0) Log("Pack11 (Edition Manager) selector $%04X: no Edition Manager\n", sel);
+    WW(sp + args, (sel & 0xFF) ? (UWORD)-450 : 0);
+    return sp + args;
+}
+
+/* PrGlue ($A8FD), the Printing Manager: no printer to print on, but a program sets up its print record
+ * at the start (Photoshop 2.0). Selector long on top; its bits 8-15 = bytes of parameters. PrOpen and
+ * friends succeed, PrintDefault fills a US Letter page at 72 dpi, the dialogs are cancelled. */
+static WORD PrErr;
+static void PrDefault(ULONG hp)
+{
+    ULONG p;
+    if (!hp || !(p = RL(hp)) || MMGetHandleSize(hp) < 120) return;
+    memset((void *)p, 0, 120);
+    WW(p, 3);                                                   /* iPrVersion */
+    WW(p + 2, 0); WW(p + 4, 72); WW(p + 6, 72);                 /* prInfo: iDev, iVRes, iHRes */
+    WW(p + 8, 0); WW(p + 10, 0); WW(p + 12, 734); WW(p + 14, 576);       /* rPage */
+    WW(p + 16, -30); WW(p + 18, -18); WW(p + 20, 762); WW(p + 22, 594);  /* rPaper */
+    WW(p + 24, 0x0300); WW(p + 26, 792); WW(p + 28, 612);       /* prStl: wDev, iPageV, iPageH */
+    memcpy((void *)(p + 32), (void *)(p + 2), 14);              /* prInfoPT */
+    WW(p + 62, 1); WW(p + 64, 9999); WW(p + 66, 1);             /* prJob: first, last page, copies */
+}
+static ULONG T_PrGlue(Regs *r, ULONG sp)
+{
+    /* parameter bytes in bits 8-15: PrOpenDoc $04000C00 has 12, PrSetError $C0000200 2 (bits 16-23
+     * were used: right only for PrintDefault/PrValidate & co, and PrSetError's 2 bytes left Photoshop
+     * 4.0's stack two bytes off) */
+    ULONG sel = RL(sp), res = sp + 4 + ((sel >> 8) & 0xFF);
+    switch (sel >> 24) {
+    case 0xC8: case 0xD0: case 0x80: case 0x88: case 0x94: case 0x90: case 0x9C: PrErr = 0; return res;   /* PrOpen, PrClose, PrDrvrOpen/Close, PrCtlCall, PrPurge, PrNoPurge */
+    case 0xBA: WW(res, PrErr); return res;                      /* PrError */
+    case 0xC0: PrErr = SW(sp + 4); return res;                  /* PrSetError */
+    case 0x20: PrDefault(RL(sp + 4)); return res;               /* PrintDefault */
+    case 0x52: WW(res, 0); return res;                          /* PrValidate: unchanged */
+    case 0x2A: case 0x32: WW(res, 0); return res;               /* PrStlDialog, PrJobDialog: cancelled */
+    case 0x58: return res;                                      /* PrJobMerge */
+    case 0x70: if (RL(sp + 4)) WW(RL(sp + 4) + 2, 2); return res;   /* PrGeneral: iError = opNotImpl (Photoshop 4.0) */
+    }
+    { static int n; if (n++ < 8) Log("PrGlue $%08lX: no printing\n", sel); }
+    PrErr = -128;                                               /* iPrAbort */
+    if ((sel >> 24) == 0x04 || (sel >> 24) == 0x10) WL(res, 0); /* PrOpenDoc, PrOpenPage-style results */
+    return res;
+}
+
+/* Pack12, the Color Picker package: the colour-space conversions (Photoshop 2.0's own picker uses them).
+ * SmallFract = 0..65535 for 0..1; records go by address: (src, VAR dst) = sp+6, sp+2 */
+static double Frac(ULONG a, int i) { return RW(a + 2 * i) / 65535.0; }
+static void SetFrac(ULONG a, int i, double v)
+{
+    if (v < 0) v = 0; else if (v > 1) v = 1;
+    WW(a + 2 * i, (UWORD)(v * 65535.0 + 0.5));
+}
+static void HsvToRgb(double h, double s, double v, double *r, double *g, double *b)
+{
+    double f, p, q, t;
+    int i;
+    if (s <= 0) { *r = *g = *b = v; return; }
+    h = h * 6.0; if (h >= 6.0) h = 0;
+    i = (int)h; f = h - i;
+    p = v * (1 - s); q = v * (1 - s * f); t = v * (1 - s * (1 - f));
+    switch (i) {
+    case 0: *r = v; *g = t; *b = p; break;
+    case 1: *r = q; *g = v; *b = p; break;
+    case 2: *r = p; *g = v; *b = t; break;
+    case 3: *r = p; *g = q; *b = v; break;
+    case 4: *r = t; *g = p; *b = v; break;
+    default: *r = v; *g = p; *b = q; break;
+    }
+}
+static void RgbToHsv(double r, double g, double b, double *h, double *s, double *v)
+{
+    double mx = r > g ? (r > b ? r : b) : (g > b ? g : b), mn = r < g ? (r < b ? r : b) : (g < b ? g : b), d = mx - mn;
+    *v = mx; *s = mx > 0 ? d / mx : 0;
+    if (d <= 0) { *h = 0; return; }
+    if (mx == r) *h = (g - b) / d; else if (mx == g) *h = 2 + (b - r) / d; else *h = 4 + (r - g) / d;
+    *h /= 6; if (*h < 0) *h += 1;
+}
+static ULONG T_Pack12(Regs *r, ULONG sp)
+{
+    UWORD sel = RW(sp);
+    ULONG dst = RL(sp + 2), src = RL(sp + 6);
+    double a, b, c, x, y, z;
+    switch (sel) {
+    case 1: WW(sp + 6, RL(sp + 2) >= 0x10000 ? 0xFFFF : (UWORD)RL(sp + 2)); return sp + 6;   /* Fix2SmallFract */
+    case 2: WL(sp + 4, RW(sp + 2)); return sp + 4;                                          /* SmallFract2Fix */
+    case 3: case 4:                                     /* CMY2RGB, RGB2CMY: 1 - x */
+        SetFrac(dst, 0, 1 - Frac(src, 0)); SetFrac(dst, 1, 1 - Frac(src, 1)); SetFrac(dst, 2, 1 - Frac(src, 2));
+        return sp + 10;
+    case 7:                                             /* HSV2RGB */
+        HsvToRgb(Frac(src, 0), Frac(src, 1), Frac(src, 2), &x, &y, &z);
+        SetFrac(dst, 0, x); SetFrac(dst, 1, y); SetFrac(dst, 2, z);
+        return sp + 10;
+    case 8:                                             /* RGB2HSV */
+        RgbToHsv(Frac(src, 0), Frac(src, 1), Frac(src, 2), &x, &y, &z);
+        SetFrac(dst, 0, x); SetFrac(dst, 1, y); SetFrac(dst, 2, z);
+        return sp + 10;
+    case 5: {                                           /* HSL2RGB */
+        double h = Frac(src, 0), s = Frac(src, 1), l = Frac(src, 2), v = l <= 0.5 ? l * (1 + s) : l + s - l * s;
+        double sv = v > 0 ? 2 * (v - l) / v : 0;
+        HsvToRgb(h, sv, v, &x, &y, &z);
+        SetFrac(dst, 0, x); SetFrac(dst, 1, y); SetFrac(dst, 2, z);
+        return sp + 10;
+    }
+    case 6:                                             /* RGB2HSL */
+        a = Frac(src, 0); b = Frac(src, 1); c = Frac(src, 2);
+        RgbToHsv(a, b, c, &x, &y, &z);
+        {
+            double mx = z, mn = a < b ? (a < c ? a : c) : (b < c ? b : c), l = (mx + mn) / 2, d = mx - mn;
+            SetFrac(dst, 0, x);
+            SetFrac(dst, 1, d <= 0 ? 0 : l <= 0.5 ? d / (mx + mn) : d / (2 - mx - mn));
+            SetFrac(dst, 2, l);
+        }
+        return sp + 10;
+    case 9:                                             /* GetColor(where, prompt, inColor, VAR outColor): cancelled */
+        memcpy((void *)RL(sp + 2), (void *)RL(sp + 6), 6);
+        WW(sp + 18, 0);
+        return sp + 18;
+    }
+    Fatal("Pack12 (Color Picker) selector %d not implemented", sel);
+    return sp;
+}
+
 /* ---- Script Manager: just what Warcraft asks for (keyboard layout for its command keys) ---- */
 
 extern ULONG MacKeyChar(UWORD code);
@@ -317,6 +681,46 @@ static ULONG T_ScriptUtil(Regs *r, ULONG sp)
     if (sel == 0x84020008) {                    /* GetScriptManagerVariable(selector) */
         UWORD v = RW(sp + 4);
         WL(res, v == 0x26 ? (ULONG)FakeKCHR : 0);   /* smKCHRCache: KeyTranslate ignores the table */
+    } else if (sel == 0x8404000C) {             /* GetScriptVariable(script, verb): the Roman script's */
+        UWORD verb = RW(sp + 4);
+        WORD script = SW(sp + 6);
+        ULONG v = 0;
+        /* only Roman (0; -1 system, -2 current) is installed: Photoshop 4 asks whether Japanese (1) is
+         * enabled, and with a yes acts as on a Japanese system */
+        if (script == 0 || script == -1 || script == -2) switch (verb) {
+        case 0: v = 0x0710; break;                  /* smScriptVersion */
+        case 4: v = 1; break;                       /* smScriptEnabled */
+        case 12: v = 0; break;                      /* smScriptSysFond: Chicago */
+        case 14: v = 3; break;                      /* smScriptAppFond: Geneva */
+        case 78: v = (4UL << 16) | 9; break;        /* smScriptMonoFondSize: Monaco 9 */
+        case 80: v = (3UL << 16) | 12; break;       /* smScriptPrefFondSize */
+        case 82: v = (3UL << 16) | 9; break;        /* smScriptSmallFondSize: Geneva 9 */
+        case 84: v = 12; break;                     /* smScriptSysFondSize: Chicago 12 */
+        case 86: v = (3UL << 16) | 12; break;       /* smScriptAppFondSize: Geneva 12 */
+        case 88: v = (3UL << 16) | 9; break;        /* smScriptHelpFondSize: Geneva 9 */
+        case 90: v = 0x7F; break;                   /* smScriptValidStyles */
+        }
+        WL(res, v);
+    } else if (sel == 0x820E0018) {
+        /* Transliterate(srcHandle, dstHandle, target, srcMask): OSErr - the text copied, with the case
+         * changed when target says so (smTransUpper $8000, smTransLower $4000). Microsoft Word 5.1 calls
+         * it at start; with nothing in dstHandle it crashed */
+        ULONG src = RL(sp + 14), dst = RL(sp + 10), n2, i;
+        UWORD target = RW(sp + 8);
+        WORD err = -50;
+        if (src && dst && RL(src)) {
+            n2 = MMGetHandleSize(src);
+            if (!MMSetHandleSize(dst, n2) && (RL(dst) || !n2)) {
+                for (i = 0; i < n2; i++) {
+                    UBYTE c = RB(RL(src) + i);
+                    if ((target & 0x8000) && c >= 'a' && c <= 'z') c -= 32;
+                    else if ((target & 0x4000) && c >= 'A' && c <= 'Z') c += 32;
+                    WB(RL(dst) + i, c);
+                }
+                err = 0;
+            } else err = -108;
+        }
+        WW(res, err);
     } else {
         ULONG rs = (sel >> 24) & 0x7F, i;           /* result size */
         if (n++ < 16) Log("ScriptUtil $%08lX: not implemented, result 0\n", sel);
@@ -339,6 +743,18 @@ static ULONG T_BitTst(Regs *r, ULONG sp)
     ULONG p = RL(sp + 4) + (n >> 3);
     BOOLRES(sp + 8, RB(p) & (0x80 >> (n & 7)));
     return sp + 8;
+}
+/* BitAnd/BitXor/BitOr(long1, long2), BitNot(long), BitShift(long, count): LONGINT (Photoshop 4.0's own MDEF) */
+static ULONG T_BitAnd(Regs *r, ULONG sp) { WL(sp + 8, RL(sp + 4) & RL(sp)); return sp + 8; }
+static ULONG T_BitXor(Regs *r, ULONG sp) { WL(sp + 8, RL(sp + 4) ^ RL(sp)); return sp + 8; }
+static ULONG T_BitOr(Regs *r, ULONG sp) { WL(sp + 8, RL(sp + 4) | RL(sp)); return sp + 8; }
+static ULONG T_BitNot(Regs *r, ULONG sp) { WL(sp + 4, ~RL(sp)); return sp + 4; }
+static ULONG T_BitShift(Regs *r, ULONG sp)
+{
+    WORD n = SW(sp) % 32;
+    ULONG v = RL(sp + 2);
+    WL(sp + 6, n >= 0 ? v << n : v >> -n);
+    return sp + 6;
 }
 static ULONG T_BitSet(Regs *r, ULONG sp) { LONG n = RL(sp); ULONG p = RL(sp + 4) + (n >> 3); WB(p, RB(p) | (0x80 >> (n & 7))); return sp + 8; }
 static ULONG T_BitClr(Regs *r, ULONG sp) { LONG n = RL(sp); ULONG p = RL(sp + 4) + (n >> 3); WB(p, RB(p) & ~(0x80 >> (n & 7))); return sp + 8; }
@@ -388,6 +804,26 @@ static ULONG T_PtInRect(Regs *r, ULONG sp)
     return sp + 8;
 }
 static ULONG T_EqualPt(Regs *r, ULONG sp) { BOOLRES(sp + 8, RL(sp) == RL(sp + 4)); return sp + 8; }
+static ULONG T_AddPt(Regs *r, ULONG sp)         /* (src, VAR dst): dst += src */
+{ ULONG d = RL(sp); WW(d, RW(d) + RW(sp + 4)); WW(d + 2, RW(d + 2) + RW(sp + 6)); return sp + 8; }
+static ULONG T_SubPt(Regs *r, ULONG sp)         /* (src, VAR dst): dst -= src */
+{ ULONG d = RL(sp); WW(d, RW(d) - RW(sp + 4)); WW(d + 2, RW(d + 2) - RW(sp + 6)); return sp + 8; }
+static ULONG T_SetFractEnable(Regs *r, ULONG sp) { WB(0x0BF4, RB(sp)); return sp + 2; }   /* low memory FractEnable */
+/* FontDispatch (D0 selector): no outline fonts here, so all bitmap answers */
+static ULONG T_FontDispatch(Regs *r, ULONG sp)
+{
+    static UBYTE outPref, preserve;
+    switch ((UWORD)r->d[0]) {
+    case 0: WW(sp + 4, 0); return sp + 4;                      /* IsOutline(numer, denom): FALSE */
+    case 1: outPref = RB(sp); return sp + 2;                    /* SetOutlinePreferred */
+    case 9: WW(sp, outPref ? 0x0100 : 0); return sp;            /* GetOutlinePreferred */
+    case 0xA: preserve = RB(sp); return sp + 2;                 /* SetPreserveGlyph */
+    case 0xB: WW(sp, preserve ? 0x0100 : 0); return sp;         /* GetPreserveGlyph */
+    case 0xC: WW(sp, 0); return sp;                             /* FlushFonts: noErr */
+    }
+    Fatal("FontDispatch selector %ld not implemented", r->d[0] & 0xFFFF);
+    return sp;
+}
 static ULONG T_InsetRect(Regs *r, ULONG sp)
 {
     WORD dv = SW(sp), dh = SW(sp + 2);
@@ -496,10 +932,22 @@ static ULONG T_OSDispatch(Regs *r, ULONG sp)
         WW(a + 4, 0); return a + 4;
     case 0x3D: {                                        /* SameProcess(psn1, psn2, VAR same) */
         ULONG p1 = RL(a + 8), p2 = RL(a + 4);
-        WW(RL(a), (RL(p1) == RL(p2) && RL(p1 + 4) == RL(p2 + 4)) ? 0x0100 : 0);
+        /* a Boolean is one byte: a word here went over the next byte (Photoshop 3.0.4 keeps it at
+         * an odd address right below a saved pointer, and crashed after its splash) */
+        WB(RL(a), (RL(p1) == RL(p2) && RL(p1 + 4) == RL(p2 + 4)) ? 1 : 0);
         WW(a + 12, 0);
         return a + 12;
     }
+    case 0x02: {                                        /* an old MultiFinder call of Microsoft Word 5.1: no
+                                                         * arguments, a long result (seen from its call) */
+        static int said; if (!said++) Log("OSDispatch $0002 (old MultiFinder call): result 0\n");
+        WL(a, 0); return a;
+    }
+    case 0x35: case 0x46:                               /* GetProcessSerialNumberFromPortName, GetPortNameFrom-
+                                                         * ProcessSerialNumber (2 pointers): no PPC ports (Word 5.1) */
+        WW(a + 8, (UWORD)-903); return a + 8;           /* noPortErr */
+    case 0x45:                                          /* GetSpecificHighLevelEvent(filter, data, VAR err): none */
+        if (RL(a)) WW(RL(a), (UWORD)-1); WW(a + 12, 0); return a + 12;
     case 0x15:                                          /* TempMaxMem(VAR grow): Size */
         WL(RL(a), 0); WL(a + 4, 0); return a + 4;
     case 0x18: WL(a, 0); return a;                      /* TempFreeMem */
@@ -593,8 +1041,20 @@ void MiscInstallTraps(void)
     SetOS(0xA054, T_UprString);
     SetOS(0xA056, T_LwrText);
     SetOS(0xA03B, T_Delay);
+    SetOS(0xA077, T_CountADBs);
+    SetOS(0xA078, T_GetIndADB);
+    SetOS(0xA079, T_ADBErr);            /* GetADBInfo */
+    SetOS(0xA07A, T_ADBErr);            /* SetADBInfo */
+    SetOS(0xA07B, T_ADBReInit);
+    SetOS(0xA07C, T_ADBErr);            /* ADBOp */
     SetOS(0xA03C, T_CmpString);
+    SetOS(0xA050, T_RelString);
     SetOS(0xA090, T_SysEnvirons);
+    SetOS(0xA0DD, T_PPC);
+    SetTB(KEYTRANS, T_KeyTrans);
+    { ULONG p = MMNewPtr(4, 0); if (p) { WW(p, KEYTRANS); WW(p + 2, 0x4E75); CacheClearU(); WL(0x29E, p); WL(0x2A2, p); } }
+    SetTB(0xA9C6, T_Secs2Date);
+    SetTB(0xA9C7, T_Date2Secs);
     SetOS(0xA0AD, T_Gestalt);
     SetOS(0xA05C, T_MemoryDispatch);
     SetOS(0xA032, T_FlushEvents);
@@ -618,7 +1078,19 @@ void MiscInstallTraps(void)
     SetTB(0xA855, T_ShieldCursor);
     SetTB(0xA856, T_Pop0);              /* ObscureCursor */
     SetTB(0xA8B5, T_ScriptUtil);
+    SetTB(0xA9E0, T_Munger);
+    SetTB(0xA9ED, T_Pack6);
+    SetTB(0xA82D, T_Pack11);
+    SetTB(0xA82E, T_Pack12);
+    SetTB(0xA8FD, T_PrGlue);
+    SetTB(0xA9BA, T_GetString);
+    SetTB(0xA906, T_NewString);
     SetTB(0xA9C3, T_KeyTranslate);
+    SetTB(0xA858, T_BitAnd);
+    SetTB(0xA859, T_BitXor);
+    SetTB(0xA85A, T_BitNot);
+    SetTB(0xA85B, T_BitOr);
+    SetTB(0xA85C, T_BitShift);
     SetTB(0xA85D, T_BitTst);
     SetTB(0xA85E, T_BitSet);
     SetTB(0xA85F, T_BitClr);
@@ -633,6 +1105,10 @@ void MiscInstallTraps(void)
     SetTB(0xA86B, T_LoWord);
     SetTB(0xA8AD, T_PtInRect);
     SetTB(0xA881, T_EqualPt);
+    SetTB(0xA87E, T_AddPt);
+    SetTB(0xA87F, T_SubPt);
+    SetTB(0xA814, T_SetFractEnable);
+    SetTB(0xA854, T_FontDispatch);
     SetTB(0xA8A9, T_InsetRect);
     SetTB(0xA8A8, T_OffsetRect);
     SetTB(0xA8A7, T_SetRect);

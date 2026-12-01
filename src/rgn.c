@@ -230,6 +230,42 @@ void RgnOffset(RgnB *r, WORD dv, WORD dh)
     }
 }
 
+/* BitMapToRegion: the set pixels of a 1-bit image (rows from base, rb bytes apart, covering
+ * (t,l)-(bo,rt)). Each row's runs of 1 bits make a band; equal rows next to each other are merged.
+ * Returns 0, or 1 when a row had more runs than a band holds (the extra ones are left out). */
+int RgnFromBits(RgnB *r, const UBYTE *base, LONG rb, WORD t, WORD l, WORD bo, WORD rt)
+{
+    int cap = 16, y, x, w = rt - l, over = 0;
+    r->n = 0;
+    r->b = NewBands(cap);
+    for (y = t; y < bo; y++) {
+        const UBYTE *row = base + (LONG)(y - t) * rb;
+        WORD xs[MAXX];
+        int n = 0, in = 0;
+        for (x = 0; x < w; x++) {
+            int bit;
+            if (!in && !(x & 7) && !row[x >> 3]) { x += 7; continue; }     /* a whole clear byte */
+            bit = (row[x >> 3] >> (7 - (x & 7))) & 1;
+            if (bit != in) {
+                if (n < MAXX) xs[n++] = l + x; else over = 1;
+                in = bit;
+            }
+        }
+        if (in) { if (n < MAXX) xs[n++] = rt; else { n--; over = 1; } }
+        if (n & 1) n--;
+        if (!n) continue;
+        if (r->n && r->b[r->n - 1].b == y && r->b[r->n - 1].n == n && !memcmp(r->b[r->n - 1].x, xs, n * sizeof(WORD))) {
+            r->b[r->n - 1].b = y + 1;
+            continue;
+        }
+        if (r->n == cap) { cap *= 2; r->b = (Band *)realloc(r->b, sizeof(Band) * cap); }
+        r->b[r->n].t = y; r->b[r->n].b = y + 1; r->b[r->n].n = n;
+        memcpy(r->b[r->n].x, xs, n * sizeof(WORD));
+        r->n++;
+    }
+    return over;
+}
+
 void RgnFromRect(RgnB *r, WORD t, WORD l, WORD bo, WORD rt)
 {
     r->n = 0;

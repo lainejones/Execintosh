@@ -5,6 +5,7 @@
 #include <proto/exec.h>
 #include <proto/dos.h>
 #include <string.h>
+#include <stdlib.h>
 #include "mac.h"
 
 #define BOOLRES(a, v) WW(a, (v) ? 0x0100 : 0)
@@ -83,6 +84,23 @@ static void Activate(ULONG ph)
     if (!ph || !(p = RL(ph))) return;
     n = SW(p);
     for (i = 1; i < 255; i++) QDSetAnimated(i, i < n && (RW(p + PM_HDR + i * CI + 6) & pmAnimated));
+    {   /* a palette of tolerant colours the screen can already show, every one within its tolerance:
+         * nothing changes, as on the Mac (Photoshop 4.0's document palette, ordered differently from
+         * the screen's, recoloured everything on the screen). If any is missing the palette goes in
+         * entry by entry as before: Railroad Tycoon writes pixel values to the screen itself and
+         * needs its colours at their own indices (its black world screen came out orange) */
+        int have = 1;
+        for (i = 0; have && i < n && i < 256; i++) {
+            ULONG e = p + PM_HDR + i * CI;
+            UWORD u = RW(e + 6), d[3], tol = RW(e + 8);
+            if (u & (pmAnimated | pmExplicit)) have = 0;
+            else if (u & pmTolerant) {
+                QDGetClut(Color2Idx(RW(e), RW(e + 2), RW(e + 4)), d);
+                if (abs((int)d[0] - RW(e)) > tol || abs((int)d[1] - RW(e + 2)) > tol || abs((int)d[2] - RW(e + 4)) > tol) have = 0;
+            }
+        }
+        if (have) return;
+    }
     for (i = 0; i < n && i < 256; i++) {
         ULONG e = p + PM_HDR + i * CI;
         UWORD u = RW(e + 6);
@@ -264,6 +282,8 @@ static ULONG T_PaletteDispatch(Regs *r, ULONG sp)
     case 0x19: {    /* GetGray(device, backGround, VAR foreGround): BOOLEAN - the colour halfway between */
         ULONG fg = RL(sp), bg = RL(sp + 4);
         int i;
+        pop = 12;       /* (its selector is $1219, but the arguments are 12 bytes: Photoshop 3.0.4 crashed
+                         * on the 6 bytes too many taken off its stack) */
         for (i = 0; i < 6; i += 2) WW(fg + i, (RW(fg + i) + RW(bg + i)) / 2);
         WW(sp + pop, 0x0100);
         break;

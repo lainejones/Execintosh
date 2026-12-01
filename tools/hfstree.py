@@ -82,6 +82,8 @@ for parent, name, typ, cre, fid, dext, dlen, rext, rlen in files:
         k = [i for i, n in enumerate(p) if n.startswith(only)]      # FOLDER may be a name prefix
         if not k: continue
         p = p[k[0]+1:]
+    if any(ord(c) < 32 for c in name):              # "Icon\r" (a folder's custom icon): no such name on the host
+        print('skipped', repr('/'.join(p + [name]))); continue
     d = os.path.join(outdir, *p); os.makedirs(d, exist_ok=True)
     fn = os.path.join(d, name)
     open(fn, 'wb').write(fork(fid, 0, dext, dlen))

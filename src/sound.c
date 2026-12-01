@@ -234,6 +234,8 @@ static void PlayHeader(Chan *c, ULONG h)
 /* play c->buf (len frames, already in AHI's format) once */
 static void PlayBuf(Chan *c, ULONG len, int nch, int bits, ULONG hz)
 {
+    /* no ahi.device (sound off): Colonization's SndStartFilePlay jumped through the null AHIBase */
+    if (!AhiOK) { FreeVec(c->buf); c->buf = 0; return; }
     {
         struct AHISampleInfo si;
         si.ahisi_Type = SampleType(nch, bits);

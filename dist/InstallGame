@@ -14,7 +14,7 @@
 ; The Mac folder is copied into it with its resource forks (AppleDouble:
 ; "name" and "._name"); Execintosh with its icon, MacMount, MacHFS-Handler and a script "Play"
 ; go beside it. The icon gets the APP, DIR (and CD) tool types, so a double-click on it starts
-; the game. CD: the game needs its CD while it runs - Play mounts the image read-only
+; the game, and the Mac program's own icon as its image. CD: the game needs its CD while it runs - Play mounts the image read-only
 ; (CD=<image>), so the image must stay where it is. CDIMAGE: the same for a game copied over
 ; already. A Mac folder that is already in <games drawer> itself is moved, not copied. Mac names
 ; may use #? for characters like the (R) sign: FOLDER "SimCity 2000#?". Give full paths.
@@ -123,7 +123,8 @@ Else
   Echo "*"{TO}/$igdrw/Execintosh*" *"{TO}/$igdrw/$igame*" APP=*"{APP}*" CD=*"$igcd*" HEAP=16384" >>"{TO}/$igdrw/Play"
 EndIf
 Protect "{TO}/$igdrw/Play" +s QUIET
-; the Execintosh icon gets APP, DIR (and CD) as tool types, the new drawers drawer icons
+; the Execintosh icon gets APP, DIR (and CD) as tool types and the Mac program's icon, the new
+; drawers drawer icons
 If "$igcd" EQ "none"
   "{TO}/$igdrw/Execintosh" "{TO}/$igdrw/$igame" APP="{APP}" SETICON
 Else

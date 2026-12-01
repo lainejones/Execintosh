@@ -15,6 +15,11 @@ extern struct ExecBase *SysBase;
 static TBProc TBTab[1024];
 static OSProc OSTab[256];
 ULONG TBPatch[1024], OSPatch[256];     /* addresses set with SetTrapAddress (0 = ours) */
+#define OSPATCHRET 0xAB82               /* private trap: back from a program's OS trap patch */
+#define MAXOSCTX 16
+static struct { ULONG d1, d2, a0, a1, a2, pc; int keepa0; } OSCtx[MAXOSCTX];
+static int NOSCtx;
+static ULONG StubFor(UWORD trap);
 static UWORD *Stubs;                    /* 1280 x { trap #15, trapword } */
 static ULONG TBCount[1024], OSCount[256];
 int TraceOn;
@@ -94,6 +99,11 @@ void SegRegister(int id, ULONG base, ULONG size)
 const char *WhereIs(ULONG pc);
 /* the trap being handled now: name and caller (for debug lines) */
 void TraceStart(void);
+void CurTrapInfo(UWORD *trap, ULONG *pc)
+{
+    int j = (RingPos + RING - 1) % RING;
+    *trap = Ring[j].trap; *pc = Ring[j].pc;
+}
 void CurTrapLog(const char *what)
 {
     extern const char *TrapName(UWORD);
@@ -203,7 +213,24 @@ void CrashC(void)
         Log("  d%d=%08lX  a%d=%08lX\n", i, CrashRegs[i], i, i == 7 ? CrashUSP : CrashRegs[8 + i]);
     if (CrashUSP && !(CrashUSP & 1)) {      /* the top of the Mac stack: return addresses into the code */
         Log("  stack:");
-        for (i = 0; i < 12; i++) Log(" %s", WhereIs(RL(CrashUSP + i * 4)));
+        for (i = 0; i < 64; i++) Log("%s %s", i % 8 ? "" : "\n   ", WhereIs(RL(CrashUSP + i * 4)));
+        Log("\n");
+        {   /* the code that led here, when the top of the stack is a return address (a jump through nil) */
+            ULONG ra = RL(CrashUSP);
+            if (ra >= 0x1000 && !(ra & 1) && TypeOfMem((APTR)(ra - 32))) {
+                Log("  code before $%08lX:", ra);
+                for (i = -32; i < 8; i += 2) Log(" %04X", RW(ra + i));
+                Log("\n");
+            }
+        }
+    }
+    { extern void MemEventsAt(ULONG a); if (CrashRegs[10] >= 0x1000) MemEventsAt(CrashRegs[10]); }   /* the heap history of a2 */
+    for (i = 2; i <= 4; i++) {              /* what a2-a4 point at (objects, records) */
+        ULONG a = CrashRegs[8 + i];
+        int k;
+        if (a < 0x1000 || (a & 1) || !TypeOfMem((APTR)a)) continue;
+        Log("  (a%d):", i);
+        for (k = 0; k < 12; k++) Log(" %s", WhereIs(RL(a + k * 4)));
         Log("\n");
     }
     if (CrashPC > 0x1000 && !(CrashPC & 1) && TypeOfMem((APTR)CrashPC)) {    /* the code there (PC at the 9th word) */
@@ -214,7 +241,7 @@ void CrashC(void)
     {
         extern int FromWB; extern void Say(const char *);
         char m[160];
-        snprintf(m, sizeof m, "Warcraft stopped: %s at %s.", CrashTrap < 12 && nm[CrashTrap] ? nm[CrashTrap] : "exception", WhereIs(CrashPC));
+        snprintf(m, sizeof m, "The Mac program stopped: %s at %s.", CrashTrap < 12 && nm[CrashTrap] ? nm[CrashTrap] : "exception", WhereIs(CrashPC));
         if (FromWB) Say(m);
     }
     MacExit(20);
@@ -231,6 +258,7 @@ static ULONG StubFor(UWORD trap)
     return (ULONG)&Stubs[(trap & 0xFF) * 2];
 }
 ULONG TrapStub(UWORD trap) { return StubFor(trap); }   /* a JSR-able routine that runs that trap */
+ULONG TrapPatchTB(UWORD trap) { return TBPatch[trap & 0x3FF]; }   /* the program's patch of a Toolbox trap, 0 if none */
 
 static unsigned long long TBTime[1024], OSTime[256];
 static ULONG TrapDispatch2(Regs *r, UWORD *wout);
@@ -260,7 +288,7 @@ static void WatchPix(const char *when, UWORD w, ULONG pc)
     UBYTE *s = ScreenNow();
     int v;
     if (!s) return;
-    v = s[WatchY * 640 + WatchX];
+    v = s[WatchY * SCRW + WatchX];
     if (v != WatchLast) {
         Log("WATCHPIX (%d,%d) %d -> %d %s %04X %s at %s\n", WatchX, WatchY, WatchLast, v, when, w, TrapName(w), WhereIs(pc));
         WatchLast = v;
@@ -341,15 +369,50 @@ static ULONG TrapDispatch2(Regs *r, UWORD *wout)
         UWORD k = w & 0xFF;
         ULONG a0 = r->a[0];
         OSCount[k]++;
-        if (!stub && OSPatch[k])
-            Fatal("OS trap %04X %s is patched by the program (to $%08lX): not supported yet", w,
-                  TrapName(w), OSPatch[k]);
+        if (!stub && OSPatch[k]) {
+            /* the program patched this OS trap (Microsoft Word 5.1: CompactMem). Its routine is entered
+             * as the Mac's dispatcher enters one: the trap word in D1, an rts to come back. The rts lands
+             * on a private trap (OSPATCHRET) that puts back what the dispatcher keeps - D1, D2, A1, A2,
+             * and A0 unless bit 8 of the trap word is set - and returns to the caller. */
+            static int said;
+            if (!said++) Log("OS trap %04X %s goes to the program's patch at $%08lX\n", w, TrapName(w), OSPatch[k]);
+            if (NOSCtx < MAXOSCTX) {
+                OSCtx[NOSCtx].d1 = r->d[1]; OSCtx[NOSCtx].d2 = r->d[2];
+                OSCtx[NOSCtx].a0 = r->a[0]; OSCtx[NOSCtx].a1 = r->a[1]; OSCtx[NOSCtx].a2 = r->a[2];
+                OSCtx[NOSCtx].keepa0 = !(w & 0x0100);
+                OSCtx[NOSCtx].pc = r->pc;
+                NOSCtx++;
+                r->d[1] = (r->d[1] & 0xFFFF0000) | w;
+                {   /* the thunk: the private trap as plain code (not a stub: the caller's address is kept
+                     * in the saved context, not on the stack) */
+                    static ULONG thunk;
+                    if (!thunk && (thunk = MMNewPtr(4, 0))) { WW(thunk, OSPATCHRET); WW(thunk + 2, 0x4E75); CacheClearU(); }
+                    r->extra = thunk;
+                }
+                r->pc = OSPatch[k];
+                return sp - 4;
+            }
+            Log("OS trap patches nested deeper than %d: the patch is skipped\n", MAXOSCTX);
+        }
         if (!OSTab[k])
             Fatal("unimplemented OS trap %04X %s at %s", w, TrapName(w), WhereIs(pc));
         OSTab[k](r, w);
         if (!(w & 0x0100)) r->a[0] = a0;                /* A0 is kept unless bit 8 is set */
         return sp;
     }
+}
+
+/* OSPATCHRET: the rts of a program's OS trap patch came here; on to the trap's caller */
+static ULONG T_OSPatchRet(Regs *r, ULONG sp)
+{
+    if (NOSCtx > 0) {
+        NOSCtx--;
+        r->d[1] = OSCtx[NOSCtx].d1; r->d[2] = OSCtx[NOSCtx].d2;
+        r->a[1] = OSCtx[NOSCtx].a1; r->a[2] = OSCtx[NOSCtx].a2;
+        if (OSCtx[NOSCtx].keepa0) r->a[0] = OSCtx[NOSCtx].a0;
+        r->pc = OSCtx[NOSCtx].pc;
+    }
+    return sp;
 }
 
 /* ---- Get/SetTrapAddress ---- */
@@ -387,12 +450,48 @@ static void SetTrapAddress(Regs *r, UWORD trap)
         OSPatch[k] = (a == StubFor(0xA000 | k)) ? 0 : a;
         Log("SetOSTrapAddress %04X %s -> $%08lX (%s)\n", 0xA000 | k, TrapName(0xA000 | k), a, WhereIs(a));
     }
+    /* the patch is often written after this call, with plain moves (Civilization builds JSR/JMP stubs in a
+     * new block): on a 68040/060 they sit in the data cache while the CPU would fetch old bytes, and the
+     * first call ran garbage (illegal instruction on the A4000). Flush at the next trap, before any jump */
+    PrivFlush = 1;
     r->d[0] = 0;
 }
 
 static ULONG Unimplemented(Regs *r, ULONG sp)
 {
     Fatal("_Unimplemented called from %s", WhereIs(r->pc));
+    return sp;
+}
+
+/* _MethodDispatch ($A9F8): Object Pascal / MacApp method calls (Photoshop 2.0). A method's record in
+ * %_MethTables is "JSR dispatcher; count-1; cached ClassID, cached offset; (ClassID, A5 offset) pairs
+ * from the most specific class down"; the dispatcher jumps here with the record+4 return address on top,
+ * the caller's return and the object's handle below it. ClassID = first word of the object; the
+ * superclass table (superclass IDs as words indexed by ClassID; TObject = 2 -> 0) is where the jump-table
+ * entry that low memory $0BEC points into (its address long) goes. Goes on to A5 + offset. */
+static ULONG MethodDispatch(Regs *r, ULONG sp)
+{
+    ULONG rec, obj, sup = RL(0x0BEC) ? RL(RL(0x0BEC)) : 0;
+    UWORD cid, c0, n, i;
+    int guard;
+    rec = r->pc;                                /* through the stub: pc = the popped record+4 */
+    obj = RL(sp + 4);
+    if (!obj || !RL(obj)) Fatal("MethodDispatch: no object (handle $%08lX) for the method at %s", obj, WhereIs(rec - 4));
+    c0 = cid = RW(RL(obj));
+    if (cid && cid == RW(rec + 2)) { r->pc = r->a[5] + (WORD)RW(rec + 4); return sp; }
+    n = RW(rec) + 1;
+    for (guard = 0; cid && guard < 1000; guard++) {
+        for (i = 0; i < n; i++)
+            if (RW(rec + 6 + 4 * i) == cid) {
+                WORD off = RW(rec + 8 + 4 * i);
+                WW(rec + 2, c0); WW(rec + 4, off);
+                r->pc = r->a[5] + off;
+                return sp;
+            }
+        if (!sup || cid > 0x7FFE) break;
+        cid = RW(sup + cid);
+    }
+    Fatal("MethodDispatch: class %d has no method for the record at %s", c0, WhereIs(rec - 4));
     return sp;
 }
 
@@ -469,9 +568,11 @@ static ULONG T_ExitToShell(Regs *r, ULONG sp)
 void SegInstallTraps(void)
 {
     SetTB(0xA9F0, T_LoadSeg);
+    SetTB(OSPATCHRET, T_OSPatchRet);
     SetTB(0xA9F1, T_UnloadSeg);
     SetTB(0xA9F4, T_ExitToShell);
     SetTB(0xA89F, Unimplemented);
+    SetTB(0xA9F8, MethodDispatch);
     SetOS(0xA046, GetTrapAddress);
     SetOS(0xA047, SetTrapAddress);
     SetOS(0xA098, HWPriv);
@@ -497,7 +598,7 @@ void TrapInit(void)
             while (*p >= '0' && *p <= '9') x = x * 10 + *p++ - '0';
             if (*p == '/') p++;
             while (*p >= '0' && *p <= '9') y = y * 10 + *p++ - '0';
-            if (x < 640 && y < 480) { WatchX = x; WatchY = y; Log("WATCHPIX on (%d,%d)\n", x, y); }
+            if (x < SCRW && y < SCRH) { WatchX = x; WatchY = y; Log("WATCHPIX on (%d,%d)\n", x, y); }
         }
     }
     SegInstallTraps();

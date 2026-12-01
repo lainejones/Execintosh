@@ -611,6 +611,7 @@ const struct TrapNameEnt TrapNames[] = {
     { 0xA9F5, "GetAppParms" },
     { 0xA9F6, "GetResFileAttrs" },
     { 0xA9F7, "SetResFileAttrs" },
+    { 0xA9F8, "MethodDispatch" },
     { 0xA9F9, "InfoScrap" },
     { 0xA9FA, "UnloadScrap" },
     { 0xA9FB, "LoadScrap" },

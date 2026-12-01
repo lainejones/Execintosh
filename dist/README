@@ -1,26 +1,36 @@
 Execintosh
 
-Execintosh runs 68k Macintosh games directly on AmigaOS. There is no Mac emulation and no Mac
-ROM: the game's own 68k code runs on the Amiga's CPU, and Execintosh supplies the Mac Toolbox it
-calls (QuickDraw, windows, menus, dialogs, sound, files and more) on top of AmigaOS.
+Execintosh runs 68k Macintosh games and other programs directly on AmigaOS. There is no Mac
+emulation and no Mac ROM: the program's own 68k code runs on the Amiga's CPU, and Execintosh
+supplies the Mac Toolbox it calls (QuickDraw, windows, menus, dialogs, sound, files and more) on
+top of AmigaOS.
 
-It is made for particular games and grows game by game. Other 68k Mac programs may run, but
-expect missing pieces.
+It is made for particular programs and grows program by program. Other 68k Mac programs may run,
+but expect missing pieces.
 
-Games:
+Programs:
   Warcraft: Orcs & Humans                   plays, including two players over TCP/IP
   Warcraft II: Tides of Darkness 1.22/1.23  plays, two players over TCP/IP
   The Settlers II 1.1                       plays to its map and further
   SimCity 2000 Special Edition              plays: building, scrolling, windows, graphs
   Sid Meier's Colonization                  runs to the game map, with music and sound
   Sid Meier's Civilization 1.1              runs to the map and the city screen
+  Railroad Tycoon                           runs to its game map; laying track works
+  Ms. MacPerson                             plays
+  Microsoft Word 5.1                        typing, formatting dialogs, tables, Find/Replace,
+                                            Save/Open, Print Preview
+  Adobe Photoshop 4.0                       painting, selections, layers, filters with
+                                            plug-ins, Save/Open in its own dialogs
+  Adobe Photoshop 2.0.1 and 3.0.4           start, make and paint an image; 2.0.1 saves and
+                                            reopens
 
 What you need
 
 * AmigaOS 3.1 or newer (tested mostly on 3.2) with a 68020 or better. A 68030 or 68060 is
   recommended.
 * An 8-bit 640x480 screen: RTG (Picasso96/CyberGraphX) or AGA. On AGA, Execintosh does its own
-  chunky-to-planar conversion.
+  chunky-to-planar conversion. Or, with WINDOW, a window on the Workbench screen (see Starting
+  Execintosh).
 * About 20 MB of Fast RAM free: 16 MB for the Mac heap (HEAP=16384), the rest for
   Execintosh and the game's program and resources (Warcraft uses about 20 MB in all).
 * AHI for sound (optional).
@@ -165,7 +175,7 @@ icon in a drawer and set the icon up with SETICON (below).
 
 Starting Execintosh
 
-Execintosh [DIR] [APP=name] [CD=...] [HEAP=kbytes] [CUE=file.cue] [PEER=host[:port]] [NETPORT=n] [LOG=file] [SETICON] [DRAWERNAME] [GAMENAME] [LAUNCHER]
+Execintosh [DIR] [APP=name] [CD=...] [HEAP=kbytes] [CUE=file.cue] [WINDOW] [SIZE=WxH|MAX] [PEER=host[:port]] [NETPORT=n] [LOG=file] [SETICON] [DRAWERNAME] [GAMENAME] [LAUNCHER]
 
 * DIR: the drawer with the game. The default is the drawer Execintosh is in.
 * APP: the application's file name, which may be an AmigaDOS pattern. The default is
@@ -179,11 +189,24 @@ Execintosh [DIR] [APP=name] [CD=...] [HEAP=kbytes] [CUE=file.cue] [PEER=host[:po
   * A .cue also gives the CD's track list to games that check their CD's tracks.
 * HEAP: the Mac heap in KB. 16384 is right for these games.
 * CUE: the CD's track list from a .cue, when CD is a drawer.
+* WINDOW: show the Mac screen in a window on the Workbench screen instead of on a screen of its
+  own. The Mac menu bar becomes the window's menus (the right mouse button), and the window's close
+  gadget is Command-Q for the program, which may ask about unsaved work. On a Workbench screen deeper
+  than 8 bits this needs cybergraphics.library (Picasso96 or CyberGraphX); on 8 bits or fewer each
+  Mac colour is drawn with the nearest pen the screen has, so a Workbench with few colours gives a
+  rough picture. If the window does not fit, the program gets a screen of its own.
+* SIZE: with WINDOW, the size of the Mac screen in the window. The default is 640x480;
+  SIZE=800x600 asks for that size, and SIZE=MAX for as much as the Workbench screen can show.
+  The width is rounded down to a multiple of 32 and the height to a multiple of 8, between
+  640x480 and 1280x1024. Programs that use their windows (Word, Photoshop) gain from a bigger
+  screen; most games want 640x480.
 * PEER and NETPORT: two players over TCP/IP (Warcraft, Warcraft II).
 * LOG: write a log there. This is useful for a bug report.
 * SETICON: do not start the game; write APP, CD, HEAP and (when the game is not in
   Execintosh's own drawer) DIR into the tool types of this Execintosh's icon (other tool types
-  stay), and give Execintosh's drawer and the one above it a drawer icon where they have none.
+  stay), give the icon the Mac program's own icon (the one the Finder shows: icl8, else icl4,
+  else ICN#, as a colour icon on OS 3.5 and later with a 4-colour image for older Workbenches),
+  and give Execintosh's drawer and the one above it a drawer icon where they have none.
   InstallGame does this. Example: Work:Games/Warcraft/Execintosh Work:Games/Warcraft/Warcraft APP=Warcraft SETICON
 * DRAWERNAME: do not start the game; print the name of the drawer DIR, or return WARN when
   it is not a drawer. InstallGame uses it.
@@ -226,7 +249,8 @@ names and paths.
 Known limits
 
 * No CD audio (music tracks): games that play their music from the CD are silent.
-* Only one screen mode (640x480, 256 colours).
+* No printing.
+* Without WINDOW, only one screen mode (640x480, 256 colours).
 * HFS+ images cannot be read.
 * Text uses a Mac bitmap font when there is one at the asked size (the game's own, then
   FONTS:Mac); otherwise, and for TrueType-only fonts such as Charcoal, an Amiga font of a similar

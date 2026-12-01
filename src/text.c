@@ -49,8 +49,25 @@ static struct TextFont *GetTF(WORD fam, WORD size)
      * newspaper asks for 8, 6, 5 ... 1) loop forever if every size comes back as 9 */
     ta.ta_YSize = size < 3 ? 3 : size;
     ta.ta_Style = 0;
+    tf = 0;
+    /* a designed (unscaled) font of exactly that size first: diskfont's scaling drops pixels (courier
+     * has no 9, so Monaco 9 - Railroad Tycoon's menus - came out unreadable). For Monaco/Courier
+     * helvetica is next (it has 9; Monaco 9 is 6 pixels wide, topaz 8 - too wide for the game's
+     * boxes), then topaz. Only then a scaled font, so small sizes still differ. */
+    ta.ta_Flags = FPF_DESIGNED;
+    if (DiskfontBase && (tf = OpenDiskFont(&ta)) && tf->tf_YSize != ta.ta_YSize) { CloseFont(tf); tf = 0; }
+    if (!tf && (fam == 4 || fam == 22)) {
+        static const char *alt[2] = { "helvetica.font", "topaz.font" };
+        STRPTR name = ta.ta_Name;
+        int k;
+        for (k = 0; k < 2 && !tf; k++) {
+            ta.ta_Name = (STRPTR)alt[k];
+            if ((tf = DiskfontBase ? OpenDiskFont(&ta) : OpenFont(&ta)) && tf->tf_YSize != ta.ta_YSize) { CloseFont(tf); tf = 0; }
+        }
+        if (!tf) ta.ta_Name = name;
+    }
     ta.ta_Flags = 0;
-    tf = DiskfontBase ? OpenDiskFont(&ta) : 0;
+    if (!tf) tf = DiskfontBase ? OpenDiskFont(&ta) : 0;
     if (!tf) { ta.ta_Name = (STRPTR)"topaz.font"; ta.ta_YSize = 8; tf = OpenFont(&ta); }
     if (NF < MAXF) { FCache[NF].fam = fam; FCache[NF].size = size; FCache[NF].tf = tf; NF++; }
     Log("text: font family %d size %d -> %s %d\n", fam, size, (char *)ta.ta_Name, tf ? tf->tf_YSize : 0);
@@ -155,7 +172,9 @@ static const UBYTE *ProgFont(WORD fam, WORD size, ULONG *len)
             }
         }
     }
-    if (!h && fam > 0 && fam < 256 && size > 0 && size < 128) h = ResGet(0x464F4E54, fam * 128 + size, 0);
+    /* FONT IDs are family * 128 + size, families up to 511 (Word 5.1: ".Word Chicago" is 511, FONT -116;
+     * its FOND points at a font that is not there) */
+    if (!h && fam > 0 && fam < 512 && size > 0 && size < 128) h = ResGet(0x464F4E54, (WORD)(fam * 128 + size), 0);
     if (!h || !RL(h)) return 0;
     *len = MMGetHandleSize(h);
     return (const UBYTE *)RL(h);
@@ -242,9 +261,15 @@ static const UBYTE *TTWidths(WORD fam, WORD size)
     if (NTW < MAXTW) { TW[NTW].fam = fam; TW[NTW].size = size; TW[NTW].w = w; NTW++; }
     return w;
 }
+/* the port's font family; applFont (1) is the application font, ApFontID */
+static WORD PortFam(ULONG port)
+{
+    WORD fam = SW(port + 68);
+    return fam == 1 ? SW(0x984) : fam;
+}
 static const UBYTE *PortTTW(ULONG port)
 {
-    return port ? TTWidths(SW(port + 68), SW(port + 74) > 0 ? SW(port + 74) : 12) : 0;
+    return port ? TTWidths(PortFam(port), SW(port + 74) > 0 ? SW(port + 74) : 12) : 0;
 }
 static int TTWidth(const UBYTE *tw, const UBYTE *s, int n, UBYTE face)
 {
@@ -318,12 +343,12 @@ static const UWORD *PortMacFont(ULONG port, UBYTE *face)
 {
     if (!port) return 0;
     *face = RB(port + 70);
-    return MacFont(SW(port + 68), SW(port + 74) > 0 ? SW(port + 74) : 12);
+    return MacFont(PortFam(port), SW(port + 74) > 0 ? SW(port + 74) : 12);
 }
 
 static struct TextFont *PortFont(ULONG port, UBYTE *face)
 {
-    WORD fam = port ? SW(port + 68) : 0;
+    WORD fam = port ? PortFam(port) : 0;
     *face = port ? RB(port + 70) : 0;
     if (fam == 0) *face |= 1;                       /* Chicago, the system font, is a heavy font: bold helvetica */
     return GetTF(fam, port ? SW(port + 74) : 12);
@@ -387,6 +412,30 @@ int TextWidthOf(const UBYTE *s0, int n0)
     return w;
 }
 
+/* the widths of all 256 characters in the current port's font, as Fixed (for the Font Manager's width
+ * table, qd.c): the font is looked up and set once, not once per character as 256 TextWidthOf calls
+ * would - those took long enough to move SimCity 2000's random seed (another city) */
+void TextWidths(ULONG *w)
+{
+    UBYTE face, s[4];
+    ULONG port = QDThePort();
+    struct TextFont *tf;
+    const UWORD *mf = PortMacFont(port, &face);
+    const UBYTE *tw;
+    int c, n;
+    if (mf) { for (c = 0; c < 256; c++) { s[0] = c; w[c] = (ULONG)MWidth(mf, s, 1, face) << 16; } return; }
+    if ((tw = PortTTW(port))) { for (c = 0; c < 256; c++) { s[0] = c; w[c] = (ULONG)TTWidth(tw, s, 1, RB(port + 70)) << 16; } return; }
+    tf = PortFont(port, &face);
+    if (!tf) { for (c = 0; c < 256; c++) w[c] = 0; return; }
+    if (!RP.Font) InitRastPort(&RP);
+    Styled(tf, face);
+    for (c = 0; c < 256; c++) {
+        UBYTE ch = c;
+        n = Roman(&ch, 1, s, sizeof s);
+        w[c] = n > 0 ? (ULONG)TextLength(&RP, (STRPTR)s, n) << 16 : 0;
+    }
+}
+
 void TextFontInfo(ULONG fi)
 {
     UBYTE face;
@@ -411,7 +460,45 @@ void TextFontInfo(ULONG fi)
 }
 
 /* draw n characters at the pen (baseline) of the current port; returns the width */
-int TextDraw(const UBYTE *s0, int n0)
+/* text drawn smaller than its font: TextScaleNum/TextScaleDen (0 = off). A picture played into a small
+ * rectangle (Microsoft Word 5.1's Print Preview: a page at well under half size) has its text rendered
+ * at the size it was recorded with and the bitmap shrunk - a 5-point bitmap font is a few stray pixels,
+ * the shrunk 12-point one is a small picture of the line. A pixel is set when about a third of the
+ * pixels it stands for are. */
+int TextScaleNum, TextScaleDen;
+static void TPlot(ULONG port, int v, int h, const UBYTE *plane, int w, int hh, int rb)
+{
+    static UBYTE *SP;
+    static ULONG SPSize;
+    int num = TextScaleNum, den = TextScaleDen, dw, dh, drb, x, y, pv, ph;
+    if (num <= 0 || den <= 0 || num >= den) { QDTextPlot(port, v, h, plane, w, hh, rb); return; }
+    dw = (w * num + den - 1) / den; dh = (hh * num + den - 1) / den;
+    if (dw <= 0 || dh <= 0) return;
+    drb = ((dw + 15) >> 4) << 1;
+    if ((ULONG)drb * dh > SPSize) {
+        if (SP) FreeVec(SP);
+        SPSize = (ULONG)drb * dh + 512;
+        if (!(SP = AllocVec(SPSize, MEMF_ANY))) { SPSize = 0; return; }
+    }
+    memset(SP, 0, (ULONG)drb * dh);
+    for (y = 0; y < dh; y++) {
+        int y0 = y * den / num, y1 = (y + 1) * den / num;
+        if (y1 > hh) y1 = hh;
+        if (y1 <= y0) y1 = y0 + 1;
+        for (x = 0; x < dw; x++) {
+            int x0 = x * den / num, x1 = (x + 1) * den / num, c = 0, xx, yy;
+            if (x1 > w) x1 = w;
+            if (x1 <= x0) x1 = x0 + 1;
+            for (yy = y0; yy < y1 && yy < hh; yy++)
+                for (xx = x0; xx < x1 && xx < w; xx++)
+                    if (plane[yy * rb + (xx >> 3)] & (0x80 >> (xx & 7))) c++;
+            if (c * 3 >= (x1 - x0) * (y1 - y0)) SP[y * drb + (x >> 3)] |= 0x80 >> (x & 7);
+        }
+    }
+    pv = SW(port + 48); ph = SW(port + 50);
+    QDTextPlot(port, pv - ((pv - v) * num + den / 2) / den, ph - ((ph - h) * num) / den, SP, dw, dh, drb);
+}
+static int TextDraw1(const UBYTE *s0, int n0)
 {
     UBYTE s[512];
     int n;
@@ -440,9 +527,9 @@ int TextDraw(const UBYTE *s0, int n0)
         if ((face & 4) && asc + 1 < h)                  /* underline: one row below the baseline */
             for (x = 16; x < 16 + adv; x++) plane[(asc + 1) * rb + (x >> 3)] |= 0x80 >> (x & 7);
         if ((SW(port + 72) & 7) == 0)                  /* srcCopy fills the box: no padding in it */
-            QDTextPlot(port, SW(port + 48) - asc, SW(port + 50), plane + 2, adv, fh, rb);
+            TPlot(port, SW(port + 48) - asc, SW(port + 50), plane + 2, adv, fh, rb);
         else
-            QDTextPlot(port, SW(port + 48) - asc, SW(port + 50) - 16, plane, w, h, rb);
+            TPlot(port, SW(port + 48) - asc, SW(port + 50) - 16, plane, w, h, rb);
         return adv;
     }
     n = Roman(s0, n0, s, sizeof s);
@@ -474,7 +561,7 @@ int TextDraw(const UBYTE *s0, int n0)
                 x += tw[s0[i]] + extra;
             }
             WaitBlit();
-            QDTextPlot(port, SW(port + 48) - tf->tf_Baseline, SW(port + 50), BM->Planes[0], w, tf->tf_YSize, BM->BytesPerRow);
+            TPlot(port, SW(port + 48) - tf->tf_Baseline, SW(port + 50), BM->Planes[0], w, tf->tf_YSize, BM->BytesPerRow);
             return adv;
         }
     }
@@ -494,10 +581,17 @@ int TextDraw(const UBYTE *s0, int n0)
     Text(&RP, (STRPTR)s, n);
     WaitBlit();                                 /* the CPU reads the plane next */
     plane = BM->Planes[0];
-    QDTextPlot(port, SW(port + 48) - tf->tf_Baseline, SW(port + 50), plane, w, tf->tf_YSize, BM->BytesPerRow);
+    TPlot(port, SW(port + 48) - tf->tf_Baseline, SW(port + 50), plane, w, tf->tf_YSize, BM->BytesPerRow);
     x = TextLength(&RP, (STRPTR)s, n);         /* includes the bold smear */
     (void)y;
     return x;
+}
+
+int TextDraw(const UBYTE *s0, int n0)
+{
+    int w = TextDraw1(s0, n0);
+    if (TextScaleNum > 0 && TextScaleDen > TextScaleNum) w = (w * TextScaleNum + TextScaleDen / 2) / TextScaleDen;
+    return w;
 }
 
 /* menu text (menu bar, menus, window titles, Execintosh's own dialogs): n characters of Mac Roman
@@ -506,7 +600,10 @@ int TextDraw(const UBYTE *s0, int n0)
  * family 0's Amiga stand-in (helvetica) at size, bold if face & 1. */
 extern UBYTE *Screen;
 int TextClipL = 0, TextClipT = 0, TextClipR = 640, TextClipB = 480;
-static const UWORD *RawMac(int size) { return size == 13 ? MacFont(0, 12) : 0; }
+/* size: 13 = the menu font; family * 256 + size = that Mac font (a control drawn in its window's font) */
+#define RAWFAM(size) ((size) >= 256 ? (size) >> 8 : 0)
+#define RAWSZ(size) ((size) >= 256 ? (size) & 255 : (size))
+static const UWORD *RawMac(int size) { return size == 13 ? MacFont(0, 12) : size >= 256 ? MacFont(size >> 8, size & 255) : 0; }
 int TextRawWidth(const UBYTE *s0, int n0, int size, int face)
 {
     UBYTE s[512];
@@ -515,7 +612,7 @@ int TextRawWidth(const UBYTE *s0, int n0, int size, int face)
     const UWORD *mf = RawMac(size);
     if (mf) return n0 > 0 ? MWidth(mf, s0, n0, 0) : 0;
     n = Roman(s0, n0, s, sizeof s);
-    if (!(tf = GetTF(0, size)) || n <= 0) return 0;
+    if (!(tf = GetTF(RAWFAM(size), RAWSZ(size))) || n <= 0) return 0;
     if (!RP.Font) InitRastPort(&RP);
     Styled(tf, face);
     return TextLength(&RP, (STRPTR)s, n);       /* TextLength includes the bold smear */
@@ -525,8 +622,8 @@ int TextRawHeight(int size)
     const UWORD *mf = RawMac(size);
     struct TextFont *tf;
     if (mf) return FW(mf, 7);
-    tf = GetTF(0, size);
-    return tf ? tf->tf_YSize : size;
+    tf = GetTF(RAWFAM(size), RAWSZ(size));
+    return tf ? tf->tf_YSize : RAWSZ(size);
 }
 static void RawPlot(const UBYTE *plane, int rb, int w, int h, int x, int y, int col)
 {
@@ -539,7 +636,7 @@ static void RawPlot(const UBYTE *plane, int rb, int w, int h, int x, int y, int 
         for (i = 0; i < w; i++) {
             int xx = x + i;
             if (xx < TextClipL || xx >= TextClipR) continue;
-            if (row[i >> 3] & (0x80 >> (i & 7))) Screen[yy * 640 + xx] = col;
+            if (row[i >> 3] & (0x80 >> (i & 7))) Screen[yy * SCRW + xx] = col;
         }
     }
 }
@@ -567,7 +664,7 @@ int TextRaw(const UBYTE *s0, int n0, int x, int y, int col, int size, int face)
         return adv;
     }
     n = Roman(s0, n0, s, sizeof s);
-    if (!(tf = GetTF(0, size)) || n <= 0) return 0;
+    if (!(tf = GetTF(RAWFAM(size), RAWSZ(size))) || n <= 0) return 0;
     if (!RP.Font) InitRastPort(&RP);
     Styled(tf, face);
     w = TextLength(&RP, (STRPTR)s, n) + ((face & 1) ? n + 1 : 0);

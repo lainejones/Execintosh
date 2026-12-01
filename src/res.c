@@ -28,9 +28,11 @@ typedef struct RFile {
     int nrefs, maxrefs;
     int changed;
     UWORD attrs;
+    LONG mark;          /* for a program reading the fork itself (ResForkBuf) */
+    MacHandle maph;     /* the file's resource map in the Mac heap (TopMapHndl) */
 } RFile;
 
-#define MAXFILES 8
+#define MAXFILES 32                     /* open at once; a closed file's slot is used again (CloseResFile) */
 static RFile Files[MAXFILES];
 static int NumFiles;
 static int Cur;                 /* index of the current file */
@@ -115,10 +117,16 @@ int ResOpenFork(const char *path, const char *macname)
     BPTR fh;
     LONG n;
     int i;
-    for (i = 0; i < NumFiles; i++)
-        if (!stricmp(Files[i].path, path)) { ChainTop(i); Cur = i; WW(LM_CurMap, Files[i].refnum); return Files[i].refnum; }
-    if (NumFiles == MAXFILES) return 0;
-    f = &Files[NumFiles];
+    int slot = -1;
+    for (i = 0; i < NumFiles; i++) {
+        if (Files[i].refnum && !stricmp(Files[i].path, path)) { ChainTop(i); Cur = i; WW(LM_CurMap, Files[i].refnum); return Files[i].refnum; }
+        if (!Files[i].refnum && slot < 0) slot = i;     /* closed: free */
+    }
+    if (slot < 0) {
+        if (NumFiles == MAXFILES) { Log("OpenResFile %s: more than %d resource files open\n", macname, MAXFILES); return 0; }
+        slot = NumFiles;
+    }
+    f = &Files[slot];
     memset(f, 0, sizeof *f);
     strncpy(f->path, path, sizeof f->path - 1);
     fh = Open((STRPTR)path, MODE_OLDFILE);
@@ -171,18 +179,44 @@ int ResOpenFork(const char *path, const char *macname)
         return 0;
     }
     f->refnum = NextRef++;
-    Cur = NumFiles++;
+    f->mark = 0; f->maph = 0;
+    {   /* the map as the Resource Manager keeps it in memory: the fork's map with the header copied into
+         * its first 16 bytes, then the next map's handle and the refnum. TopMapHndl leads to it. Microsoft
+         * Word 5.1's loader finds its 'PCOD' resources by walking it and reads them from the fork itself
+         * (PBRead on CurMap); without a map it said "Unable to find the PCOD resources" */
+        ULONG moff = BE32(f->buf + 4), mlen = BE32(f->buf + 12);
+        if (mlen >= 30 && moff + mlen <= f->bufsize && (f->maph = MMNewHandle(mlen, 0)) && RL(f->maph)) {
+            ULONG m = RL(f->maph);
+            memcpy((void *)m, f->buf + moff, mlen);
+            memcpy((void *)m, f->buf, 16);
+            WL(m + 16, RL(LM_TopMapHndl));
+            WW(m + 20, f->refnum);
+            WL(LM_TopMapHndl, f->maph);
+        }
+    }
+    Cur = slot;
+    if (slot == NumFiles) NumFiles++;
     ChainTop(Cur);
     WW(LM_CurMap, f->refnum);
     Log("OpenResFile %s: %ld resources, refnum %d\n", macname, (long)f->nrefs, f->refnum);
     return f->refnum;
 }
 
+static int FileIndex(WORD refnum);
+/* the raw resource fork of an open resource file and its read mark (fileman.c: PBRead on a resource
+ * file's refnum); 0 when refnum is not one */
+UBYTE *ResForkBuf(WORD refnum, ULONG *size, LONG **mark)
+{
+    int i = FileIndex(refnum);
+    if (i < 0 || !Files[i].buf) return 0;
+    *size = Files[i].bufsize; *mark = &Files[i].mark;
+    return Files[i].buf;
+}
 static int FileIndex(WORD refnum)
 {
     int i;
     for (i = 0; i < NumFiles; i++)
-        if (Files[i].refnum == refnum) return i;
+        if (Files[i].refnum && Files[i].refnum == refnum) return i;   /* (0: a closed slot) */
     return -1;
 }
 
@@ -218,6 +252,15 @@ static RRef *Find(ResType type, WORD id, const UBYTE *name, int one, RFile **ff)
     return 0;
 }
 
+/* the ID of the resource of that type and name (a Pascal string) in the open files; 1 = found */
+int ResNamedID(ResType type, const UBYTE *name, WORD *id)
+{
+    RFile *f;
+    RRef *r = Find(type, 0, name, 0, &f);
+    if (!r) return 0;
+    *id = r->id;
+    return 1;
+}
 static RRef *ByHandle(MacHandle h, RFile **ff)
 {
     int i, j;
@@ -232,6 +275,24 @@ static MacHandle Get(ResType type, WORD id, const UBYTE *name, int one)
 {
     RFile *f;
     RRef *r = Find(type, id, name, one, &f);
+    if (!r && type == 0x5041434B && !name && !one && id >= 0 && id < 16) {
+        /* the System file's packages ('PACK' 0-15): Execintosh does their work in its own traps, but a
+         * program may load one just to have it in memory - Microsoft Word 5.1 gets PACK 3 (Standard
+         * File) at start and says "Not enough memory available to run Word" without it. A stand-in. */
+        static MacHandle pack[16];
+        if (!pack[id] && (pack[id] = MMNewHandle(4, 1))) WW(RL(pack[id]), 0x4E75);
+        SetResErr(pack[id] ? noErr : memFullErr);
+        return pack[id];
+    }
+    if (!r && type == 0x53545220 && id == -8192) {
+        /* 'STR ' -8192 in the System file: the name of the printer picked in the Chooser. Microsoft Word
+         * 5.1's Print Preview draws no page text without one (it then looks for the driver, does not
+         * find it, and goes on with the page setup it has). A stand-in name. */
+        static MacHandle pn;
+        if (!pn && (pn = MMNewHandle(12, 1))) memcpy((void *)RL(pn), "\013ImageWriter", 12);
+        SetResErr(pn ? noErr : memFullErr);
+        return pn;
+    }
     if (!r) { SetResErr(resNotFound); return 0; }
     if (RB(LM_ResLoad)) {
         if (!LoadRef(r, f)) { SetResErr(memFullErr); return r->h; }
@@ -242,6 +303,7 @@ static MacHandle Get(ResType type, WORD id, const UBYTE *name, int one)
     return r->h;
 }
 
+ULONG StdCDEFHandle(void);                  /* window.c: the built-in CDEF 0 */
 MacHandle ResGet(ResType type, WORD id, int one)
 {
     UBYTE save = RB(LM_ResLoad);
@@ -264,6 +326,7 @@ static char *TypeStr(ResType t)
 static ULONG T_GetResource(Regs *r, ULONG sp)
 {
     MacHandle h = Get(RL(sp + 2), SW(sp), 0, 0);
+    if (!h && RL(sp + 2) == 0x43444546 && SW(sp) == 0) h = StdCDEFHandle();   /* 'CDEF' 0: the built-in standard controls */
     if (h && RL(h) && RL(sp + 2) == 0x434F4445 && SW(sp) > 0)    /* CODE: for the logs */
         SegRegister(SW(sp), RL(h) + 4, MMGetHandleSize(h) - 4);
     if (TraceOn) Log("  GetResource '%s' %d -> %08lX\n", TypeStr(RL(sp + 2)), SW(sp), h);
@@ -272,7 +335,9 @@ static ULONG T_GetResource(Regs *r, ULONG sp)
 }
 static ULONG T_Get1Resource(Regs *r, ULONG sp)
 {
-    WL(sp + 6, Get(RL(sp + 2), SW(sp), 0, 1));
+    MacHandle h = Get(RL(sp + 2), SW(sp), 0, 1);
+    if (!h && RL(sp + 2) == 0x43444546 && SW(sp) == 0) h = StdCDEFHandle();   /* 'CDEF' 0 (see GetResource) */
+    WL(sp + 6, h);
     return sp + 6;
 }
 static ULONG T_GetNamedResource(Regs *r, ULONG sp)
@@ -296,6 +361,19 @@ static ULONG T_ReleaseResource(Regs *r, ULONG sp)
     }
     SetResErr(noErr);
     return sp + 4;
+}
+/* DisposeMenu of a menu from GetMenu: the handle is a resource - the map lets go of it, so the next
+ * GetMenu reads the MENU afresh (Photoshop 4.0's popup CDEF disposes its menu; the Save dialog's 9
+ * formats were still in MENU 10000 when the Open dialog added its 13). 0 = not a resource. */
+int ResDisposeHandle(ULONG h)
+{
+    RFile *f;
+    RRef *rr = h ? ByHandle(h, &f) : 0;
+    if (!rr) return 0;
+    MMSetFlags(rr->h, 0, MPF_RSRC);
+    MMDisposeHandle(rr->h);
+    rr->h = 0;
+    return 1;
 }
 static ULONG T_DetachResource(Regs *r, ULONG sp)
 {
@@ -364,6 +442,15 @@ static ULONG T_GetResAttrs(Regs *r, ULONG sp)
     WW(sp + 4, rr ? rr->attrs : 0);
     SetResErr(rr ? noErr : resNotFound);
     return sp + 4;
+}
+/* the name of the idx'th (from 1) resource of type t down the chain, 0 past the end (InsertResMenu) */
+const UBYTE *ResIndName(ResType t, int idx)
+{
+    int i, j, n = 0;
+    for (i = Cur; i >= 0; i = Below(i))
+        for (j = 0; j < Files[i].nrefs; j++)
+            if (Files[i].refs[j].type == t && ++n == idx) return Files[i].refs[j].name;
+    return 0;
 }
 static int Count(ResType t, int one)
 {
@@ -520,6 +607,12 @@ static ULONG T_CloseResFile(Regs *r, ULONG sp)
         ChainRemove(i);
         if (Cur == i) Cur = b >= 0 ? b : Chain[0];
         WW(LM_CurMap, Files[Cur].refnum);
+        /* the slot is free again (it never was: after 8 files no more opened - Photoshop 4.0 opens and
+         * closes each of its plug-ins). The resource handles stay, as the program may still hold them. */
+        if (Files[i].buf) FreeVec(Files[i].buf);
+        free(Files[i].refs);
+        Files[i].buf = 0; Files[i].refs = 0; Files[i].nrefs = Files[i].maxrefs = 0;
+        Files[i].refnum = 0; Files[i].path[0] = 0; Files[i].changed = 0;
     }
     SetResErr(noErr);
     return sp + 2;

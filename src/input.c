@@ -12,6 +12,14 @@
 #include "mac.h"
 
 static struct Window *Win;
+static int WinSkipY;                 /* WINDOW: rows of the Mac screen hidden at the top (display.c) */
+static int WinOX, WinOY, InWin;      /* WINDOW: the Mac screen's corner inside the Workbench window */
+/* Intuition menus (amenu.c) */
+void AMenuPoll(void); void AMenuSync(void); int AMenuReady(void); int AMenuOpen(struct Window *w); void AMenuClose(void);
+ULONG AMenuPick(UWORD code); int AMenuKeyOf(ULONG pick);
+static struct IntuiMessage *Verify;     /* the IDCMP_MENUVERIFY kept until the program calls MenuSelect */
+static ULONG VerifyAt, MenuPollAt;
+static int HaveMenus;
 static UWORD Mods;              /* Mac modifiers, without the button bit */
 static int ButtonDown;
 static struct { UWORD what; ULONG msg, when, where; UWORD mods; } Q[32];
@@ -57,6 +65,7 @@ ULONG MacKeyChar(UWORD code)
 static void Push(UWORD what, ULONG msg)
 {
     int n = (QTail + 1) & 31;
+    if (!(RW(LM_SysEvtMask) & (1 << what))) return;   /* as PostEvent: only the kinds SysEvtMask allows (keyUp is off unless the program turns it on) */
     if (n == QHead) return;                     /* full: drop */
     Q[QTail].what = what; Q[QTail].msg = msg; Q[QTail].when = RL(LM_Ticks);
     Q[QTail].where = RL(LM_Mouse);
@@ -77,14 +86,14 @@ static void SetMouse(WORD x, WORD y)
 }
 
 /* SCRIPT="secs:item,..." - scripted input for tests. Items: esc, return, space, tab,
- * key=<Amiga rawkey hex>, cmd=<rawkey hex> (with Command), click=X/Y, rclick=X/Y, down=X/Y, move=X/Y, up=X/Y, drag=X/Y/X2/Y2 (press, move after 2/3 s,
+ * shot (screenshot shotNNN), key=<Amiga rawkey hex>, cmd=<rawkey hex> (with Command), click=X/Y, rclick=X/Y, sclick=X/Y (with Shift), down=X/Y, move=X/Y, up=X/Y, drag=X/Y/X2/Y2 (press, move after 2/3 s,
  * release after 1 s; screen coordinates), sweep=X/Y/X2/Y2 (button up, the mouse glides from X/Y to X2/Y2 in 2 s,\n * one step per tick, as a hand would move it). "+secs:item" counts from when a two-player connection opens
  * (ScriptRebase, called by ctb.c). */
 #define SCR_REL 0x40000000UL
-#define MAXSCR 64
+#define MAXSCR 200
 static struct { ULONG at; UBYTE kind, rk; WORD x, y; } Scr[MAXSCR];
 static int NScr, PScr;
-enum { S_KEYDOWN, S_KEYUP, S_DOWN, S_UP, S_MOVE, S_CMDON, S_CMDOFF, S_TRACE, S_SWEEP };
+enum { S_KEYDOWN, S_KEYUP, S_DOWN, S_UP, S_MOVE, S_CMDON, S_CMDOFF, S_TRACE, S_SWEEP, S_SHOT };
 static struct { WORD x, y, x2, y2; ULONG start; int on; } Sweep;   /* sweep: the mouse glides over 2 s */
 
 static void AddScr(ULONG at, int kind, int rk, int x, int y)
@@ -114,6 +123,7 @@ void InputScript(const char *s)
         else if (!stricmp(word, "space")) rk = 0x40;
         else if (!stricmp(word, "tab")) rk = 0x42;
         else if (!stricmp(word, "trace")) AddScr(at, S_TRACE, 0, 0, 0);
+        else if (!stricmp(word, "shot")) AddScr(at, S_SHOT, 0, 0, 0);
         if (*s == '=') {
             s++;
             if (!stricmp(word, "key") || !stricmp(word, "cmd")) {
@@ -124,7 +134,7 @@ void InputScript(const char *s)
             } else {
                 int x2 = 0, y2 = 0, drag = !stricmp(word, "drag") || !stricmp(word, "sweep");
                 int kind = !stricmp(word, "down") ? S_DOWN : !stricmp(word, "up") ? S_UP : !stricmp(word, "move") ? S_MOVE : -1;
-                rmb = !stricmp(word, "rclick");
+                rmb = !stricmp(word, "rclick") ? 1 : !stricmp(word, "sclick") ? 2 : 0;
                 while (*s >= '0' && *s <= '9') x = x * 10 + (*s++ - '0');
                 if (*s == '/') s++;
                 while (*s >= '0' && *s <= '9') y = y * 10 + (*s++ - '0');
@@ -182,14 +192,16 @@ static void RunScript(void)
             break;
         case S_DOWN:
             SetMouse(Scr[PScr].x, Scr[PScr].y);
-            Mods = rk ? cmdKey : 0;
+            Mods = rk == 1 ? cmdKey : rk == 2 ? shiftKey : 0;
+            if (rk == 2) SetKey(0x38, 1);
             ButtonDown = 1; WB(LM_MBState, 0);
             Push(1, 0);
             Log("script: click at %d,%d\n", Scr[PScr].x, Scr[PScr].y);
             break;
-        case S_CMDON: Mods = cmdKey; break;
+        case S_CMDON: Mods = cmdKey; SetKey(0x37, 1); break;
         case S_TRACE: { extern void TraceStart(void); TraceStart(); } break;
-        case S_CMDOFF: Mods = 0; break;
+        case S_SHOT: { extern void ScriptShot(void); ScriptShot(); } break;
+        case S_CMDOFF: Mods = 0; SetKey(0x37, 0); break;
         case S_SWEEP:
             if (!rk) { Sweep.x = Scr[PScr].x; Sweep.y = Scr[PScr].y; }
             else { Sweep.x2 = Scr[PScr].x; Sweep.y2 = Scr[PScr].y; Sweep.start = RL(LM_Ticks); Sweep.on = 1; Log("script: sweep %d,%d to %d,%d\n", Sweep.x, Sweep.y, Sweep.x2, Sweep.y2); }
@@ -201,6 +213,7 @@ static void RunScript(void)
         case S_UP:
             ButtonDown = 0; WB(LM_MBState, 0x80);
             Push(2, 0);
+            if (Mods & shiftKey) SetKey(0x38, 0);
             Mods = 0;
             break;
         }
@@ -208,19 +221,109 @@ static void RunScript(void)
     }
 }
 
+static void VerifyDone(int cancel)
+{
+    if (!Verify) return;
+    if (cancel) Verify->Code = MENUCANCEL;
+    ReplyMsg((struct Message *)Verify);
+    Verify = 0;
+}
+static void SetMouse(WORD x, WORD y);
+/* MenuSelect in WINDOW mode. 0: no Intuition menus are waiting (the Mac menus as always). 1: the pick
+ * (Mac menu ID << 16 | item, or 0) is in *pick */
+int InputMenuSelect(ULONG *pick)
+{
+    struct IntuiMessage *m;
+    int done = 0;
+    if (!Verify) return 0;
+    *pick = 0;
+    AMenuSync();
+    VerifyDone(0);                              /* Intuition shows the menus now */
+    while (!done) {
+        WaitPort(Win->UserPort);
+        while ((m = (struct IntuiMessage *)GetMsg(Win->UserPort))) {
+            ULONG cl = m->Class;
+            UWORD code = m->Code;
+            if (cl == IDCMP_MENUVERIFY && code == MENUHOT) m->Code = MENUCANCEL;
+            ReplyMsg((struct Message *)m);
+            if (cl == IDCMP_MENUPICK) { *pick = AMenuPick(code); done = 1; }
+        }
+    }
+    ButtonDown = 0; WB(LM_MBState, 0x80);
+    Push(2, 0);                                 /* the mouse-up that ends the program's click in its menu bar */
+    return 1;
+}
 void InputPoll(void)
 {
     struct IntuiMessage *m;
     RunScript();
     if (!Win) return;
+    if (HaveMenus) {
+        ULONG now = RL(LM_Ticks);
+        if (Verify && now - VerifyAt > 60) {    /* the program did not call MenuSelect: no menus this time */
+            VerifyDone(1);
+            ButtonDown = 0; WB(LM_MBState, 0x80); Push(2, 0);
+        }
+        if (Verify) return;                     /* the mouse stays in the menu bar until then */
+        if (now - MenuPollAt > 30) {
+            extern int DisplayHideBar(int rows);
+            int bar = SW(LM_MBarHeight);
+            MenuPollAt = now; AMenuPoll();
+            WinSkipY = DisplayHideBar(AMenuReady() && bar > 0 && bar <= 40 ? bar : 0);
+        }
+    }
     /* nothing waiting (the usual case; games ask thousands of times a second): skip GetMsg's Disable/Enable.
      * A message that arrives this instant is seen at the next call. */
     if (Win->UserPort->mp_MsgList.lh_Head->ln_Succ == 0) return;
-    while ((m = (struct IntuiMessage *)GetMsg(Win->UserPort))) {
+    /* the queue full (room for two: a message can post a key-down and key-up): the rest stays in the
+     * window's port until the program has taken some events. Typing faster than the program reads
+     * keeps every key, as on the Mac - a burst of typed text lost all but its first 31 characters */
+    while (((QTail + 2) & 31) != QHead && ((QTail + 1) & 31) != QHead
+           && (m = (struct IntuiMessage *)GetMsg(Win->UserPort))) {
         ULONG cl = m->Class;
         UWORD code = m->Code, q = m->Qualifier;
-        WORD x = m->MouseX, y = m->MouseY;
+        WORD x = m->MouseX - WinOX, y = m->MouseY - WinOY + WinSkipY;
+        int inside = x >= 0 && y >= WinSkipY && x < SCRW && y < SCRH;
+        if (cl == IDCMP_MENUVERIFY) {
+            if (code == MENUHOT && HaveMenus && AMenuReady() && !Verify) {
+                /* the user pressed the menu button: the message is kept (Intuition waits for it), and
+                 * the Mac program gets a mouse-down in its menu bar - it will call MenuSelect */
+                Verify = m; VerifyAt = RL(LM_Ticks);
+                Mods = 0;
+                SetMouse(8, 4);
+                ButtonDown = 1; WB(LM_MBState, 0);
+                Push(1, 0);
+                return;
+            }
+            ReplyMsg((struct Message *)m);
+            continue;
+        }
         ReplyMsg((struct Message *)m);
+        if (cl == IDCMP_MENUPICK) {
+            /* a pick without MenuSelect: a Right-Amiga shortcut. The Mac program gets the Command-key
+             * event its MenuKey understands */
+            ULONG pk = AMenuPick(code);
+            int c = pk ? AMenuKeyOf(pk) : 0;
+            if (c) {
+                if (c >= 'A' && c <= 'Z') c += 32;
+                Mods = cmdKey; SetKey(0x37, 1);
+                Push(3, (ULONG)c); Push(4, (ULONG)c);
+                SetKey(0x37, 0); Mods = 0;
+            }
+            continue;
+        }
+        if (x < 0) x = 0;
+        if (y < 0) y = 0;
+        if (x > SCRW - 1) x = SCRW - 1;
+        if (y > SCRH - 1) y = SCRH - 1;
+        if (cl == IDCMP_CLOSEWINDOW) {
+            /* the window's close gadget: Command-Q to the Mac program, which may ask about unsaved work */
+            Mods = cmdKey; SetKey(0x37, 1);
+            Push(3, (0x0CUL << 8) | 'q'); Push(4, (0x0CUL << 8) | 'q');
+            SetKey(0x37, 0); Mods = 0;
+            continue;
+        }
+        if (InWin && cl == IDCMP_MOUSEBUTTONS && (code == SELECTDOWN || code == MENUDOWN) && !inside) continue;
         Mods = 0;
         if (q & (IEQUALIFIER_LSHIFT | IEQUALIFIER_RSHIFT)) Mods |= shiftKey;
         if (q & IEQUALIFIER_CAPSLOCK) Mods |= alphaLock;
@@ -286,6 +389,17 @@ void InputFlush(UWORD mask)
     while (InputEvent((ULONG)e, mask, 0)) ;
 }
 
+/* WINDOW: the Workbench window display.c opened is the input window; ox, oy = where the Mac screen
+ * starts inside it. InputClose closes it. */
+int InputOpenWin(struct Window *w, int ox, int oy)
+{
+    Win = w; WinOX = ox; WinOY = oy; InWin = 1;
+    HaveMenus = AMenuOpen(w);
+    WB(LM_MBState, 0x80);
+    SetMouse(320, 240);
+    { void CursorInit(void); CursorInit(); }
+    return 1;
+}
 int InputOpen(struct Screen *scr)
 {
     Win = OpenWindowTags(0, WA_CustomScreen, (ULONG)scr, WA_Left, 0, WA_Top, 0,
@@ -325,6 +439,9 @@ void CursorForce(int on) { CurForced = on; CursorApply(); }
 void InputClose(void)
 {
     if (Win) {
+        VerifyDone(1);
+        if (HaveMenus) AMenuClose();
+        HaveMenus = 0;
         if (CurBlank) ClearPointer(Win);
         CurBlank = 0;
         struct Message *m;

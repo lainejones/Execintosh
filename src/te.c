@@ -121,7 +121,7 @@ static int LineLeft(ULONG te, int l)
 {
     int left = SW(te + TE_DEST + 2), w, just = SW(te + TE_JUST);
     int width = SW(te + TE_DEST + 6) - left;
-    if (!just) return left;
+    if (just != 1 && just != -1) return left;     /* teFlushDefault 0 and teFlushLeft -2: left */
     w = TextWidthOf(Text(te) + LStart(te, l), LEnd(te, l) - LStart(te, l));
     return just == 1 ? left + (width - w) / 2 : left + width - w;     /* teCenter 1, teFlushRight -1 */
 }
@@ -191,14 +191,15 @@ static void ShowSel(ULONG te)
     WL(te + TE_CARETTIME, RL(LM_Ticks));
 }
 
-/* draw the lines that cross t..b (inside Enter) */
-static void DrawText(ULONG te, int t, int l, int b, int r)
+/* draw the lines that cross t..b (inside Enter); erase: the area first (not for TEUpdate, which on the
+ * Mac draws over what is there: Photoshop 4 draws a selected layer's name in white on a black bar) */
+static void DrawText2(ULONG te, int t, int l, int b, int r, int erase)
 {
     int i, lh = SW(te + TE_LINEH), asc = SW(te + TE_ASCENT);
     UBYTE *s = Text(te);
     ViewClip(te, &t, &l, &b, &r);
     if (b <= t || r <= l) return;
-    QDEraseRect(t, l, b, r);
+    if (erase) QDEraseRect(t, l, b, r);
     for (i = 0; i < NLines(te); i++) {
         int top = LineTop(te, i);
         if (top + lh <= t || top >= b) continue;
@@ -206,6 +207,7 @@ static void DrawText(ULONG te, int t, int l, int b, int r)
             QDTextAt(top + asc, LineLeft(te, i), s + LStart(te, i), LEnd(te, i) - LStart(te, i));
     }
 }
+static void DrawText(ULONG te, int t, int l, int b, int r) { DrawText2(te, t, l, b, r, 1); }
 static void Redraw(ULONG te)
 {
     WW(te + TE_CARETST, 0);
@@ -233,10 +235,13 @@ static void Replace(ULONG te, const UBYTE *ins, int n)
     if (!th) return;
     if (len - (s1 - s0) + n > 32767) n = 32767 - len + (s1 - s0);
     nl = len - (s1 - s0) + n;
-    if ((ULONG)nl > MMGetHandleSize(th) && MMSetHandleSize(th, nl + 64)) return;     /* (an OSErr) */
+    /* the text handle is exactly teLength long, as on the Mac: Photoshop 4's Type Tool takes the text's
+     * length from GetHandleSize(hText) */
+    if ((ULONG)nl > MMGetHandleSize(th) && MMSetHandleSize(th, nl)) return;     /* (an OSErr) */
     p = (UBYTE *)RL(th);
     memmove(p + s0 + n, p + s1, len - s1);
     if (n) memcpy(p + s0, ins, n);
+    if ((ULONG)nl < MMGetHandleSize(th)) MMSetHandleSize(th, nl);
     WW(te + TE_LENGTH, nl);
     HideSel(te);
     CalLines(te);
@@ -329,8 +334,8 @@ static ULONG T_TEUpdate(Regs *r, ULONG sp)
     if (!te) return sp + 8;
     Enter(te, &s);
     WW(te + TE_CARETST, 0);
-    if (u) DrawText(te, SW(u), SW(u + 2), SW(u + 4), SW(u + 6));
-    else DrawText(te, SW(te + TE_VIEW), SW(te + TE_VIEW + 2), SW(te + TE_VIEW + 4), SW(te + TE_VIEW + 6));
+    if (u) DrawText2(te, SW(u), SW(u + 2), SW(u + 4), SW(u + 6), 0);
+    else DrawText2(te, SW(te + TE_VIEW), SW(te + TE_VIEW + 2), SW(te + TE_VIEW + 4), SW(te + TE_VIEW + 6), 0);
     ShowSel(te);
     Leave(&s);
     return sp + 8;

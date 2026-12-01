@@ -184,6 +184,31 @@ static int ValidPtr(ULONG p) { return UseFor(p) && p >= FirstBlock + HDR && p < 
 static int ValidH(ULONG h) { return UseFor(h) && h >= FirstBlock && h < ZoneHi && !(h & 1); }
 #define HBLOCK(h) (RL(h) - HDR)
 
+/* the last heap events (new/dispose of handles and pointers, a handle moved by SetHandleSize) with
+ * the trap and caller: a crash dump lists those touching an address (use-after-free hunting) */
+#define MEVN 4096
+static struct { ULONG addr, size, pc; UWORD trap; char what; } MEv[MEVN];
+static int MEvPos;
+static void MemEvent(char what, ULONG addr, ULONG size)
+{
+    extern void CurTrapInfo(UWORD *trap, ULONG *pc);
+    int i = MEvPos++ % MEVN;
+    MEv[i].what = what; MEv[i].addr = addr; MEv[i].size = size;
+    CurTrapInfo(&MEv[i].trap, &MEv[i].pc);
+}
+void MemEventsAt(ULONG a)
+{
+    extern const char *TrapName(UWORD); extern const char *WhereIs(ULONG pc);
+    int k, n = MEvPos < MEVN ? MEvPos : MEVN, shown = 0;
+    for (k = 0; k < n; k++) {
+        int i = (MEvPos - n + k) % MEVN;
+        if (a >= MEv[i].addr && a < MEv[i].addr + (MEv[i].size ? MEv[i].size : 1)) {
+            if (shown++ < 24) Log("  heap #%d %c $%08lX size %lu in %s at %s\n", MEvPos - n + k, MEv[i].what, MEv[i].addr, MEv[i].size, TrapName(MEv[i].trap), WhereIs(MEv[i].pc));
+        }
+    }
+    Log("  (%d heap events touch $%08lX, of the last %d)\n", shown, a, n);
+}
+
 MacHandle MMNewHandle(ULONG size, int clear)
 {
     ULONG h, b;
@@ -195,6 +220,7 @@ MacHandle MMNewHandle(ULONG size, int clear)
     B_LINK(b) = h - Zone;
     WL(h, b + HDR);
     if (clear) memset((void *)(b + HDR), 0, size);
+    MemEvent('H', b + HDR, size);
     SetMemErr(noErr);
     return h;
 }
@@ -227,16 +253,26 @@ static int DeadH(ULONG h, const char *what)
     SetMemErr(nilHandleErr);
     return 1;
 }
+/* the screen's colour table, PixMap and GDevice (qd.c): shared by every port and GWorld, so a
+ * program that disposes a PixMap's pmTable and puts in its own (Photoshop 4.0 does it to the PixMaps
+ * of its patterns) must not free them - a safeguard */
+MacHandle MMNoDispose[3];
 void MMDisposeHandle(MacHandle h)
 {
     if (!ValidH(h)) { SetMemErr(nilHandleErr); return; }
+    if (h == MMNoDispose[0] || h == MMNoDispose[1] || h == MMNoDispose[2]) {
+        static int nd;
+        if (nd++ < 4) Log("DisposeHandle $%08lX: the screen's own colour table/PixMap/GDevice, kept\n", h);
+        SetMemErr(noErr);
+        return;
+    }
     if (!LiveH(h)) {
         static int nl;
         if (nl++ < 10) { extern void CurTrapLog(const char *); Log("DisposeHandle $%08lX: not a live handle (disposed twice?), ignored\n", h); CurTrapLog("  by"); }
         SetMemErr(nilHandleErr);
         return;
     }
-    if (RL(h)) FreeInsert(HBLOCK(h));
+    if (RL(h)) { MemEvent('h', RL(h), MMGetHandleSize(h)); FreeInsert(HBLOCK(h)); }
     MPFree(h);
     SetMemErr(noErr);
 }
@@ -313,6 +349,7 @@ int MMSetHandleSize(MacHandle h, ULONG size)
     B_FLAGS(nb) = B_FLAGS(b);
     B_LINK(nb) = h - Zone;
     WL(h, nb + HDR);
+    MemEvent('m', b + HDR, old); MemEvent('M', nb + HDR, size);
     FreeInsert(b);
     SetMemErr(noErr);
     return noErr;
@@ -325,6 +362,7 @@ MacPtr MMNewPtr(ULONG size, int clear)
     b = BlockAlloc(size, TAG_NONREL);
     if (!b) { SetMemErr(memFullErr); return 0; }
     if (clear) memset((void *)(b + HDR), 0, size);
+    MemEvent('P', b + HDR, size);
     SetMemErr(noErr);
     return b + HDR;
 }
@@ -332,6 +370,7 @@ MacPtr MMNewPtr(ULONG size, int clear)
 void MMDisposePtr(MacPtr p)
 {
     if (!ValidPtr(p) || B_TAG(p - HDR) != TAG_NONREL) { SetMemErr(memWZErr); return; }
+    MemEvent('p', p, B_SIZE(p - HDR) - HDR);
     FreeInsert(p - HDR);
     SetMemErr(noErr);
 }

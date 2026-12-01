@@ -117,6 +117,11 @@ typedef void (*OSProc)(Regs *r, UWORD trap);
 /* trap.c */
 void TrapInit(void);
 void TrapCleanup(void);
+/* the Mac screen: 640x480, or what WINDOW mode / SIZE= chose (display.c) before InitGraf */
+extern int ScrW, ScrH;
+#define SCRW ScrW
+#define SCRH ScrH
+
 void SetTB(UWORD trap, TBProc p);
 void SetOS(UWORD trap, OSProc p);
 ULONG TrapDispatch(Regs *r);

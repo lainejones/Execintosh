@@ -12,11 +12,11 @@
 #include <proto/intuition.h>
 #include <proto/graphics.h>
 #include <proto/dos.h>
+#include <proto/cybergraphics.h>
+#include <cybergraphx/cybergraphics.h>
 #include <string.h>
 #include "mac.h"
 
-#define SCRW 640
-#define SCRH 480
 #define DISP_EVERY 5             /* VBlanks between refreshes of a big change */
 #define SMALL_AREA (160 * 160)    /* a change this small (a cursor, a button) goes up at the next VBlank */
 
@@ -24,6 +24,7 @@ extern UBYTE *Screen;
 extern ULONG CTSeed;
 void QDGetClut(int i, UWORD *rgb);
 int InputOpen(struct Screen *scr);
+int InputOpenWin(struct Window *w, int ox, int oy);
 void InputClose(void);
 void InputPoll(void);
 
@@ -33,9 +34,135 @@ static struct Screen *Scr;
 static UBYTE *Shadow;
 static ULONG LastSeed = ~0UL;
 static int Frame, Top;
-static int DL, DT, DR = SCRW, DB = SCRH;   /* dirty box since the last refresh (all at first) */
+static int DL, DT, DR = 640, DB = 480;   /* dirty box since the last refresh (all at first) */
 static ULONG Pal[2 + 256 * 3];
 static int UseC2P;              /* the screen is a standard 8-plane bitmap: Execintosh's own c2p */
+
+/* WINDOW: the Mac screen in a window on the Workbench (default public) screen instead of a screen of
+ * its own. On a screen deeper than 8 bits the picture goes through cybergraphics' WriteLUTPixelArray
+ * with the Mac colour table; on 8 bits or less each Mac colour is drawn with the nearest pen the screen
+ * can give (ObtainBestPen), so a Workbench with few colours shows a rough picture. */
+int WindowMode;
+struct Library *CyberGfxBase;
+static struct Window *WWin;
+static struct RastPort *OutRP;
+static int OffX, OffY, WDeep;
+static ULONG WLut[256];
+static LONG WPen[256];
+static UBYTE WPenOf[256];
+#define MAXSCRW 1280
+#define MAXSCRH 1024
+int WantW, WantH;                /* SIZE=WxH */
+static UBYTE WRow[MAXSCRW * 8];
+static int WinSkip, WinAgain;    /* rows of the Mac screen not shown at the top (its menu bar); a second full draw is due */
+
+/* the changed block out to the display: rows y0..y1-1, columns xl..xl+xw-1 of the Mac screen */
+static void Out(int xl, int y0, int xw, int y1)
+{
+    if (!WindowMode) { WriteChunkyPixels(OutRP, xl, y0, xl + xw - 1, y1 - 1, Screen + y0 * SCRW + xl, SCRW); return; }
+    if (y0 < WinSkip) y0 = WinSkip;         /* the Mac menu bar is not shown: the Amiga menus stand for it */
+    if (y0 >= y1) return;
+    if (WDeep) {
+        WriteLUTPixelArray(Screen, xl, y0, SCRW, OutRP, WLut, OffX + xl, OffY + y0 - WinSkip, xw, y1 - y0, CTABFMT_XRGB8);
+        return;
+    }
+    while (y0 < y1) {                       /* through the pens, 8 rows at a time */
+        int n = y1 - y0 > 8 ? 8 : y1 - y0, y, x;
+        for (y = 0; y < n; y++) {
+            const UBYTE *src = Screen + (y0 + y) * SCRW + xl;
+            UBYTE *dst = WRow + y * xw;
+            for (x = 0; x < xw; x++) dst[x] = WPenOf[src[x]];
+        }
+        WriteChunkyPixels(OutRP, OffX + xl, OffY + y0 - WinSkip, OffX + xl + xw - 1, OffY + y0 - WinSkip + n - 1, WRow, xw);
+        y0 += n;
+    }
+}
+/* the Mac colours lo..hi changed: the lookup table or the pens follow, and everything is drawn again */
+static void WinColours(int lo, int hi)
+{
+    static UWORD have[256][3];
+    static UBYTE known[256];
+    int i, changed = 0;
+    for (i = lo; i <= hi; i++) {
+        UWORD c[3];
+        QDGetClut(i, c);
+        /* the same colour as before: nothing to do. A program that sets its colour table again and again
+         * (Word 5.1 while it makes a new window) had the whole window drawn again each time - a new
+         * document took over 20 seconds on the A4000 */
+        if (known[i] && have[i][0] == c[0] && have[i][1] == c[1] && have[i][2] == c[2]) continue;
+        known[i] = 1; have[i][0] = c[0]; have[i][1] = c[1]; have[i][2] = c[2];
+        changed = 1;
+        if (WDeep) WLut[i] = ((ULONG)(c[0] >> 8) << 16) | ((ULONG)(c[1] >> 8) << 8) | (c[2] >> 8);
+        else {
+            struct ColorMap *cm = WWin->WScreen->ViewPort.ColorMap;
+            if (WPen[i] >= 0) ReleasePen(cm, WPen[i]);
+            WPen[i] = ObtainBestPen(cm, (ULONG)c[0] << 16 | c[0], (ULONG)c[1] << 16 | c[1], (ULONG)c[2] << 16 | c[2],
+                                    OBP_Precision, PRECISION_IMAGE, TAG_DONE);
+            WPenOf[i] = WPen[i] >= 0 ? WPen[i] : 1;
+        }
+    }
+    if (!changed) return;
+    for (i = 0; i < SCRW * SCRH; i++) Shadow[i] = ~Screen[i];       /* all of it differs: drawn again */
+    DL = 0; DT = 0; DR = SCRW; DB = SCRH;
+}
+/* WINDOW: the top rows of the Mac screen (its menu bar) hidden or shown again. While the Mac menus are
+ * on the Amiga menu strip the Mac's own bar only repeats them, so the window starts below it and is that
+ * much shorter; a program with no menu bar (a game) or no menus yet has the whole screen. The Mac side
+ * is untouched: its bar is still drawn, and input.c's click for the Amiga menus still lands in it.
+ * Returns the rows now hidden. */
+int DisplayHideBar(int rows)
+{
+    int i;
+    if (!WindowMode || !WWin) return 0;
+    if (WinAgain && !--WinAgain) rows = WinSkip, i = 1; else i = 0;     /* (the window has its new size by now) */
+    if (rows == WinSkip && !i) return WinSkip;
+    if (rows != WinSkip) {
+        WinSkip = rows;
+        ChangeWindowBox(WWin, WWin->LeftEdge, WWin->TopEdge, WWin->Width, OffY + SCRH - WinSkip + WWin->BorderBottom);
+        WinAgain = 2;
+    }
+    for (i = 0; i < SCRW * SCRH; i++) Shadow[i] = ~Screen[i];
+    DL = 0; DT = 0; DR = SCRW; DB = SCRH;
+    return WinSkip;
+}
+static int OpenWin(void)
+{
+    struct Screen *ps = LockPubScreen(0);
+    int i, depth, winTop = 0;
+    if (!ps) return 0;
+    depth = GetBitMapAttr(ps->RastPort.BitMap, BMA_DEPTH);
+    {   /* the Mac screen's size: 640x480, or SIZE=WxH, or with SIZE=MAX as much of the Workbench screen
+         * as a window can show under the screen's title bar - never less than 640x480. The width is a multiple of 32 and the
+         * height one of 8 (the refresh works in such blocks). */
+        int bar = ps->BarHeight + 1, top = ps->WBorTop + ps->Font->ta_YSize + 1;
+        int w = WantW > 0 ? WantW : WantW < 0 ? ps->Width - ps->WBorLeft - ps->WBorRight : 640;
+        int h = WantH > 0 ? WantH : WantH < 0 ? ps->Height - bar - top - ps->WBorBottom : 480;
+        w &= ~31; h &= ~7;
+        if (w > MAXSCRW) w = MAXSCRW;
+        if (h > MAXSCRH) h = MAXSCRH;
+        if (w < 640) w = 640;
+        if (h < 480) h = 480;
+        ScrW = w; ScrH = h;
+        winTop = bar;
+    }
+    WWin = OpenWindowTags(0, WA_PubScreen, (ULONG)ps, WA_Left, 0, WA_Top, winTop, WA_InnerWidth, SCRW, WA_InnerHeight, SCRH,
+                          WA_Title, (ULONG)"Execintosh", WA_DragBar, TRUE, WA_DepthGadget, TRUE, WA_CloseGadget, TRUE,
+                          WA_Activate, TRUE, WA_NewLookMenus, TRUE, WA_ReportMouse, TRUE, WA_SmartRefresh, TRUE,
+                          WA_IDCMP, IDCMP_MOUSEBUTTONS | IDCMP_MOUSEMOVE | IDCMP_RAWKEY | IDCMP_CLOSEWINDOW | IDCMP_MENUPICK | IDCMP_MENUVERIFY, TAG_DONE);
+    UnlockPubScreen(0, ps);
+    if (!WWin) { Log("display: no room for a 640x480 window on the %dx%d Workbench screen: a screen of its own\n", ps->Width, ps->Height); ScrW = 640; ScrH = 480; return 0; }
+    OutRP = WWin->RPort; OffX = WWin->BorderLeft; OffY = WWin->BorderTop;
+    for (i = 0; i < 256; i++) WPen[i] = -1;
+    WDeep = 0;
+    if (depth > 8 && (CyberGfxBase = OpenLibrary("cybergraphics.library", 40))) WDeep = 1;
+    else if (depth > 8) Log("display: a %d-bit screen but no cybergraphics.library: pens\n", depth);
+    Scr = WWin->WScreen;
+    DR = SCRW; DB = SCRH;
+    { extern int TextClipR, TextClipB; TextClipR = SCRW; TextClipB = SCRH; }
+    Log("display: Mac screen %dx%d in a window on the Workbench screen (%dx%d, %d bits), %s\n", SCRW, SCRH, Scr->Width, Scr->Height, depth,
+        WDeep ? "WriteLUTPixelArray" : "nearest pens");
+    return 1;
+}
 static ULONG Refreshes, RefSmall, RefBig, RefDirect;   /* counted for PROF */
 static ULONG StCalls, StCuts, StFull, StWcp, StWcpKB, StBytes;   /* PROF: refresh calls, sweeps cut by the budget, full passes, WriteChunkyPixels calls */
 static unsigned long long StWcpT, StGapMax, StLast;
@@ -100,6 +227,14 @@ int DisplayOpen(void)
     IntuitionBase = (struct IntuitionBase *)OpenLibrary("intuition.library", 39);
     GfxBase = (struct GfxBase *)OpenLibrary("graphics.library", 40);
     if (!IntuitionBase || !GfxBase) return 0;
+    if (WindowMode && !OpenWin()) WindowMode = 0;
+    if (WindowMode) {
+        InputOpenWin(WWin, OffX, OffY);
+        Shadow = AllocVec(SCRW * SCRH, MEMF_ANY);
+        if (Shadow) memset(Shadow, 0, SCRW * SCRH);
+        Top = 0; UseC2P = 0;
+        return 1;
+    }
     mode = BestModeID(BIDTAG_NominalWidth, SCRW, BIDTAG_NominalHeight, SCRH, BIDTAG_Depth, 8, TAG_DONE);
     if (mode == INVALID_ID) mode = HIRESLACE_KEY;
     Scr = OpenScreenTags(0, SA_Width, SCRW, SA_Height, SCRH, SA_Depth, 8, SA_DisplayID, mode,
@@ -107,6 +242,7 @@ int DisplayOpen(void)
                          TAG_DONE);
     if (!Scr) { Log("display: cannot open a 640x480x8 screen\n"); return 0; }
     InputOpen(Scr);
+    OutRP = &Scr->RastPort;
     Shadow = AllocVec(SCRW * SCRH, MEMF_ANY);
     if (Shadow) memset(Shadow, 0, SCRW * SCRH);         /* what the new screen shows: colour 0 everywhere */
     Top = 0;
@@ -157,11 +293,11 @@ static int Convert(int l, int t, int r, int b)
             for (k = y0; k < y; k++) memcpy(Shadow + k * SCRW + xl, Screen + k * SCRW + xl, xw);
             if (ProfOn) {
                 unsigned long long w0 = ProfNow();
-                WriteChunkyPixels(&Scr->RastPort, xl, Top + y0, xl + xw - 1, Top + y - 1, Screen + y0 * SCRW + xl, SCRW);
+                Out(xl, y0, xw, y);
                 StWcpT += ProfNow() - w0; StWcp++; StBytes += (ULONG)xw * (y - y0);
                 while (StBytes >= 1024) { StBytes -= 1024; StWcpKB++; }
             } else
-            WriteChunkyPixels(&Scr->RastPort, xl, Top + y0, xl + xw - 1, Top + y - 1, Screen + y0 * SCRW + xl, SCRW);
+            Out(xl, y0, xw, y);
             n += y - y0;
             y0 = -1; lo = 9999; hi = 0;
         }
@@ -387,7 +523,8 @@ static void DisplayRefresh2(int force)
             Pal[3 + i * 3] = (ULONG)c[2] << 16 | c[2];
         }
         Pal[1 + n * 3] = 0;
-        LoadRGB32(&Scr->ViewPort, Pal);
+        if (WindowMode) WinColours(lo, hi);
+        else LoadRGB32(&Scr->ViewPort, Pal);
     }
     l = DL; t = DT; r = DR; b = DB;
     dirty = r > l && b > t;
@@ -479,7 +616,14 @@ void DisplayClose(void)
 {
     if (ProfOn && Refreshes) Log("display: %lu marked refreshes (%lu small, %lu big), %lu direct-write updates\n", Refreshes, RefSmall, RefBig, RefDirect);
     if (ProfOn) Log("display: %lu refresh calls (longest gap %lu ms); sweeps with changes: %lu complete, %lu cut by the time budget; WriteChunkyPixels %lu calls, %lu KB in %lu ms\n", StCalls, (ULONG)(StGapMax * 1000 / 709379), StFull, StCuts, StWcp, StWcpKB, (ULONG)(StWcpT * 1000 / 709379));
+    if (WindowMode && WWin) {
+        int i;
+        if (!WDeep) for (i = 0; i < 256; i++) if (WPen[i] >= 0) ReleasePen(WWin->WScreen->ViewPort.ColorMap, WPen[i]);
+        WWin = 0; Scr = 0;                      /* (InputClose closes the window) */
+    }
     InputClose();
+    if (CyberGfxBase) CloseLibrary(CyberGfxBase);
+    CyberGfxBase = 0;
     if (Scr) CloseScreen(Scr);
     Scr = 0;
     if (Shadow) FreeVec(Shadow);

@@ -20,7 +20,10 @@ ourselves, and later replace the hot drawing loops with Amiga-specific code.
 - **Workbench:** `dist/Execintosh.info` (made by `tools/makeicon_execintosh.py`: shield and crossed swords,
   colour plus 4-colour fallback, stack 16384). Tool types are read like the CLI keywords
   (`HEAP=16384`; `PEER`, `NETPORT`, `LOG` are there commented out). Under Workbench nothing is
-  printed; errors and crashes come up as requesters.
+  printed; errors and crashes come up as requesters. `SETICON` (InstallGame) gives a game's copy
+  of the icon the Mac program's own image (`src/appicon.c`: BNDL -> FREF APPL -> icl8/icl4/ICN#,
+  ICN# mask as transparency; set with IconControl on icon.library 44+, planar image always);
+  `tools/macicon.py GAMEDRAWER` does the same on the host for drawers made before that.
 - **Saved files:** a changed resource fork is written back as `NAME.rsrc` (never the application's
   own) on WriteResource/UpdateResFile (at most once per file every 5 s), on CloseResFile and when
   Execintosh quits: `Warcraft Preferences` keeps the settings. `Warcraft Temp` is the game's own

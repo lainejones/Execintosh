@@ -18,5 +18,6 @@ int RgnRow(const RgnB *r, WORD y, const WORD **xs);
 int RgnContains(const RgnB *r, WORD v, WORD h);
 void RgnOffset(RgnB *r, WORD dv, WORD dh);
 void RgnFromRect(RgnB *r, WORD t, WORD l, WORD bo, WORD rt);
+int RgnFromBits(RgnB *r, const UBYTE *base, LONG rb, WORD t, WORD l, WORD bo, WORD rt);
 
 #endif

@@ -207,7 +207,7 @@ static int CDControl(ULONG pb, WORD *err)
 }
 
 /* ---- directories ---- */
-#define MAXDIRS 48
+#define MAXDIRS 160                 /* (Photoshop 4.0's Plug-ins: 34 folders, all walked at start) */
 static char DirPath[MAXDIRS][128];  /* relative to AppDir (or to CDDir after CDMARK); [ROOTID] = "" */
 static int NumDirs = ROOTID + 1;
 
@@ -222,8 +222,12 @@ static LONG DirID(const char *rel)
 }
 
 /* the directory a (vRefNum, dirID) pair means: dirID 0 or 2 on the CD volume is the CD's root */
+/* FindFolder's Desktop Folder: a dirID of its own that leads to the program directory. With ROOTID
+ * Photoshop 4.0 took the program directory for the Desktop ("Select "Desktop"") */
+#define DESKID 0x7FFF0002L
 static LONG DirFor(WORD vref, LONG dirid)
 {
+    if (dirid == DESKID) return ROOTID;
     if (vref == CDVREF && CDRoot > 0 && (dirid == 0 || dirid == ROOTID || dirid == 1)) return CDRoot;
     return dirid ? dirid : ROOTID;
 }
@@ -267,6 +271,9 @@ static int MacToAmiga(ULONG pname, LONG dirid, char *out, int outsize, char *lea
         j = 0;
         while (mac[i] && mac[i] != ':' && j < 63) comp[j++] = mac[i++];
         comp[j] = 0;
+        /* '/' is fine in a Mac name but separates directories in AmigaDOS: Civilization's default
+         * saved-game name "Chf. Caesar/4000 BC" was read as a drawer. As MacBrowse does, '/' -> '_' */
+        { char *s; for (s = comp; *s; s++) if (*s == '/') *s = '_'; }
         if (mac[i] == ':') i++;
         if (j) AddPart(out, comp, outsize);
         if (leaf) strcpy(leaf, comp);
@@ -275,15 +282,21 @@ static int MacToAmiga(ULONG pname, LONG dirid, char *out, int outsize, char *lea
     return 1;
 }
 
-/* ---- Finder info we know or were told ---- */
-static struct { char name[64]; ULONG type, creator; } FInfo[32];
-static int NumFInfo;
-static void SetFInfo(const char *leaf, ULONG type, ULONG creator)
+/* ---- Finder info we know or were told ----
+ * Kept per Amiga path (the data fork's): a leaf name alone mixed up files of the same name in
+ * different folders, and files outside the program folder were never found. */
+#define MAXFINFO 48
+static struct { char path[300]; ULONG type, creator; } FInfo[MAXFINFO];
+static int NumFInfo, NextFInfo;
+static void SetFInfo(const char *path, ULONG type, ULONG creator)
 {
     int i;
-    for (i = 0; i < NumFInfo; i++) if (!stricmp(FInfo[i].name, leaf)) break;
-    if (i == NumFInfo) { if (NumFInfo == 32) return; NumFInfo++; }
-    strncpy(FInfo[i].name, leaf, 63); FInfo[i].type = type; FInfo[i].creator = creator;
+    for (i = 0; i < NumFInfo; i++) if (!stricmp(FInfo[i].path, path)) break;
+    if (i == NumFInfo) {
+        if (NumFInfo < MAXFINFO) NumFInfo++;
+        else { i = NextFInfo; NextFInfo = (NextFInfo + 1) % MAXFINFO; }   /* full: replace the oldest */
+    }
+    strncpy(FInfo[i].path, path, 299); FInfo[i].path[299] = 0; FInfo[i].type = type; FInfo[i].creator = creator;
 }
 /* type and creator are kept in the Amiga file comment ("MacType TYPE CREA") of the data fork, or
  * of the resource fork when there is no data fork, so they survive a restart */
@@ -299,16 +312,43 @@ static void SaveFInfo(const char *path, ULONG type, ULONG creator)
     SetComment((STRPTR)path, (STRPTR)c);
     SetComment((STRPTR)rp, (STRPTR)c);
 }
-static int LoadFInfo(const char *leaf, ULONG *type, ULONG *creator)
+/* the Finder info entry (ID 9: type, creator ...) of an AppleDouble header file "._NAME", as
+ * MacBrowse writes them with MODE DOUBLE (InstallGame): SimCity 2000's cities had no type without it,
+ * and its Open box turned every one of them down */
+static int LoadAppleDouble(const char *path, ULONG *type, ULONG *creator)
 {
-    char path[300];
+    char ad[310];
+    UBYTE h[26 + 12 * 8], fi[8];
+    BPTR f;
+    int ok = 0, i, n;
+    strncpy(ad, path, 300); ad[300] = 0;
+    { char *leaf = (char *)FilePart((STRPTR)ad); memmove(leaf + 2, leaf, strlen(leaf) + 1); leaf[0] = '.'; leaf[1] = '_'; }
+    if (!(f = Open((STRPTR)ad, MODE_OLDFILE))) return 0;
+    if (Read(f, h, sizeof h) >= 26 && (h[0] << 24 | h[1] << 16 | h[2] << 8 | h[3]) == 0x00051607) {
+        n = h[24] << 8 | h[25];
+        if (n > 8) n = 8;
+        for (i = 0; i < n && !ok; i++) {
+            const UBYTE *e = h + 26 + 12 * i;
+            ULONG id = (ULONG)e[0] << 24 | e[1] << 16 | e[2] << 8 | e[3], off = (ULONG)e[4] << 24 | e[5] << 16 | e[6] << 8 | e[7];
+            if (id == 9 && Seek(f, off, OFFSET_BEGINNING) >= 0 && Read(f, fi, 8) == 8) {
+                *type = (ULONG)fi[0] << 24 | (ULONG)fi[1] << 16 | fi[2] << 8 | fi[3];
+                *creator = (ULONG)fi[4] << 24 | (ULONG)fi[5] << 16 | fi[6] << 8 | fi[7];
+                ok = 1;
+            }
+        }
+    }
+    Close(f);
+    return ok;
+}
+static int LoadFInfo(const char *dpath, ULONG *type, ULONG *creator)
+{
+    char path[310];
     struct FileInfoBlock *fib = AllocDosObject(DOS_FIB, 0);
     int k, ok = 0;
     if (!fib) return 0;
     for (k = 0; k < 2 && !ok; k++) {
         BPTR l;
-        strncpy(path, AppDir, 280); path[280] = 0;
-        AddPart(path, (STRPTR)leaf, 290);
+        strncpy(path, dpath, 300); path[300] = 0;
         if (k) strcat(path, ".rsrc");
         if ((l = Lock((STRPTR)path, ACCESS_READ))) {
             if (Examine(l, fib) && !strncmp(fib->fib_Comment, "MacType ", 8) && strlen(fib->fib_Comment) >= 17) {
@@ -326,51 +366,120 @@ static int LoadFInfo(const char *leaf, ULONG *type, ULONG *creator)
         }
     }
     FreeDosObject(DOS_FIB, fib);
-    return ok;
+    return ok || LoadAppleDouble(dpath, type, creator);
 }
-static void GetFInfo(const char *leaf, ULONG *type, ULONG *creator)
+/* path: the Amiga path of the data fork; leaf: its name */
+static void GetFInfo(const char *path, const char *leaf, ULONG *type, ULONG *creator)
 {
     int i;
     for (i = 0; i < NumFInfo; i++)
-        if (!stricmp(FInfo[i].name, leaf)) { *type = FInfo[i].type; *creator = FInfo[i].creator; return; }
-    if (LoadFInfo(leaf, type, creator)) { SetFInfo(leaf, *type, *creator); return; }
+        if (!stricmp(FInfo[i].path, path)) { *type = FInfo[i].type; *creator = FInfo[i].creator; return; }
+    if (LoadFInfo(path, type, creator)) { SetFInfo(path, *type, *creator); return; }
     if (!stricmp(leaf, "War Data")) { *type = 0x44617461; *creator = 0x57617244; return; }   /* Data/WarD */
     if (!stricmp(leaf, "Warcraft")) { *type = 0x4150504C; *creator = 0x57617231; return; }   /* APPL/War1 */
     *type = 0x54455854; *creator = 0x3F3F3F3F;                                               /* TEXT/???? */
 }
 
-/* the files of the program directory (both forks count once), for Standard File: names as Pascal
- * strings in names[i], types; returns the count */
-int FileDirList(UBYTE (*names)[64], ULONG *types, int max)
+/* the Amiga path of a directory (dirID) of the program volume */
+static void DirAmiga(LONG dir, char *out, int size)
 {
-    BPTR l = Lock((STRPTR)AppDir, ACCESS_READ);
+    strncpy(out, AppDir, size - 1); out[size - 1] = 0;
+    if (dir > ROOTID && dir < NumDirs && DirPath[dir][0] && DirPath[dir][0] != CDMARK) AddPart(out, DirPath[dir], size);
+}
+/* the files (and, with dirs, the folders: type 'fold') of a directory of the program volume, both forks
+ * once, for Standard File: names as Pascal strings in names[i], types; sorted by name; the count */
+#define FOLDTYPE 0x666F6C64UL
+int FileDirListIn(LONG dir, UBYTE (*names)[64], ULONG *types, int max, int dirs)
+{
+    char dp[300];
+    BPTR l;
     struct FileInfoBlock *fib = AllocDosObject(DOS_FIB, 0);
-    int n = 0, i;
+    int n = 0, i, j;
+    DirAmiga(dir, dp, sizeof dp);
+    l = Lock((STRPTR)dp, ACCESS_READ);
     if (l && fib && Examine(l, fib))
         while (n < max && ExNext(l, fib)) {
             char nm[108];
-            int len;
+            int len, isdir = fib->fib_DirEntryType > 0;
             ULONG cr;
-            if (fib->fib_DirEntryType > 0) continue;
+            if (isdir && !dirs) continue;
             strncpy(nm, fib->fib_FileName, 107); nm[107] = 0;
             len = strlen(nm);
             if (len > 5 && !stricmp(nm + len - 5, ".info")) continue;
             if (len > 5 && !stricmp(nm + len - 5, ".rsrc")) nm[len -= 5] = 0;
+            if (len > 2 && nm[0] == '.' && nm[1] == '_') { memmove(nm, nm + 2, len - 1); len -= 2; }   /* AppleDouble ._NAME: NAME's resource fork */
             if (!len || len > 63) continue;
             for (i = 0; i < n; i++) if (names[i][0] == len && !strnicmp((char *)names[i] + 1, nm, len)) break;
             if (i < n) continue;
             names[n][0] = len; memcpy(names[n] + 1, nm, len);
-            GetFInfo(nm, &types[n], &cr);
+            if (isdir) types[n] = FOLDTYPE;
+            else {
+                char fp[310];
+                strncpy(fp, dp, 280); fp[280] = 0;
+                AddPart(fp, nm, 300);
+                GetFInfo(fp, nm, &types[n], &cr);
+            }
             n++;
         }
     if (fib) FreeDosObject(DOS_FIB, fib);
     if (l) UnLock(l);
+    for (i = 1; i < n; i++)                             /* by name, as the Mac lists them */
+        for (j = i; j > 0; j--) {
+            UBYTE t[64]; ULONG ty;
+            int la = names[j - 1][0], lb = names[j][0], c = strnicmp((char *)names[j - 1] + 1, (char *)names[j] + 1, la < lb ? la : lb);
+            if (c < 0 || (c == 0 && la <= lb)) break;
+            memcpy(t, names[j], 64); memcpy(names[j], names[j - 1], 64); memcpy(names[j - 1], t, 64);
+            ty = types[j]; types[j] = types[j - 1]; types[j - 1] = ty;
+        }
     return n;
+}
+int FileDirList(UBYTE (*names)[64], ULONG *types, int max) { return FileDirListIn(ROOTID, names, types, max, 0); }
+/* the creator of a file (Pascal name) in a directory: Standard File's filter gets it */
+ULONG FileCreator(LONG dir, const UBYTE *pname)
+{
+    char fp[310], nm[64];
+    ULONG ty, cr;
+    int len = pname[0] > 63 ? 63 : pname[0];
+    memcpy(nm, pname + 1, len); nm[len] = 0;
+    DirAmiga(dir, fp, 280);
+    AddPart(fp, nm, 300);
+    GetFInfo(fp, nm, &ty, &cr);
+    return cr;
+}
+/* a folder (Pascal name) in dir: its dirID, -1 if it is not one */
+LONG FileSubDir(LONG dir, const UBYTE *pname)
+{
+    char rel[256], nm[64];
+    int len = pname[0] > 63 ? 63 : pname[0];
+    memcpy(nm, pname + 1, len); nm[len] = 0;
+    rel[0] = 0;
+    if (dir > ROOTID && dir < NumDirs) strcpy(rel, DirPath[dir]);
+    if (rel[0]) strcat(rel, "/");
+    if (strlen(rel) + len > 126) return -1;
+    strcat(rel, nm);
+    return DirID(rel);
+}
+/* the folder a directory is in (the root: itself), and a directory's name */
+LONG FileParentDir(LONG dir)
+{
+    char rel[128], *s;
+    if (dir <= ROOTID || dir >= NumDirs) return ROOTID;
+    strcpy(rel, DirPath[dir]);
+    s = strrchr(rel, '/');
+    if (!s) return ROOTID;
+    *s = 0;
+    return DirID(rel);
+}
+void FileDirName(LONG dir, UBYTE *pname)
+{
+    const char *nm = dir > ROOTID && dir < NumDirs ? (const char *)FilePart((STRPTR)DirPath[dir]) : "";
+    if (!nm[0]) { memcpy(pname, VOLNAME, VOLNAME[0] + 1); return; }
+    pname[0] = strlen(nm) > 31 ? 31 : strlen(nm); memcpy(pname + 1, nm, pname[0]);
 }
 
 /* ---- open files ---- */
 #define MAXFCB 24
-static struct { BPTR fh; LONG pos, eof; char path[300]; char leaf[64]; LONG dirid; int rsrc; } FCB[MAXFCB];
+static struct { BPTR fh; LONG pos, eof; char path[300]; char leaf[64]; LONG dirid; int rsrc; int ro; } FCB[MAXFCB];
 #define REFBASE 2
 static int FcbIndex(WORD ref) { int i = (ref - REFBASE) / 2; return (ref >= REFBASE && !(ref & 1) && i < MAXFCB && FCB[i].fh) ? i : -1; }
 
@@ -394,6 +503,7 @@ static WORD OpenFork(const char *path, const char *leaf, LONG dirid, int perm, i
     strncpy(FCB[i].leaf, leaf, 63);
     FCB[i].dirid = dirid;
     FCB[i].rsrc = rsrc;
+    FCB[i].ro = perm == 1;
     *err = noErr;
     Log("open %s fork \"%s\": refnum %d, %ld bytes\n", rsrc ? "resource" : "data", leaf, REFBASE + i * 2, FCB[i].eof);
     return REFBASE + i * 2;
@@ -428,7 +538,7 @@ static void T_Open(Regs *r, UWORD t)
         Done(r, (WORD)-28);                                     /* notOpenErr */
         return;
     }
-    ref = OpenFork(path, leaf, d, RB(pb + PB_PERM), (t & 0xFF) == 0x0A, &e);
+    ref = OpenFork(path, leaf, d, RB(pb + PB_PERM) & 0x0F, (t & 0xFF) == 0x0A, &e);   /* (& $0F: OpenDeny's deny bits) */
     WW(pb + PB_REF, ref);
     Done(r, e);
 }
@@ -463,12 +573,39 @@ static LONG NewPos(int i, ULONG pb)
     if (m == 3) return FCB[i].pos + off;    /* fsFromMark */
     return FCB[i].pos;                      /* fsAtMark */
 }
+/* PBRead / PBSetFPos / PBGetEOF on a resource file's refnum: the raw resource fork (Microsoft Word 5.1
+ * reads its 'PCOD' resources from the fork itself). 1 = it was one and is done */
+UBYTE *ResForkBuf(WORD refnum, ULONG *size, LONG **mark);
+static int ResForkIO(Regs *r, int what)        /* 0 read, 1 set position, 2 get EOF */
+{
+    ULONG pb = r->a[0], size;
+    LONG *mark, pos, req, off = RL(pb + PB_POSOFF);
+    UWORD m = RW(pb + PB_POSMODE) & 3;
+    UBYTE *b = ResForkBuf(SW(pb + PB_REF), &size, &mark);
+    if (!b) return 0;
+    if (what == 2) { WL(pb + PB_MISC, size); Done(r, noErr); return 1; }
+    pos = m == 1 ? off : m == 2 ? (LONG)size + off : m == 3 ? *mark + off : *mark;
+    if (pos < 0) { Done(r, posErr); return 1; }
+    if (what == 1) {
+        if (pos > (LONG)size) { *mark = size; WL(pb + PB_POSOFF, size); Done(r, eofErr); return 1; }
+        *mark = pos; WL(pb + PB_POSOFF, pos); Done(r, noErr); return 1;
+    }
+    req = RL(pb + PB_REQ);
+    if (pos > (LONG)size) pos = size;
+    if (pos + req > (LONG)size) req = size - pos;
+    if (req < 0) req = 0;
+    if (req) memcpy((void *)RL(pb + PB_BUF), b + pos, req);
+    *mark = pos + req;
+    WL(pb + PB_ACT, req); WL(pb + PB_POSOFF, *mark);
+    Done(r, req < (LONG)RL(pb + PB_REQ) ? eofErr : noErr);
+    return 1;
+}
 static void T_Read(Regs *r, UWORD t)
 {
     ULONG pb = r->a[0];
     int i = FcbIndex(SW(pb + PB_REF));
     LONG pos, req, got;
-    if (i < 0) { Done(r, rfNumErr); return; }
+    if (i < 0) { if (!ResForkIO(r, 0)) Done(r, rfNumErr); return; }
     pos = NewPos(i, pb);
     req = RL(pb + PB_REQ);
     if (pos < 0) { WL(pb + PB_ACT, 0); Done(r, posErr); return; }
@@ -501,7 +638,7 @@ static void T_Write(Regs *r, UWORD t)
 static void T_GetEOF(Regs *r, UWORD t)
 {
     int i = FcbIndex(SW(r->a[0] + PB_REF));
-    if (i < 0) { Done(r, rfNumErr); return; }
+    if (i < 0) { if (!ResForkIO(r, 2)) Done(r, rfNumErr); return; }
     WL(r->a[0] + PB_MISC, FCB[i].eof);
     Done(r, noErr);
 }
@@ -534,7 +671,7 @@ static void T_SetFPos(Regs *r, UWORD t)
 {
     int i = FcbIndex(SW(r->a[0] + PB_REF));
     LONG pos;
-    if (i < 0) { Done(r, rfNumErr); return; }
+    if (i < 0) { if (!ResForkIO(r, 1)) Done(r, rfNumErr); return; }
     pos = NewPos(i, r->a[0]);
     if (pos < 0) { Done(r, posErr); return; }
     if (pos > FCB[i].eof) { FCB[i].pos = FCB[i].eof; WL(r->a[0] + PB_POSOFF, FCB[i].pos); Done(r, eofErr); return; }
@@ -589,7 +726,7 @@ static void T_GetVInfo(Regs *r, UWORD t)
         WW(pb + PB_VREF, VREF);
     }
     WL(pb + 30, 0); WL(pb + 34, 0);             /* dates */
-    WW(pb + 38, cd ? 0x8000 : 0);               /* attributes: a CD is locked by hardware */
+    WW(pb + 38, cd ? 0x0080 : 0);               /* attributes: a CD is locked by hardware (bit 7; Warcraft II 1.23 checks it) */
     WW(pb + 40, 8);                             /* files in root */
     WW(pb + 42, 0);
     WW(pb + 44, 0);
@@ -605,10 +742,69 @@ static void T_GetVInfo(Regs *r, UWORD t)
     }
     Done(r, noErr);
 }
-static void FillFInfo(ULONG fi, const char *leaf)
+/* an AmigaDOS date as Mac seconds since 1904 (both local time; 27029 days between the epochs).
+ * MacHFS-Handler maps HFS dates the same way, so a file on a mounted Mac CD gives back its exact
+ * Mac date: Warcraft II 1.23 recognises its CD by the modification date of :Data:War Resources */
+static ULONG MacDate(const struct DateStamp *ds)
+{
+    return (ULONG)(ds->ds_Days + 27029) * 86400UL + (ULONG)ds->ds_Minute * 60UL + (ULONG)ds->ds_Tick / TICKS_PER_SECOND;
+}
+/* the index-th (1-based) entry of an Amiga directory as the Mac sees it: NAME, NAME.rsrc and the
+ * AppleDouble ._NAME are one file, .info files are left out. For indexed PBGetCatInfo/PBGetFInfo:
+ * SimCity 2000 lists its scenarios that way and said there were none. 1 = found (name, *isdir) */
+#define MAXDIRENT 256
+static char DirEntDir[300];
+static char DirEnt[MAXDIRENT][64];
+static UBYTE DirEntIsDir[MAXDIRENT];
+static int NumDirEnt;
+static int DirEntry(const char *dir, int index, char *name, int *isdir)
+{
+    if (index == 1 || stricmp(dir, DirEntDir)) {        /* (re)read the directory at the start of a listing */
+        BPTR l = Lock((STRPTR)dir, ACCESS_READ);
+        struct FileInfoBlock *fib = AllocDosObject(DOS_FIB, 0);
+        NumDirEnt = 0;
+        strncpy(DirEntDir, dir, 299); DirEntDir[299] = 0;
+        if (l && fib && Examine(l, fib))
+            while (NumDirEnt < MAXDIRENT && ExNext(l, fib)) {
+                char nm[108];
+                int len, i, d = fib->fib_DirEntryType > 0;
+                strncpy(nm, fib->fib_FileName, 107); nm[107] = 0;
+                len = strlen(nm);
+                if (!d) {
+                    if (len > 5 && !stricmp(nm + len - 5, ".info")) continue;
+                    if (len > 5 && !stricmp(nm + len - 5, ".rsrc")) nm[len -= 5] = 0;
+                    if (len > 2 && nm[0] == '.' && nm[1] == '_') { memmove(nm, nm + 2, len - 1); len -= 2; }
+                }
+                if (!len || len > 63) continue;
+                for (i = 0; i < NumDirEnt; i++) if (!stricmp(DirEnt[i], nm)) break;
+                if (i < NumDirEnt) continue;
+                strcpy(DirEnt[NumDirEnt], nm); DirEntIsDir[NumDirEnt] = d; NumDirEnt++;
+            }
+        if (fib) FreeDosObject(DOS_FIB, fib);
+        if (l) UnLock(l);
+    }
+    if (index < 1 || index > NumDirEnt) return 0;
+    strcpy(name, DirEnt[index - 1]);
+    *isdir = DirEntIsDir[index - 1];
+    return 1;
+}
+/* indexed form of a pb call: the entry's Amiga path and leaf, its name into ioNamePtr. 0 = no such entry */
+static int IndexedPath(ULONG pb, LONG d, int index, char *path, char *leaf)
+{
+    char dir[300];
+    int isdir;
+    MacToAmiga(0, d, dir, sizeof dir, 0);
+    if (!DirEntry(dir, index, leaf, &isdir)) return 0;
+    strcpy(path, dir);
+    AddPart(path, leaf, 300);
+    if (RL(pb + PB_NAME)) { UBYTE *n = (UBYTE *)RL(pb + PB_NAME); int k = strlen(leaf); if (k > 31) k = 31; n[0] = k; memcpy(n + 1, leaf, k); }
+    return 1;
+}
+
+static void FillFInfo(ULONG fi, const char *path, const char *leaf)
 {
     ULONG type, creator;
-    GetFInfo(leaf, &type, &creator);
+    GetFInfo(path, leaf, &type, &creator);
     WL(fi, type); WL(fi + 4, creator); WW(fi + 8, 0); WL(fi + 10, 0); WW(fi + 14, 0);
 }
 static void T_GetFInfo(Regs *r, UWORD t)
@@ -618,14 +814,14 @@ static void T_GetFInfo(Regs *r, UWORD t)
     BPTR lock;
     struct FileInfoBlock *fib;
     LONG d = PBDir(pb, t);
-    if (SW(pb + 28) > 0) { Done(r, fnfErr); return; }        /* indexed: not supported */
-    MacToAmiga(RL(pb + PB_NAME), d, path, sizeof path, leaf);
+    if (SW(pb + 28) > 0) { if (!IndexedPath(pb, d, SW(pb + 28), path, leaf)) { Done(r, fnfErr); return; } }   /* indexed */
+    else MacToAmiga(RL(pb + PB_NAME), d, path, sizeof path, leaf);
     lock = Lock((STRPTR)path, ACCESS_READ);
     if (!lock) { Done(r, fnfErr); return; }
     fib = AllocDosObject(DOS_FIB, 0);
     Examine(lock, fib);
     WB(pb + 30, fib->fib_DirEntryType > 0 ? 0x10 : 0);
-    FillFInfo(pb + 32, leaf);
+    FillFInfo(pb + 32, path, leaf);
     WL(pb + PB_DIRID, 100);
     WL(pb + 54, fib->fib_Size); WL(pb + 58, (fib->fib_Size + 4095) & ~4095);
     {
@@ -636,7 +832,8 @@ static void T_GetFInfo(Regs *r, UWORD t)
         WL(pb + 64, 0); WL(pb + 68, 0);
         if (rl) { Examine(rl, fib); WL(pb + 64, fib->fib_Size); WL(pb + 68, (fib->fib_Size + 4095) & ~4095); UnLock(rl); }
     }
-    WL(pb + 72, 0); WL(pb + 76, 0);
+    Examine(lock, fib);
+    WL(pb + 72, MacDate(&fib->fib_Date)); WL(pb + 76, MacDate(&fib->fib_Date));   /* ioFlCrDat, ioFlMdDat */
     FreeDosObject(DOS_FIB, fib);
     UnLock(lock);
     Done(r, noErr);
@@ -646,7 +843,7 @@ static void T_SetFInfo(Regs *r, UWORD t)
     ULONG pb = r->a[0];
     char path[300], leaf[64];
     MacToAmiga(RL(pb + PB_NAME), PBDir(pb, t), path, sizeof path, leaf);
-    SetFInfo(leaf, RL(pb + 32), RL(pb + 36));
+    SetFInfo(path, RL(pb + 32), RL(pb + 36));
     SaveFInfo(path, RL(pb + 32), RL(pb + 36));
     Done(r, noErr);
 }
@@ -671,6 +868,56 @@ static void T_Delete(Regs *r, UWORD t)
     sprintf(rp, "%s.rsrc", path);
     DeleteFile((STRPTR)rp);
     Done(r, DeleteFile((STRPTR)path) ? noErr : fnfErr);
+}
+/* PBRename/PBHRename: ioNamePtr -> ioMisc (a Pascal string), with its resource fork and AppleDouble
+ * file. Photoshop saves under a temporary name and renames it to the real one. */
+/* a file to another name and/or folder, with its resource fork and AppleDouble file */
+static WORD MoveFile3(const char *from, const char *to)
+{
+    char a[320], b[320];
+    BPTR l;
+    if (!stricmp(from, to)) return noErr;
+    if ((l = Lock((STRPTR)to, ACCESS_READ))) { UnLock(l); return dupFNErr; }
+    if (!Rename((STRPTR)from, (STRPTR)to)) return fnfErr;
+    sprintf(a, "%s.rsrc", from); sprintf(b, "%s.rsrc", to);
+    Rename((STRPTR)a, (STRPTR)b);
+    {   /* ._NAME */
+        char *fa, *fb;
+        strcpy(a, from); strcpy(b, to);
+        fa = (char *)FilePart((STRPTR)a); fb = (char *)FilePart((STRPTR)b);
+        memmove(fa + 2, FilePart((STRPTR)from), strlen(FilePart((STRPTR)from)) + 1); fa[0] = '.'; fa[1] = '_';
+        memmove(fb + 2, FilePart((STRPTR)to), strlen(FilePart((STRPTR)to)) + 1); fb[0] = '.'; fb[1] = '_';
+        Rename((STRPTR)a, (STRPTR)b);
+    }
+    Log("renamed \"%s\" to \"%s\"\n", from, to);
+    return noErr;
+}
+static void T_Rename(Regs *r, UWORD t)
+{
+    ULONG pb = r->a[0];
+    char from[300], to[300];
+    MacToAmiga(RL(pb + PB_NAME), PBDir(pb, t), from, sizeof from, 0);
+    MacToAmiga(RL(pb + 28), PBDir(pb, t), to, sizeof to, 0);
+    Done(r, MoveFile3(from, to));
+}
+/* PBCatMove: ioNamePtr (in ioDirID) into the folder ioNewDirID (+ ioNewName, a partial path to it).
+ * Photoshop 4.0 saves into Temporary Items and moves the file into place. */
+static void CatMove(Regs *r)
+{
+    ULONG pb = r->a[0], nn = RL(pb + 28);
+    UBYTE *n = (UBYTE *)RL(pb + PB_NAME), leaf[80];
+    char from[300], to[300];
+    int k = n ? n[0] : 0, s = k;
+    LONG d = DirFor(SW(pb + PB_VREF), (LONG)RL(pb + 36));
+    if (!n || !k) { Done(r, (WORD)-37); return; }
+    while (s > 0 && n[s] != ':') s--;               /* the last part of the name */
+    if (s == k) { Done(r, (WORD)-37); return; }       /* (a folder given as "name:": not done) */
+    leaf[0] = 0;
+    if (nn && RB(nn)) { memcpy(leaf + 1, (void *)(nn + 1), RB(nn)); leaf[0] = RB(nn); if (leaf[leaf[0]] != ':') leaf[++leaf[0]] = ':'; }
+    if (leaf[0] + k - s > 78) { Done(r, (WORD)-37); return; }
+    memcpy(leaf + 1 + leaf[0], n + 1 + s, k - s); leaf[0] += k - s;
+    if (!MacToAmiga((ULONG)n, PBDir(pb, 0xA260), from, sizeof from, 0) || !MacToAmiga((ULONG)leaf, d, to, sizeof to, 0)) { Done(r, dirNFErr); return; }
+    Done(r, MoveFile3(from, to));
 }
 static void T_FlushVol(Regs *r, UWORD t) { Done(r, noErr); }
 static void T_Control(Regs *r, UWORD t)
@@ -722,7 +969,10 @@ static void T_HFSDispatch(Regs *r, UWORD t)
         int i = FcbIndex(SW(pb + PB_REF));
         if (SW(pb + 28) != 0 || i < 0) { Done(r, rfNumErr); break; }
         if (RL(pb + PB_NAME)) { UBYTE *n = (UBYTE *)RL(pb + PB_NAME); n[0] = strlen(FCB[i].leaf); memcpy(n + 1, FCB[i].leaf, n[0]); }
-        WL(pb + 32, 0); WW(pb + 36, FCB[i].rsrc ? 0x0200 : 0); WW(pb + 38, 0);
+        /* ioFCBFlNm: a file number, never 0; ioFCBFlags bit 8: the file may be written. Microsoft Word 5.1
+         * asks this of the settings file it has just created and, told it was read-only, closed it again
+         * and said "Can't create settings file" at every quit */
+        WL(pb + 32, 16 + i); WW(pb + 36, (FCB[i].rsrc ? 0x0200 : 0) | (FCB[i].ro ? 0 : 0x0100)); WW(pb + 38, 0);
         WL(pb + 40, FCB[i].eof); WL(pb + 44, FCB[i].eof); WL(pb + 48, FCB[i].pos);
         WW(pb + 52, VREF); WL(pb + 54, 0); WL(pb + 58, FCB[i].dirid);
         Done(r, noErr);
@@ -731,32 +981,51 @@ static void T_HFSDispatch(Regs *r, UWORD t)
     case 0x09: {                                        /* GetCatInfo */
         char path[300], leaf[64];
         BPTR l;
-        if (SW(pb + 28) != 0) {                         /* by index or the directory itself */
-            if (SW(pb + 28) < 0) {
-                WB(pb + 30, 0x10); WL(pb + PB_DIRID, RL(pb + PB_DIRID) ? RL(pb + PB_DIRID) : ROOTID);
-                WL(pb + 100, 1);                         /* ioDrParID */
-                Done(r, noErr);
-            } else Done(r, fnfErr);
+        int rsrconly = 0;
+        if (SW(pb + 28) < 0) {                          /* the directory itself */
+            LONG id = DirFor(SW(pb + PB_VREF), RL(pb + PB_DIRID));
+            WB(pb + 30, 0x10); WL(pb + PB_DIRID, RL(pb + PB_DIRID) ? RL(pb + PB_DIRID) : ROOTID);
+            WL(pb + 100, 1);                             /* ioDrParID */
+            if (RL(pb + PB_NAME)) {                      /* and its name, as the Mac gives it (Photoshop 4.0 titles
+                                                          * its "Select ..." button from it; it said "Desktop") */
+                const char *nm = id > ROOTID && id < NumDirs ? (const char *)FilePart((STRPTR)DirPath[id]) : "";
+                UBYTE *o = (UBYTE *)RL(pb + PB_NAME);
+                if (RL(pb + PB_DIRID) == (ULONG)DESKID) memcpy(o, "\016Desktop Folder", 15);
+                else if (nm[0] && nm[0] != CDMARK) { o[0] = strlen(nm) > 31 ? 31 : strlen(nm); memcpy(o + 1, nm, o[0]); }
+                else memcpy(o, VOLNAME, VOLNAME[0] + 1);
+            }
+            Done(r, noErr);
             break;
         }
-        MacToAmiga(RL(pb + PB_NAME), DirFor(SW(pb + PB_VREF), RL(pb + PB_DIRID)), path, sizeof path, leaf);
+        if (SW(pb + 28) > 0) {                          /* by index */
+            if (!IndexedPath(pb, DirFor(SW(pb + PB_VREF), RL(pb + PB_DIRID)), SW(pb + 28), path, leaf)) { Done(r, fnfErr); break; }
+        } else MacToAmiga(RL(pb + PB_NAME), DirFor(SW(pb + PB_VREF), RL(pb + PB_DIRID)), path, sizeof path, leaf);
         l = Lock((STRPTR)path, ACCESS_READ);
+        if (!l) {                                       /* a file with only a resource fork */
+            char rp[310];
+            sprintf(rp, "%s.rsrc", path);
+            if ((l = Lock((STRPTR)rp, ACCESS_READ))) rsrconly = 1;
+        }
         if (!l) { Done(r, fnfErr); break; }
         {
             struct FileInfoBlock *fib = AllocDosObject(DOS_FIB, 0);
             Examine(l, fib);
             if (fib->fib_DirEntryType > 0) {
                 char rel[256];
+                LONG par = DirFor(SW(pb + PB_VREF), RL(pb + PB_DIRID));   /* the folder it is in (was always the root:
+                                                                           * Photoshop 4.0 climbed out of its first
+                                                                           * plug-ins subfolder to the top and stopped) */
                 RelOf(path, rel, sizeof rel);
                 WB(pb + 30, 0x10);
                 WL(pb + PB_DIRID, DirID(rel));
-                WL(pb + 100, ROOTID);
+                WL(pb + 100, par);
             } else {
                 WB(pb + 30, 0);
-                FillFInfo(pb + 32, leaf);
-                WL(pb + 54, fib->fib_Size);
+                FillFInfo(pb + 32, path, leaf);
+                WL(pb + 54, rsrconly ? 0 : fib->fib_Size);
                 WL(pb + 100, RL(pb + PB_DIRID) ? RL(pb + PB_DIRID) : ROOTID);
             }
+            WL(pb + 72, MacDate(&fib->fib_Date)); WL(pb + 76, MacDate(&fib->fib_Date));   /* creation, modification */
             FreeDosObject(DOS_FIB, fib);
         }
         UnLock(l);
@@ -765,11 +1034,22 @@ static void T_HFSDispatch(Regs *r, UWORD t)
     }
     case 0x0A: Done(r, noErr); break;                   /* SetCatInfo */
     case 0x1A: T_Open(r, 0xA200); break;                /* OpenDF */
+    case 0x05: CatMove(r); break;                       /* PBCatMove */
+    case 0x38: T_Open(r, 0xA200); break;                /* PBHOpenDeny: deny modes are not enforced (Photoshop 4.0) */
+    case 0x39: T_Open(r, 0xA20A); break;                /* PBHOpenRFDeny */
     case 0x1B: {                                        /* MakeFSSpec (PB form) */
         Done(r, paramErr);
         break;
     }
     default:
+        /* $20-$2F, the Desktop Manager (DTGetPath, DTGetAPPL ...): no desktop database on this volume.
+         * Microsoft Word 5.1 asks for one at Print Preview and goes on without */
+        if ((r->d[0] & 0xFF) >= 0x20 && (r->d[0] & 0xFF) <= 0x2F) {
+            static int said;
+            if (said++ < 4) Log("HFSDispatch $%02lX (Desktop Manager): no desktop database, error -50\n", r->d[0] & 0xFF);
+            Done(r, paramErr);
+            break;
+        }
         Fatal("HFSDispatch selector $%02lX not implemented", r->d[0] & 0xFF);
     }
 }
@@ -857,7 +1137,7 @@ static ULONG T_HighLevelFS(Regs *r, ULONG sp)
         BPTR f, l;
         int sel = r->d[0] & 0xF;
         SpecPath(RL(sp + 10), path, leaf);
-        SetFInfo(leaf, RL(sp + 2), RL(sp + 6));
+        SetFInfo(path, RL(sp + 2), RL(sp + 6));
         if (sel == 0xE) {
             WORD e = MakeResFork(path);
             if (e == noErr) SaveFInfo(path, RL(sp + 2), RL(sp + 6));
@@ -906,14 +1186,14 @@ static ULONG T_HighLevelFS(Regs *r, ULONG sp)
         l = Lock((STRPTR)path, ACCESS_READ);
         if (!l) { char rp[310]; sprintf(rp, "%s.rsrc", path); l = Lock((STRPTR)rp, ACCESS_READ); }
         if (l) UnLock(l);
-        FillFInfo(RL(sp), leaf);
+        FillFInfo(RL(sp), path, leaf);
         WW(sp + 8, l ? noErr : fnfErr);
         return sp + 8;
     }
     case 0x8: {                                         /* FSpSetFInfo */
         ULONG fi = RL(sp);
         SpecPath(RL(sp + 4), path, leaf);
-        SetFInfo(leaf, RL(fi), RL(fi + 4));
+        SetFInfo(path, RL(fi), RL(fi + 4));
         SaveFInfo(path, RL(fi), RL(fi + 4));
         WW(sp + 8, noErr);
         return sp + 8;
@@ -967,7 +1247,21 @@ static ULONG T_HOpenResFile(Regs *r, ULONG sp)
     return sp + 12;
 }
 
-/* AliasDispatch: FindFolder, ResolveAliasFile */
+/* OpenRFPerm(name, vRef, perm): refnum - HOpenResFile without a dirID (Railroad Tycoon opens its
+ * data files with it) */
+static ULONG T_OpenRFPerm(Regs *r, ULONG sp)
+{
+    char path[300], leaf[64];
+    int ref;
+    MacToAmiga(RL(sp + 4), 0, path, sizeof path, leaf);
+    strcat(path, ".rsrc");
+    ref = ResOpenFork(path, leaf);
+    WW(sp + 8, ref ? ref : -1);
+    WW(LM_ResErr, ref ? noErr : fnfErr);
+    return sp + 8;
+}
+
+/* AliasDispatch: FindFolder, FSMakeFSSpec (System 7.0), aliases, ResolveAliasFile */
 static ULONG T_AliasDispatch(Regs *r, ULONG sp)
 {
     switch (r->d[0] & 0xFFFF) {
@@ -975,20 +1269,44 @@ static ULONG T_AliasDispatch(Regs *r, ULONG sp)
         ULONG ty = RL(sp + 10);
         Log("FindFolder '%c%c%c%c' -> the program directory\n", (int)(ty >> 24), (int)(ty >> 16 & 255), (int)(ty >> 8 & 255), (int)(ty & 255));
         WW(RL(sp + 4), VREF);
-        WL(RL(sp), ROOTID);
+        WL(RL(sp), ty == 0x6465736BUL ? DESKID : ROOTID);   /* 'desk': its own dirID (DirFor) */
         WW(sp + 16, noErr);
         return sp + 16;
     }
-    case 0x000C:                                        /* ResolveAliasFile(spec, chains, VAR isFolder, VAR wasAliased) */
-        WB(RL(sp + 4), 0);
+    case 0x0001:
+        /* FSMakeFSSpec(vRef, dirID, name, VAR spec) as the System 7.0 Alias Manager has it: a program that
+         * finds no 'fs  ' Gestalt calls it here (Word 5.1 after saving a new document; it quit there) */
+        WW(sp + 14, MakeSpec(SW(sp + 12), RL(sp + 8), RL(sp + 4), RL(sp)));
+        return sp + 14;
+    case 0x000C: {                                      /* ResolveAliasFile(spec, chains, VAR isFolder, VAR wasAliased) */
+        /* no aliases on the volume; isFolder as the item is (Photoshop 4.0 walks its Plug-ins folders by it;
+         * an always-FALSE left every subfolder out) */
+        char path[300], leaf[64];
+        BPTR l;
+        int isdir = 0;
+        SpecPath(RL(sp + 10), path, leaf);
+        if ((l = Lock((STRPTR)path, ACCESS_READ))) {
+            struct FileInfoBlock *fib = AllocDosObject(DOS_FIB, 0);
+            if (fib && Examine(l, fib)) isdir = fib->fib_DirEntryType > 0;
+            if (fib) FreeDosObject(DOS_FIB, fib);
+            UnLock(l);
+        }
+        WB(RL(sp + 4), isdir);
         WB(RL(sp), 0);
         WW(sp + 14, noErr);
         return sp + 14;
+    }
     case 0x0003: {
         /* ResolveAlias(fromFile, alias, VAR target, VAR wasChanged): our aliases hold a full path */
         ULONG h = RL(sp + 8), target = RL(sp + 4), p;
         WORD e;
         if (RL(sp)) WB(RL(sp), 0);
+        if (h && (p = RL(h)) && RL(p + 6) == 0x45584153) {     /* 'EXAS': the FSSpec itself */
+            memcpy((void *)target, (void *)(p + 10), 70);
+            Log("ResolveAlias \"%.*s\"\n", RB(p + 16), (char *)p + 17);
+            WW(sp + 16, noErr);
+            return sp + 16;
+        }
         if (!h || !(p = RL(h)) || RL(p + 6) != 0x4558414C) {
             Log("ResolveAlias: not one of our aliases\n");
             WW(sp + 16, paramErr);
@@ -998,6 +1316,20 @@ static ULONG T_AliasDispatch(Regs *r, ULONG sp)
         Log("ResolveAlias \"%.*s\" -> %s\n", RB(p + 10), (char *)p + 11, e ? "not found" : "found");
         WW(sp + 16, e);
         return sp + 16;
+    }
+    case 0x0002: case 0x0008: {
+        /* NewAlias(fromFile, target, VAR alias) / NewAliasMinimal(target, VAR alias): our alias record
+         * is userType, aliasSize, 'EXAS', then the target FSSpec (Photoshop 4.0 after a save) */
+        int full = (r->d[0] & 0xFFFF) == 2;
+        ULONG spec = RL(sp + 4), h, pop = full ? 12 : 8;
+        h = spec ? MMNewHandle(10 + 70, 1) : 0;
+        if (!h) { WL(RL(sp), 0); WW(sp + pop, spec ? memFullErr : paramErr); return sp + pop; }
+        WL(RL(h), 0); WW(RL(h) + 4, 10 + 70); WL(RL(h) + 6, 0x45584153);   /* 'EXAS' */
+        memcpy((void *)(RL(h) + 10), (void *)spec, 70);
+        Log("NewAlias%s \"%.*s\"\n", full ? "" : "Minimal", RB(spec + 6), (char *)spec + 7);
+        WL(RL(sp), h);
+        WW(sp + pop, noErr);
+        return sp + pop;
     }
     case 0x0009: {
         /* NewAliasMinimalFromFullPath(fullPathLength, fullPath, zoneName, serverName, VAR alias):
@@ -1039,6 +1371,22 @@ void FileInstallTraps(void)
 {
     DirPath[ROOTID][0] = 0;
     if (CDDir[0]) { char m[2] = { CDMARK, 0 }; CDRoot = DirID(m); }
+    if (CDDir[0]) {
+        /* a unit table (UTableBase $11C, UnitNtryCnt $1D2) whose entry for the CD volume's driver
+         * refnum holds a DCE pointing at a driver header named ".AppleCD". Warcraft II 1.23 finds
+         * its CD by taking each volume's ioVDRefNum through GetDCtlEntry and comparing the driver
+         * name (drvr+18) with ".AppleCD"; with no unit table it asked for the CD forever. Only the
+         * header is there: control and status calls still come to T_Control/T_Status. */
+        enum { NUNITS = 64 };
+        ULONG ut = MMNewPtr(NUNITS * 4, 1), dceh = MMNewHandle(52, 1), drvr = MMNewPtr(32, 1);
+        if (ut && dceh && drvr) {
+            WB(drvr + 18, 8); memcpy((void *)(drvr + 19), ".AppleCD", 8);
+            WL(RL(dceh), drvr);                         /* dCtlDriver (dCtlFlags 0: a pointer, not a handle) */
+            WW(RL(dceh) + 24, CDDRVREF);                /* dCtlRefNum */
+            WL(ut + 4 * (UWORD)~CDDRVREF, dceh);
+            WL(0x11C, ut); WW(0x1D2, NUNITS);
+        }
+    }
     SetOS(0xA000, T_Open);
     SetOS(0xA00A, T_Open);              /* OpenRF */
     SetOS(0xA001, T_Close);
@@ -1049,12 +1397,14 @@ void FileInstallTraps(void)
     SetOS(0xA007, T_GetVInfo);
     SetOS(0xA008, T_Create);
     SetOS(0xA009, T_Delete);
+    SetOS(0xA00B, T_Rename);
     SetOS(0xA00C, T_GetFInfo);
     SetOS(0xA00D, T_SetFInfo);
     SetOS(0xA010, T_Allocate);          /* PBAllocate (and PBAllocContig, $A210) */
     SetOS(0xA011, T_GetEOF);
     SetOS(0xA012, T_SetEOF);
     SetOS(0xA013, T_FlushVol);
+    SetOS(0xA045, T_FlushVol);          /* PBFlushFile: AmigaDOS writes through (Microsoft Word 5.1, its settings file) */
     SetOS(0xA014, T_GetVol);
     SetOS(0xA015, T_SetVol);
     SetOS(0xA018, T_GetFPos);
@@ -1062,6 +1412,7 @@ void FileInstallTraps(void)
     SetOS(0xA060, T_HFSDispatch);
     SetTB(0xAA52, T_HighLevelFS);
     SetTB(0xA81A, T_HOpenResFile);
+    SetTB(0xA9C4, T_OpenRFPerm);
     SetTB(0xA81B, T_HCreateResFile);
     SetTB(0xA9B1, T_CreateResFile);
     SetTB(0xA823, T_AliasDispatch);

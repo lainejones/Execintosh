@@ -15,8 +15,6 @@
 #include "mac.h"
 #include "rgn.h"
 
-#define SCRW 640
-#define SCRH 480
 #define MBAR 20
 #define RES(r, e) ((r)->d[0] = (ULONG)(LONG)(e))
 #define BOOLRES(a, v) WW(a, (v) ? 0x0100 : 0)
@@ -32,6 +30,8 @@ static void RecalcVis(void);
 static void CalcVisW(ULONG w);
 static void VisSync(ULONG w);
 static void Shown(ULONG w);
+static void NoteShown(ULONG w);
+static int InList(ULONG w);
 static void DeskFill(void);
 static void DeskArea(int L, int T, int R, int B, ULONG skip);
 static int DSIdx(ULONG w);
@@ -41,6 +41,10 @@ static ULONG DlgSeq;              /* order the dialogs came up in (DlgHide) */
 static void Frame1(int l, int t, int rr, int b, int c);
 extern ULONG Call68kStack(ULONG addr, ULONG args, ULONG nbytes);
 static void DrawFrame(ULONG w);
+static void EraseContentColour(ULONG w, WORD gt, WORD gl, WORD gb, WORD gr);
+static void UpdAll(ULONG w);
+static int HasContentColour(ULONG w);
+static void WinColorRes(ULONG w, WORD id);
 static void HiliteFront(void);
 static void CalcRgns(ULONG w);
 static void SetWProc(ULONG w, WORD proc);
@@ -150,7 +154,13 @@ static ULONG MakeWindow(ULONG storage, ULONG bounds, const UBYTE *title, int vis
         WL(w + W_NEXT, RL(behind + W_NEXT));
         WL(behind + W_NEXT, w);
     }
-    if (vis) { Shown(w); if (!DLGWIN(w) && w == RL(LM_WindowList)) HiliteFront(); }
+    if (vis) {
+        Shown(w); if (!DLGWIN(w) && w == RL(LM_WindowList)) HiliteFront();
+        /* a plain box (dBoxProc) made visible: its content is erased like a window shown later (Word 5.1's
+         * Print Preview window kept the document's rulers where it draws nothing itself). Only that kind:
+         * erasing every new window changed SimCity 2000's title screen */
+        if (FrameKind(w) == FR_DBOX) EraseContentColour(w, -32767, -32767, 32767, 32767);
+    }
     else CalcVisW(w);       /* made hidden: once the program has shown a window, it draws nowhere (an empty
                              * visRgn, as the Mac gives it). Colonization copies an empty map buffer into
                              * its area-map window before showing it: the start menu stood on white. */
@@ -171,6 +181,7 @@ static ULONG T_GetNewWindow(Regs *r, ULONG sp)
     if (h && (d = RL(h)))
         w = MakeWindow(RL(sp + 4), d, (UBYTE *)(d + 18), RB(d + 10), SW(d + 8), RL(sp), RB(d + 12), RL(d + 14), 156);
     else Log("GetNewWindow(%d): no WIND\n", SW(sp + 8));
+    if (w) WinColorRes(w, SW(sp + 8));                  /* its 'wctb', if there is one */
     WL(sp + 10, w);
     return sp + 10;
 }
@@ -418,11 +429,21 @@ static void Shown(ULONG w)
     int was;
     if (!w) return;
     was = RB(w + W_VIS);                        /* MakeWindow sets it before calling: a window made visible */
-    if (!DLGWIN(w)) DocShown = 1;
+    if (!DLGWIN(w)) { DocShown = 1; NoteShown(w); }
+    else if (!RL(0x0A68)) {
+        /* a dialog coming up in front: the active document gets a deactivate event first (CurDeactive),
+         * as on the Mac and as Alert does - the window found the way Alert finds it */
+        ULONG f, act = 0, fr = RL(LM_WindowList);
+        while (fr && fr != w && !RB(fr + W_VIS)) fr = RL(fr + W_NEXT);
+        if (fr == w)
+            for (f = RL(LM_WindowList); f; f = RL(f + W_NEXT))
+                if (f != w && RB(f + W_VIS) && RB(f + W_HILITE) && !DLGWIN(f) && SW(f + W_KIND) != 64) { act = f; break; }
+        if (act) WL(0x0A68, act);
+    }
     WB(w + W_VIS, 0xFF);
     CalcRgns(w);                                /* (a dialog is known as one only by now: no frame of ours) */
     { static int desk; if (!desk) { desk = 1; DeskFill(); } }   /* the desktop around the program's first window */
-    QDRgnSet(RL(w + W_UPD), SW(w + 16), SW(w + 18), SW(w + 20), SW(w + 22));   /* all of it needs drawing */
+    UpdAll(w);   /* all of it needs drawing */
     if (w == RL(LM_WindowList) || !ActivatePending) ActivatePending = w;
     if (DLGWIN(w)) DlgShow(w);
     else if (DocShown && !was) {
@@ -436,7 +457,7 @@ static void Shown(ULONG w)
         QDEraseRect(SW(w + 16), SW(w + 18), SW(w + 20), SW(w + 22));
         QDSetThePort(save);
     }
-    if (!DLGWIN(w)) { if (!was) RecalcVis(); DrawFrame(w); DrawGrowBox(w); }
+    if (!DLGWIN(w)) { if (!was) RecalcVis(); DrawFrame(w); DrawGrowBox(w); if (!was) EraseContentColour(w, -32767, -32767, 32767, 32767); }
 }
 /* a window (not a dialog: those restore what was under them) went away: its area is erased to the
  * desktop and the windows behind it get update events, as PaintBehind does on the Mac. Before this,
@@ -446,15 +467,56 @@ static void Uncover(ULONG w)
 {
     RecalcVis();
     if (!DocShown || DLGWIN(w) || !RL(w + W_STRUC)) return;
-    PaintWin(0, RL(w + W_STRUC), 0);
+    {   /* the frame and the port rectangle both: Shown erases the whole port, which a WDEF's shaped
+         * structure region may not hold (Railroad Tycoon's torn message window left a white strip) */
+        ULONG s = RL(RL(w + W_STRUC)), u = QDNewRgn();
+        WORD t, l, b, rr;
+        PortGlobal(w, &t, &l, &b, &rr);
+        if (SW(s + 6) > SW(s + 2) && SW(s + 8) > SW(s + 4)) {
+            if (SW(s + 2) < t) t = SW(s + 2);
+            if (SW(s + 4) < l) l = SW(s + 4);
+            if (SW(s + 6) > b) b = SW(s + 6);
+            if (SW(s + 8) > rr) rr = SW(s + 8);
+        }
+        if (!u) { PaintWin(0, RL(w + W_STRUC), 0); return; }
+        QDRgnSet(u, t, l, b, rr);
+        PaintWin(0, u, 0);
+        MMDisposeHandle(u);
+    }
 }
-static ULONG T_ShowWindow(Regs *r, ULONG sp) { Shown(RL(sp)); HiliteFront(); return sp + 4; }
+/* ShowWindow highlights only a window that is the front one now (the Mac's rule; see HideWindow) */
+static ULONG T_ShowWindow(Regs *r, ULONG sp)
+{
+    ULONG w = RL(sp), f;
+    Shown(w);
+    for (f = RL(LM_WindowList); f && !RB(f + W_VIS); f = RL(f + W_NEXT)) ;
+    if (f == w) HiliteFront();
+    return sp + 4;
+}
 
 /* events the Window Manager makes: activate for a newly shown front window, update for a window
  * with a non-empty update region. Returns 1 and fills the EventRecord if there is one. */
+static ULONG FrontVisW(void);
 int WinNextEvent(ULONG e, UWORD mask)
 {
     ULONG w;
+    /* CurDeactive ($A68) and CurActivate ($A64): the Mac's Event Manager makes deactivate and activate
+     * events from them, deactivate first. Programs with their own window layering set them (Photoshop
+     * 4.0's SelectWindow: without them its document stayed inactive after a filter's dialog) */
+    if (mask & (1 << 8)) {
+        int k;
+        for (k = 0; k < 2; k++) {
+            ULONG lm = k ? 0x0A64 : 0x0A68, v = RL(lm), f;
+            if (!v) continue;
+            WL(lm, 0);
+            if (v & 0x80000000) continue;
+            for (f = RL(LM_WindowList); f && f != v; f = RL(f + W_NEXT)) ;   /* (still a window) */
+            if (!f) continue;
+            if (k && ActivatePending == v) ActivatePending = 0;
+            WW(e, 8); WL(e + 2, v); WL(e + 6, RL(LM_Ticks)); WL(e + 10, 0); WW(e + 14, k ? 1 : 0);   /* activeFlag */
+            return 1;
+        }
+    }
     if (ActivatePending && (mask & (1 << 8))) {
         w = ActivatePending;
         ActivatePending = 0;
@@ -481,7 +543,21 @@ static void Hidden(ULONG w)
     else if (was) Uncover(w);
     else if (DocShown) CalcVisW(w);
 }
-static ULONG T_HideWindow(Regs *r, ULONG sp) { Hidden(RL(sp)); HiliteFront(); return sp + 4; }
+/* HideWindow changes the highlighting only when the window hidden was the front one, as on the Mac:
+ * the next window is highlighted and gets an activate event. Photoshop 4.0 hides its Progress window
+ * after a filter; the activate goes to a palette, and its GetNextEvent patch hands it on to the
+ * document (see WaitNextEvent). Before, no activate came and the document stayed grey */
+static ULONG FrontVisW(void) { ULONG w = RL(LM_WindowList); while (w && !RB(w + W_VIS)) w = RL(w + W_NEXT); return w; }
+static ULONG T_HideWindow(Regs *r, ULONG sp)
+{
+    ULONG w = RL(sp);
+    /* the front window, or a highlighted one: Photoshop 4 keeps its palettes ahead of the documents in
+     * the window list, and hides the active document when it closes it (then the other one stayed grey) */
+    int front = w && RB(w + W_VIS) && (w == FrontVisW() || RB(w + W_HILITE));
+    Hidden(w);
+    if (front) { ULONG f = FrontVisW(); if (f) ActivatePending = f; HiliteFront(); }
+    return sp + 4;
+}
 static ULONG T_ShowHide(Regs *r, ULONG sp) { if (RB(sp)) Shown(RL(sp + 2)); else Hidden(RL(sp + 2)); return sp + 6; }
 static void ToFront(ULONG w)
 {
@@ -503,7 +579,7 @@ static void Raised(ULONG w)
     if (!hid || !RB(w + W_VIS) || !w) return;
     RecalcVis();
     if (DLGWIN(w)) return;
-    QDRgnSet(RL(w + W_UPD), SW(w + 16), SW(w + 18), SW(w + 20), SW(w + 22));
+    UpdAll(w);
     DrawFrame(w); DrawGrowBox(w);
 }
 static ULONG T_SelectWindow(Regs *r, ULONG sp) { Raised(RL(sp)); if (RB(RL(sp) + W_VIS)) ActivatePending = RL(sp); HiliteFront(); return sp + 4; }
@@ -553,22 +629,26 @@ static ULONG T_MoveWindow(Regs *r, ULONG sp)
     int dlgup = DLGWIN(w) && RB(w + W_VIS);
     { extern int TraceOn; if (TraceOn) Log("MoveWindow $%08lX to %d,%d%s\n", w, h, v, dlgup ? " (dialog on screen)" : ""); }
     ULONG old = 0;
+    void *pic = 0;
+    extern void *QDVisSave(ULONG port); extern void QDVisRestore(ULONG port, void *v);
     (void)wd; (void)ht;
     if (dlgup) DlgHide(w, 0);
     else if (RB(w + W_VIS) && DocShown && RL(w + W_STRUC) && (old = QDNewRgn())) {   /* where it was */
         ULONG s = RL(RL(w + W_STRUC));
         QDRgnSet(old, SW(s + 2), SW(s + 4), SW(s + 6), SW(s + 8));
+        pic = QDVisSave(w);                     /* its picture goes along (QDVisSave) */
     }
     WW(pm + 6, -v + SW(w + 16)); WW(pm + 8, -h + SW(w + 18));
     WW(pm + 10, SW(pm + 6) + SCRH); WW(pm + 12, SW(pm + 8) + SCRW);
     CalcRgns(w);
     if (RB(sp)) ToFront(w);
-    if (dlgup) { DlgShow(w); QDRgnSet(RL(w + W_UPD), SW(w + 16), SW(w + 18), SW(w + 20), SW(w + 22)); }
+    if (dlgup) { DlgShow(w); UpdAll(w); }
     RecalcVis();
     if (old) {
         PaintWin(0, old, 0);                    /* the old place: desktop and update events behind */
         MMDisposeHandle(old);
-        QDRgnSet(RL(w + W_UPD), SW(w + 16), SW(w + 18), SW(w + 20), SW(w + 22));
+        QDVisRestore(w, pic); pic = 0;          /* at the new place, only where the window shows */
+        UpdAll(w);
         DrawFrame(w); DrawGrowBox(w);
     }
     return sp + 10;
@@ -592,7 +672,7 @@ static ULONG T_SizeWindow(Regs *r, ULONG sp)
         if (old) {
             PaintWin(0, old, 0);                /* what a smaller window uncovers: desktop and the windows behind */
             MMDisposeHandle(old);
-            if (RB(sp)) QDRgnSet(RL(w + W_UPD), SW(w + 16), SW(w + 18), SW(w + 20), SW(w + 22));   /* fUpdate */
+            if (RB(sp)) UpdAll(w);   /* fUpdate */
         }
         DrawFrame(w); DrawGrowBox(w);
     }
@@ -635,11 +715,34 @@ static ULONG T_EndUpdate(Regs *r, ULONG sp)
 }
 static void InvalBox(ULONG w, ULONG a);
 static ULONG T_InvalRect(Regs *r, ULONG sp) { InvalBox(QDThePort(), RL(sp)); return sp + 4; }
+/* InvalRgn: its box (the update region is kept as a box) */
+static ULONG T_InvalRgn(Regs *r, ULONG sp)
+{
+    ULONG rg = RL(sp);
+    if (rg && RL(rg)) InvalBox(QDThePort(), RL(rg) + 2);
+    return sp + 4;
+}
+/* the update region is in global coordinates, as on the Mac: Photoshop 4.0 reads it from the window
+ * record and offsets it itself; a local one made it redraw the wrong part of a moved dialog */
+static void LocalOrigin(ULONG w, WORD *dv, WORD *dh)    /* global = local + (dv, dh) */
+{
+    if ((RW(w + 6) & 0xC000) == 0xC000 && RL(w + 2) && RL(RL(w + 2))) { ULONG pm = RL(RL(w + 2)); *dv = -SW(pm + 6); *dh = -SW(pm + 8); }
+    else { *dv = -SW(w + 8); *dh = -SW(w + 10); }
+}
+static void UpdAll(ULONG w)
+{
+    WORD dv, dh;
+    if (!w || !RL(w + W_UPD)) return;
+    LocalOrigin(w, &dv, &dh);
+    QDRgnSet(RL(w + W_UPD), SW(w + 16) + dv, SW(w + 18) + dh, SW(w + 20) + dv, SW(w + 22) + dh);
+}
 static void InvalBox(ULONG w, ULONG a)
 {
     if (w && RL(w + W_UPD)) {               /* (the port is a window: grow its update region, box only) */
         ULONG u = RL(RL(w + W_UPD));
-        WORD t = SW(a), l = SW(a + 2), b = SW(a + 4), rr = SW(a + 6);
+        WORD dv, dh, t, l, b, rr;
+        LocalOrigin(w, &dv, &dh);
+        t = SW(a) + dv; l = SW(a + 2) + dh; b = SW(a + 4) + dv; rr = SW(a + 6) + dh;
         if (SW(u + 6) > SW(u + 2)) {
             if (SW(u + 2) < t) t = SW(u + 2);
             if (SW(u + 4) < l) l = SW(u + 4);
@@ -659,19 +762,42 @@ static ULONG T_CheckUpdate(Regs *r, ULONG sp) { BOOLRES(sp + 4, 0); return sp + 
 
 /* ---- Menu Manager ---- */
 
-#define MAXMENUS 24
+#define MAXMENUS 192             /* Photoshop 4.0 inserts about 100, most of them submenus and pop-ups */
 static ULONG Menus[MAXMENUS];
 static UBYTE MenuHier[MAXMENUS];        /* inserted with beforeID -1: a submenu/popup, not in the bar */
 static int NumMenus;
 
+/* the menus as the program built them (log at the end of a timed run): items with key, mark, style */
+void DumpMenus(void)
+{
+    int i, n, k;
+    for (i = 0; i < NumMenus; i++) {
+        ULONG m = Menus[i] && RL(Menus[i]) ? RL(Menus[i]) : 0, p;
+        if (!m) continue;
+        Log("menu %d%s \"%.*s\" enable %08lX\n", SW(m), MenuHier[i] ? " (sub)" : "", RB(m + 14), (char *)m + 15, RL(m + 10));
+        p = m + 15 + RB(m + 14);
+        for (n = 1; RB(p) && n < 60; n++) {
+            k = RB(p);
+            if (!MenuHier[i]) Log("  %2d %-24.*s icon %02X key %02X mark %02X style %02X\n", n, k, (char *)p + 1, RB(p + k + 1), RB(p + k + 2), RB(p + k + 3), RB(p + k + 4));
+            p += k + 5;
+        }
+    }
+}
+/* LM MenuList as on the Mac: lastMenu, lastRight, mbResID, the bar's menus (handle, left); then
+ * lastHMenu, menuTitleSave and the submenus/pop-ups (handle, reserved) - Mercutio menus walk it */
 static void BuildMenuList(void)
 {
-    ULONG h = RL(LM_MenuList), p;
-    int i;
-    if (!h) { h = MMNewHandle(6 + MAXMENUS * 6, 1); WL(LM_MenuList, h); }
+    ULONG h = RL(LM_MenuList), p, q;
+    int i, nb = 0, nh = 0;
+    for (i = 0; i < NumMenus; i++) if (MenuHier[i]) nh++; else nb++;
+    if (!h) { h = MMNewHandle(12 + MAXMENUS * 6, 1); WL(LM_MenuList, h); }
     p = RL(h);
-    WW(p, NumMenus * 6); WW(p + 2, NumMenus * 60); WW(p + 4, 0);
-    for (i = 0; i < NumMenus; i++) { WL(p + 6 + i * 6, Menus[i]); WW(p + 10 + i * 6, 10 + i * 60); }
+    WW(p, nb * 6); WW(p + 2, nb * 60); WW(p + 4, 0);
+    for (i = 0, q = p + 6; i < NumMenus; i++)
+        if (!MenuHier[i]) { WL(q, Menus[i]); WW(q + 4, 10 + (q - p - 6) / 6 * 60); q += 6; }
+    WW(q, nh * 6); WL(q + 2, 0);
+    for (i = 0, q += 6; i < NumMenus; i++)
+        if (MenuHier[i]) { WL(q, Menus[i]); WW(q + 4, 0); q += 6; }
 }
 static int MenuIndex(WORD id)
 {
@@ -680,27 +806,58 @@ static int MenuIndex(WORD id)
         if (Menus[i] && RL(Menus[i]) && SW(RL(Menus[i])) == id) return i;
     return -1;
 }
-/* address of item n (1-based) in a MenuInfo, or 0; *end = offset of the terminating 0 */
+/* address of item n (1-based) in a MenuInfo, or 0; *end = offset of the terminating 0, or ~0 when
+ * the handle holds no menu (Photoshop 2.0 sets the text of an item of an empty handle: walking it
+ * ran off into memory and a menu edit then moved a negative length over everything) */
 static ULONG ItemAddr(ULONG mh, int n, ULONG *end)
 {
-    ULONG m = RL(mh), p = m + 14 + RB(m + 14) + 1;
+    ULONG m = mh ? RL(mh) : 0, sz = m ? MMGetHandleSize(mh) : 0, p;
     int i = 1;
-    while (RB(p)) {
-        if (i == n) return p;
+    if (end) *end = ~0UL;
+    if (sz < 16 || 14 + RB(m + 14) + 1 >= sz) return 0;
+    p = m + 14 + RB(m + 14) + 1;
+    while (p < m + sz && RB(p)) {
+        if (i == n) return p + RB(p) + 5 <= m + sz ? p : 0;
         p += RB(p) + 1 + 4;
         i++;
     }
-    if (end) *end = p - m;
+    if (end && p < m + sz) *end = p - m;
     return 0;
 }
 static int CountItems(ULONG mh)
 {
-    ULONG m = RL(mh), p = m + 14 + RB(m + 14) + 1;
+    ULONG m = mh ? RL(mh) : 0, sz = m ? MMGetHandleSize(mh) : 0, p;
     int n = 0;
-    while (RB(p)) { p += RB(p) + 5; n++; }
+    if (sz < 16 || 14 + RB(m + 14) + 1 >= sz) return 0;
+    p = m + 14 + RB(m + 14) + 1;
+    while (p < m + sz && RB(p)) { p += RB(p) + 5; n++; }
     return n;
 }
-static ULONG T_InitMenus(Regs *r, ULONG sp) { NumMenus = 0; BuildMenuList(); return sp; }
+/* for amenu.c (WINDOW mode, Intuition menus): the bar's menus left to right, and a menu by its ID */
+int WinBarMenus(ULONG *out, int max)
+{
+    int i, n = 0;
+    for (i = 0; i < NumMenus && n < max; i++)
+        if (Menus[i] && RL(Menus[i]) && !MenuHier[i]) out[n++] = Menus[i];
+    return n;
+}
+ULONG WinMenuOfID(int id) { int k = MenuIndex(id); return k >= 0 ? Menus[k] : 0; }
+/* MenuCInfo ($0D50): the menu colour table, as the Mac has it without an 'mctb' - the menu bar's entry
+ * (title black, menu background white, items black, bar white) and the end marker (ID -99). Microsoft
+ * Word 5.1's MDEF takes its text colours from it; with no table it read low memory and drew dimmed
+ * items dark blue. An MCEntry: ID, item, four RGBColors, a reserved word. */
+static void MenuColours(void)
+{
+    ULONG h = RL(0x0D50), p;
+    if (h) return;
+    h = MMNewHandle(60, 1);
+    if (!h || !(p = RL(h))) return;
+    WW(p + 10, 0xFFFF); WW(p + 12, 0xFFFF); WW(p + 14, 0xFFFF);         /* mctRGB2: the menus' background */
+    WW(p + 22, 0xFFFF); WW(p + 24, 0xFFFF); WW(p + 26, 0xFFFF);         /* mctRGB4: the bar */
+    WW(p + 30, (UWORD)-99);                                             /* the last entry */
+    WL(0x0D50, h);
+}
+static ULONG T_InitMenus(Regs *r, ULONG sp) { NumMenus = 0; BuildMenuList(); MenuColours(); return sp; }
 /* menuProc of every menu: a handle to a 68k MDEF that does nothing. Execintosh draws and tracks menus
  * itself, but Warcraft calls the MDEF directly to ask whether it is Mercutio (message $2A2A, answer
  * 'CUST' in the rect); with no answer it treats the menu as standard and uses MenuKey. */
@@ -738,6 +895,7 @@ static void AddItem(ULONG mh, const UBYTE *s, int len)
 {
     ULONG end, sz = MMGetHandleSize(mh), m;
     ItemAddr(mh, 9999, &end);
+    if (end == ~0UL) { Log("AppendMenu: the handle holds no menu (%ld bytes)\n", sz); return; }
     if (MMSetHandleSize(mh, sz + len + 5)) return;
     m = RL(mh);
     WB(m + end, len);
@@ -757,12 +915,81 @@ static ULONG T_AppendMenu(Regs *r, ULONG sp)
         }
     return sp + 8;
 }
+/* one item after item 'after' (0 = first; past the end = last) */
+static void InsertItemAt(ULONG mh, int after, const UBYTE *s, int len)
+{
+    ULONG end, sz = MMGetHandleSize(mh), m, at, it;
+    if (after >= CountItems(mh)) { AddItem(mh, s, len); return; }
+    it = ItemAddr(mh, after + 1, &end);
+    at = it - RL(mh);
+    if (MMSetHandleSize(mh, sz + len + 5)) return;
+    m = RL(mh);
+    memmove((void *)(m + at + len + 5), (void *)(m + at), sz - at);
+    WB(m + at, len);
+    memcpy((void *)(m + at + 1), s, len);
+    WL(m + at + 1 + len, 0);
+}
+/* InsertMenuItem(theMenu, itemString, afterItem): like AppendMenu (";" separates items), placed after afterItem */
+static ULONG T_InsertMenuItem(Regs *r, ULONG sp)
+{
+    UBYTE *s = (UBYTE *)RL(sp + 2);
+    ULONG mh = RL(sp + 6);
+    int after = SW(sp), i = 1, st = 1;
+    if (after < 0) after = 0;
+    for (; i <= s[0] + 1; i++)
+        if (i > s[0] || s[i] == ';' || s[i] == '\r') {
+            if (i > st) InsertItemAt(mh, after++, s + st, i - st);
+            st = i + 1;
+        }
+    return sp + 10;
+}
+/* the font families Execintosh draws (text.c maps them to Amiga fonts), by name */
+static const struct { WORD id; const char *name; } FontNames[] = {
+    { 0, "Chicago" }, { 22, "Courier" }, { 3, "Geneva" }, { 21, "Helvetica" }, { 4, "Monaco" },
+    { 2, "New York" }, { 20, "Times" }
+};
+/* InsertResMenu(theMenu, theType, afterItem): the fonts Execintosh draws for 'FONT'/'FOND' (Photoshop's
+ * type tool); otherwise the names of the open files' resources of that type (Photoshop's 'PLUT' colour
+ * tables), sorted, without the ones starting with '.' or '%' */
+const UBYTE *ResIndName(ULONG t, int idx);
+static void ResMenuAdd(ULONG mh, ULONG ty, int after)
+{
+    int i, j, n = 0;
+    const UBYTE *nm[64], *s;
+    if (after < 0) after = 0;
+    if (ty == 0x464F4E54 || ty == 0x464F4E44) {
+        for (i = 0; i < (int)(sizeof FontNames / sizeof FontNames[0]); i++)
+            InsertItemAt(mh, after++, (const UBYTE *)FontNames[i].name, strlen(FontNames[i].name));
+        return;
+    }
+    for (i = 1; n < 64 && (s = ResIndName(ty, i)); i++) {
+        if (!s[0] || s[1] == '.' || s[1] == '%') continue;
+        for (j = n; j > 0; j--) {
+            const UBYTE *p = nm[j - 1];
+            int k = strnicmp((const char *)p + 1, (const char *)s + 1, p[0] < s[0] ? p[0] : s[0]);
+            if (k < 0 || (!k && p[0] <= s[0])) break;
+            nm[j] = p;
+        }
+        nm[j] = s; n++;
+    }
+    for (i = 0; i < n; i++) InsertItemAt(mh, after++, nm[i] + 1, nm[i][0]);
+    Log("ResMenu '%c%c%c%c': %d items\n", (char)(ty >> 24), (char)(ty >> 16), (char)(ty >> 8), (char)ty, n);
+}
+static ULONG T_InsertResMenu(Regs *r, ULONG sp) { ResMenuAdd(RL(sp + 6), RL(sp + 2), SW(sp)); return sp + 10; }
+/* AppendResMenu(theMenu, theType): the same at the end (Photoshop 4's Type Tool font list) */
+static ULONG T_AppendResMenu(Regs *r, ULONG sp)
+{
+    ULONG mh = RL(sp + 4);
+    if (mh && RL(mh)) ResMenuAdd(mh, RL(sp), CountItems(mh));
+    return sp + 8;
+}
 static ULONG T_InsertMenu(Regs *r, ULONG sp)
 {
     ULONG mh = RL(sp + 2);
     WORD before = SW(sp);
     int i, at = NumMenus;
-    if (!mh || MenuIndex(SW(RL(mh))) >= 0 || NumMenus == MAXMENUS) return sp + 6;
+    if (!mh || MenuIndex(SW(RL(mh))) >= 0) return sp + 6;
+    if (NumMenus == MAXMENUS) { static int full; if (!full++) Log("InsertMenu %d: more than %d menus, left out\n", SW(RL(mh)), MAXMENUS); return sp + 6; }
     if (before == -1) { Log("InsertMenu %d (hierarchical/popup)\n", SW(RL(mh))); }
     else if (before) { int k = MenuIndex(before); if (k >= 0) at = k; }
     for (i = NumMenus; i > at; i--) { Menus[i] = Menus[i - 1]; MenuHier[i] = MenuHier[i - 1]; }
@@ -777,6 +1004,19 @@ static ULONG T_DeleteMenu(Regs *r, ULONG sp)
     int k = MenuIndex(SW(sp)), i;
     if (k >= 0) { for (i = k; i < NumMenus - 1; i++) { Menus[i] = Menus[i + 1]; MenuHier[i] = MenuHier[i + 1]; } NumMenus--; BuildMenuList(); }
     return sp + 2;
+}
+/* DisposeMenu(menu): out of the menu list if it is still there, then gone - a MENU resource through
+ * the resource map (ResDisposeHandle), so GetMenu loads it afresh */
+static ULONG T_DisposeMenu(Regs *r, ULONG sp)
+{
+    extern int ResDisposeHandle(ULONG h);
+    ULONG mh = RL(sp);
+    int k, i;
+    if (!mh) return sp + 4;
+    for (k = 0; k < NumMenus && Menus[k] != mh; k++) ;
+    if (k < NumMenus) { for (i = k; i < NumMenus - 1; i++) { Menus[i] = Menus[i + 1]; MenuHier[i] = MenuHier[i + 1]; } NumMenus--; BuildMenuList(); }
+    if (!ResDisposeHandle(mh)) MMDisposeHandle(mh);
+    return sp + 4;
 }
 static ULONG T_ClearMenuBar(Regs *r, ULONG sp) { NumMenus = 0; BuildMenuList(); return sp; }
 static ULONG T_GetMenuHandle(Regs *r, ULONG sp) { int k = MenuIndex(SW(sp)); WL(sp + 2, k >= 0 ? Menus[k] : 0); return sp + 2; }
@@ -883,7 +1123,7 @@ static void PaintWin(ULONG start, ULONG rgn, int one)
     /* the desktop, which is not under the menu bar (GrayRgn leaves it out while it is shown): Colonization
      * shows its menu bar again and then closes the full-screen window of a scene; painting the desktop
      * there left the bar black */
-    if (!start || one) {
+    if (!start || (one && !HasContentColour(start))) {   /* (PaintOne of a window with a content colour: only its own content, erased) */
         /* black where windows behind lie (their content is redrawn on the update event; Colonization's
          * scene changes go through it), the plain grey desktop elsewhere (chosen on purpose; the Mac shows the
          * Finder's desktop there) */
@@ -899,8 +1139,8 @@ static void PaintWin(ULONG start, ULONG rgn, int one)
         } else PortGlobal(w, &a, &bb, &c, &e);
         if (a >= b || c <= t || bb >= rr || e <= l) continue;
         if (DLGWIN(w)) DlgFrame(w);
-        else { DrawFrame(w); DrawGrowBox(w); }
-        QDRgnSet(RL(w + W_UPD), SW(w + 16), SW(w + 18), SW(w + 20), SW(w + 22));
+        else { DrawFrame(w); DrawGrowBox(w); EraseContentColour(w, t, l, b, rr); }
+        UpdAll(w);
     }
 }
 /* the desktop at the start: the Mac's screen is all desktop before a program opens windows, ours is
@@ -1088,6 +1328,10 @@ static void CalcRgns(ULONG w)
     PortGlobal(w, &a, &b, &c, &d);
     if (FrameKind(w) == FR_WDEF) {
         ULONG cr;
+        /* a hidden window's regions stay empty until it is shown, as on the Mac. Photoshop 4.0 measures
+         * its palette frames (calling the WDEF itself) only when it finds them empty; with ours filled
+         * in, the frame came out 0 and the palettes sat 13 pixels too high, title bars under the menu bar */
+        if (!RB(w + W_VIS)) { QDRgnSet(RL(w + W_CONT), 0, 0, 0, 0); QDRgnSet(RL(w + W_STRUC), 0, 0, 0, 0); return; }
         CallWDEF(w, 2, 0);                                  /* wCalcRgns */
         cr = RL(RL(w + W_CONT));
         if (SW(cr + 6) > SW(cr + 2) && SW(cr + 8) > SW(cr + 4)) return;
@@ -1370,6 +1614,9 @@ static void Hilite(int idx)
     if (idx == HiliteIdx) return;
     if (HiliteIdx >= 0 && HiliteIdx < NumMenus && MBarH() > 0) DrawTitle(HiliteIdx, 0);
     HiliteIdx = idx;
+    /* TheMenu ($A26): the highlighted menu's ID. Photoshop 4 reads it to know whether to call
+     * HiliteMenu(0) after a command */
+    WW(0xA26, idx >= 0 && idx < NumMenus && Menus[idx] && RL(Menus[idx]) ? SW(RL(Menus[idx])) : 0);
     if (idx >= 0 && MBarH() > 0) DrawTitle(idx, 1);
 }
 static ULONG T_HiliteMenu(Regs *r, ULONG sp)
@@ -1383,7 +1630,7 @@ static ULONG T_HiliteMenu(Regs *r, ULONG sp)
 /* a pull-down menu on screen, with the pixels it covers saved: [0] the menu, [1] a submenu of it
  * (hierarchical item: command key 0x1B, the mark byte is the submenu's ID). The functions below
  * work on the one P points to. */
-typedef struct { int idx, l, t, r, b, n, cur; UBYTE *save; ULONG mh; } PDT;
+typedef struct { int idx, l, t, r, b, n, cur, own; UBYTE *save; ULONG mh; } PDT;
 static PDT PDs[2] = { { -1 }, { -1 } };
 static PDT *P = &PDs[0];
 #define PD (*P)
@@ -1409,6 +1656,43 @@ static void DrawItem(int item, int hi)
         Glyph(CmdBits, 9, PD.r - 34, y + 3, fg);
         TextRaw(&k, 1, PD.r - 21, y + (ITEMH - TextRawHeight(MFONT)) / 2, fg, MFONT, 1);
     }
+}
+/* A menu whose menuProc is the program's own MDEF (not Execintosh's stand-in): the program draws and
+ * tracks it. Microsoft Word 5.1 does this for all its menus - the Command keys, the greyed-out items
+ * and the styled ones exist only in its MDEF. Messages: 0 draw, 1 choose, 2 size.
+ * MDEF(message, theMenu, VAR menuRect, hitPt, VAR whichItem) */
+static int OwnMDEF(ULONG mh)
+{
+    ULONG proc = (mh && RL(mh)) ? RL(RL(mh) + 6) : 0;
+    return proc && proc != StubMDEF() && !(proc & 1) && RL(proc) && !(RL(proc) & 1);
+}
+static void CallMDEF(ULONG mh, int msg, int t, int l, int b, int r, int v, int h, WORD *which)
+{
+    UWORD a[9];
+    WORD rc[4];
+    ULONG proc = RL(RL(mh) + 6), save = QDThePort();
+    rc[0] = t; rc[1] = l; rc[2] = b; rc[3] = r;
+    a[0] = (ULONG)which >> 16; a[1] = (ULONG)which;           /* lowest address = last argument */
+    a[2] = v; a[3] = h;
+    a[4] = (ULONG)rc >> 16; a[5] = (ULONG)rc;
+    a[6] = mh >> 16; a[7] = mh;
+    a[8] = msg;
+    MMSetFlags(proc, MPF_LOCK, 0);
+    QDSetPort(WMgrPort);
+    if (msg != 2 && RL(WMgrPort + 28)) QDRgnSet(RL(WMgrPort + 28), t, l, b, r);    /* drawing stays inside the menu */
+    Call68kStack(RL(proc), (ULONG)a, 18);
+    if (RL(WMgrPort + 28)) QDRgnSet(RL(WMgrPort + 28), -32767, -32767, 32767, 32767);
+    QDSetPort(save);
+}
+static WORD OwnWhich[2];                    /* the item the MDEF has highlighted, per pull-down */
+/* the item of an own-MDEF pull-down under the mouse: the MDEF says, and moves its highlight */
+static int OwnChoose(PDT *p, int mx, int my)
+{
+    WORD *w = &OwnWhich[p == &PDs[1]];
+    if (p->idx < 0) return 0;
+    CallMDEF(p->mh, 1, p->t + 1, p->l + 1, p->b - 2, p->r - 2, my, mx, w);
+    p->cur = *w;
+    return *w;
 }
 static void ClosePD(void)
 {
@@ -1437,8 +1721,34 @@ static void OpenPDAt(ULONG mh, int l, int t, int idx, int minw)
         iw = MacTextWidth((UBYTE *)(p + 1), RB(p)) + 20 + (RB(p + 2 + RB(p)) > 0x20 ? 37 : 12);  /* Mac OS 8's margins */
         if (iw > w) w = iw;
     }
-    PD.idx = idx; PD.cur = 0; PD.mh = mh;
+    PD.idx = idx; PD.cur = 0; PD.mh = mh; PD.own = 0;
     PD.l = l; PD.t = t;
+    if (OwnMDEF(mh)) {
+        /* the program's MDEF sizes and draws it; the frame and the shadow are the Menu Manager's */
+        WORD none = 0;
+        int mw, mhh;
+        CallMDEF(mh, 2, 0, 0, 0, 0, 0, 0, &none);
+        mw = SW(RL(mh) + 2); mhh = SW(RL(mh) + 4);
+        if (mw > 0 && mhh > 0 && mw < SCRW && mhh < SCRH) {
+            if (mw < minw) mw = minw;
+            PD.own = 1;
+            if (PD.l + mw + 3 > SCRW) PD.l = SCRW - mw - 3;
+            if (PD.l < 0) PD.l = 0;
+            if (PD.t + mhh + 3 > SCRH) PD.t = SCRH - mhh - 3;
+            if (PD.t < 0) PD.t = 0;
+            PD.r = PD.l + mw + 3; PD.b = PD.t + mhh + 3;
+            PD.save = AllocVec((ULONG)(PD.r - PD.l) * (PD.b - PD.t), MEMF_ANY);
+            if (PD.save) for (y = PD.t; y < PD.b; y++) memcpy(PD.save + (y - PD.t) * (PD.r - PD.l), Screen + y * SCRW + PD.l, PD.r - PD.l);
+            Box(PD.l, PD.t, PD.r - 1, PD.b - 1, Black());
+            Box(PD.l + 1, PD.t + 1, PD.r - 2, PD.b - 2, White());
+            HLine(PD.l + 2, PD.r, PD.b - 1, Black());
+            for (y = PD.t + 2; y < PD.b; y++) HLine(PD.r - 1, PD.r, y, Black());
+            ScreenDirty(PD.l, PD.t, PD.r, PD.b);
+            OwnWhich[P == &PDs[1]] = 0;
+            CallMDEF(mh, 0, PD.t + 1, PD.l + 1, PD.b - 2, PD.r - 2, 0, 0, &none);
+            return;
+        }
+    }
     if (PD.l + w + 1 > SCRW) PD.l = SCRW - w - 1;
     if (PD.l < 0) PD.l = 0;
     if (PD.t + PD.n * ITEMH + 3 > SCRH) PD.t = SCRH - PD.n * ITEMH - 3;
@@ -1477,6 +1787,7 @@ static void Hover(PDT *p, int item)
 {
     PDT *save = P;
     P = p;
+    if (PD.own) { P = save; return; }            /* its MDEF moved the highlight (OwnChoose) */
     if (PD.idx >= 0 && item != PD.cur) {
         if (PD.cur) DrawItem(PD.cur, 0);
         PD.cur = item;
@@ -1492,6 +1803,15 @@ static ULONG T_MenuSelect(Regs *r, ULONG sp)
     ULONG result = 0;
     int h = MBarH(), idx = -1, subof = 0;
     if (h <= 0 || !Screen) { WL(sp + 4, 0); return sp + 4; }
+    {   /* WINDOW mode: the user opened the Intuition menus (right button) and the program got a mouse-down
+         * in its menu bar for it; the pick comes from Intuition */
+        extern int InputMenuSelect(ULONG *pick);
+        if (InputMenuSelect(&result)) {
+            Log("MenuSelect (Intuition menus) -> menu %d item %d\n", (int)(result >> 16), (int)(result & 0xFFFF));
+            WL(sp + 4, result);
+            return sp + 4;
+        }
+    }
     LayoutBar();
     for (;;) {
         ULONG mp = RL(LM_Mouse);
@@ -1503,8 +1823,8 @@ static ULONG T_MenuSelect(Regs *r, ULONG sp)
             if (t >= 0 && t != idx) { CloseSub(); subof = 0; ClosePD(); idx = t; Hilite(idx); OpenPD(idx); }
         } else if (insub) {
             item = PDs[0].cur;                      /* its parent item stays highlighted */
-            sitem = ItemAt(&PDs[1], mx, my);
-        } else item = ItemAt(&PDs[0], mx, my);
+            sitem = PDs[1].own ? OwnChoose(&PDs[1], mx, my) : ItemAt(&PDs[1], mx, my);
+        } else item = PDs[0].own ? OwnChoose(&PDs[0], mx, my) : ItemAt(&PDs[0], mx, my);
         if (!insub && item != subof && subof) { CloseSub(); subof = 0; }
         Hover(&PDs[0], item);
         if (item && !subof) {
@@ -1540,13 +1860,18 @@ static ULONG T_MenuSelect(Regs *r, ULONG sp)
 }
 /* PopUpMenuSelect(menu, top, left, popUpItem): the menu at (left, top) with that item under the
  * mouse, tracked until the button goes up; menuID << 16 | item, or 0 */
+static ULONG PopUpSel(ULONG mh, WORD top, WORD left, WORD item, int minw);
 static ULONG T_PopUpMenuSelect(Regs *r, ULONG sp)
 {
-    ULONG mh = RL(sp + 6), result = 0;
-    WORD item = SW(sp), left = SW(sp + 2), top = SW(sp + 4);
-    if (!mh || !RL(mh) || !Screen) { WL(sp + 10, 0); return sp + 10; }
-    OpenPDAt(mh, left, top - 1 - (item > 0 ? (item - 1) * ITEMH : 0), MAXMENUS, 0);
-    if (PD.idx < 0) { WL(sp + 10, 0); return sp + 10; }
+    WL(sp + 10, PopUpSel(RL(sp + 6), SW(sp + 4), SW(sp + 2), SW(sp), 0));
+    return sp + 10;
+}
+static ULONG PopUpSel(ULONG mh, WORD top, WORD left, WORD item, int minw)   /* minw: at least this wide */
+{
+    ULONG result = 0;
+    if (!mh || !RL(mh) || !Screen) return 0;
+    OpenPDAt(mh, left, top - 1 - (item > 0 ? (item - 1) * ITEMH : 0), MAXMENUS, minw);
+    if (PD.idx < 0) return 0;
     for (;;) {
         ULONG mp = RL(LM_Mouse);
         WORD my = (WORD)(mp >> 16), mx = (WORD)mp;
@@ -1569,8 +1894,7 @@ static ULONG T_PopUpMenuSelect(Regs *r, ULONG sp)
     ClosePD();
     DisplayRefresh(1);
     Log("PopUpMenuSelect menu %d -> item %d\n", SW(RL(mh)), (int)(result & 0xFFFF));
-    WL(sp + 10, result);
-    return sp + 10;
+    return result;
 }
 
 /* MenuKey(ch): the enabled item with that command key */
@@ -1641,9 +1965,24 @@ static ULONG T_GetItemCmd(Regs *r, ULONG sp)
 }
 static ULONG T_SetItemStyle(Regs *r, ULONG sp)
 {
+    /* the style in either byte, as TextFace: Pascal callers put it in the high one, C (StyleParameter,
+     * a short) in the low one - Photoshop 4.0's Mercutio menus mark Shift/Option items with it, and
+     * without them its Cmd-S matched no item at all */
+    extern UBYTE StyleArg(Regs *r, UWORD v);            /* (which byte: from the push before the trap) */
     ULONG p = ItemAddr(RL(sp + 4), SW(sp + 2), 0);
-    if (p) WB(p + RB(p) + 4, RB(sp));
+    if (p) WB(p + RB(p) + 4, StyleArg(r, RW(sp)));
     return sp + 8;
+}
+static ULONG T_GetItemStyle(Regs *r, ULONG sp)   /* (theMenu, item, VAR chStyle) */
+{
+    ULONG p = ItemAddr(RL(sp + 6), SW(sp + 4), 0);
+    UBYTE st = p ? RB(p + RB(p) + 4) : 0;
+    /* a C wrapper (Photoshop 4.0's popup CDEF) passes the 2 bytes it reserved right above the arguments
+     * and reads them back as a word, the style in the low byte: the whole word then (its junk low byte
+     * drew "RGB Color" in italics). Otherwise the byte, as Pascal callers have it. */
+    if (RL(sp) == sp + 10) WW(sp + 10, st);
+    else WB(RL(sp), st);
+    return sp + 10;
 }
 static ULONG T_SetMenuItemText(Regs *r, ULONG sp)
 {
@@ -1659,6 +1998,11 @@ static ULONG T_SetMenuItemText(Regs *r, ULONG sp)
     if (diff > 0 && MMSetHandleSize(mh, sz + diff)) return sp + 10;
     m = RL(mh);
     p = ItemAddr(mh, item, 0);
+    if ((LONG)(sz - (p + 1 + old - m)) < 0) {          /* the item list runs past the handle: leave it */
+        Log("SetMenuItemText: menu %d item %d lies past the end of its handle (%ld bytes)\n", SW(m), item, sz);
+        if (diff > 0) MMSetHandleSize(mh, sz);
+        return sp + 10;
+    }
     memmove((void *)(p + 1 + s[0]), (void *)(p + 1 + old), sz - (p + 1 + old - m));
     memcpy((void *)p, s, s[0] + 1);
     if (diff < 0) MMSetHandleSize(mh, sz + diff);
@@ -1669,6 +2013,23 @@ static ULONG T_GetMenuItemText(Regs *r, ULONG sp)
     ULONG p = ItemAddr(RL(sp + 6), SW(sp + 4), 0);
     if (p) PString(RL(sp), (UBYTE *)p); else WB(RL(sp), 0);
     return sp + 10;
+}
+/* CalcMenuSize(menu): menuWidth and menuHeight as Execintosh draws the menu (OpenPDAt). Photoshop 4.0's
+ * popup CDEF sizes its box from them; with zeros its Format popup was an empty stub */
+static ULONG T_CalcMenuSize(Regs *r, ULONG sp)
+{
+    ULONG mh = RL(sp), p;
+    int i, n, w = 60;
+    if (!mh || !RL(mh)) return sp + 4;
+    n = CountItems(mh);
+    for (i = 1; i <= n; i++) {
+        int iw;
+        p = ItemAddr(mh, i, 0);
+        iw = MacTextWidth((UBYTE *)(p + 1), RB(p)) + 20 + (RB(p + 2 + RB(p)) > 0x20 ? 37 : 12);
+        if (iw > w) w = iw;
+    }
+    WW(RL(mh) + 2, w); WW(RL(mh) + 4, n * ITEMH);
+    return sp + 4;
 }
 static ULONG T_CountMItems(Regs *r, ULONG sp) { WW(sp + 4, RL(sp) ? CountItems(RL(sp)) : 0); return sp + 4; }
 static ULONG T_DeleteMenuItem(Regs *r, ULONG sp)
@@ -1754,7 +2115,9 @@ static void Frame1(int l, int t, int rr, int b, int c)
     for (; t < b; t++) { HLine(l, l + 1, t, c); HLine(rr - 1, rr, t, c); }
 }
 
-/* text in the dialog font, wrapped to the rectangle; ^0-^3 replaced by ParamText */
+/* text in the dialog font, wrapped to the rectangle; ^0-^3 replaced by ParamText; WrapJust 1 centres
+ * each line, -1 sets it flush right (TETextBox) */
+static int WrapJust;
 static void WrapText(const UBYTE *s, int n, int l, int t, int rr, int b, int c, int subst)
 {
     UBYTE buf[600];
@@ -1775,7 +2138,10 @@ static void WrapText(const UBYTE *s, int n, int l, int t, int rr, int b, int c, 
             if (MacTextWidth(buf + st, j - st + 1) > rr - l && j > st) break;
         }
         if (j < len && buf[j] != '\r' && lastsp > st) j = lastsp;
-        MacTextDraw(buf + st, j - st, l, y, c);
+        if (WrapJust) {
+            int w = MacTextWidth(buf + st, j - st);
+            MacTextDraw(buf + st, j - st, WrapJust == 1 ? l + (rr - l - w) / 2 : rr - w, y, c);
+        } else MacTextDraw(buf + st, j - st, l, y, c);
         y += lh;
         i = j;
         if (i < len && (buf[i] == ' ' || buf[i] == '\r')) i++;
@@ -1790,6 +2156,9 @@ static LONG StdCtl(ULONG h, int msg, LONG param, int var)
     ULONG c = RL(h), w = RL(c + C_OWNER);
     int l, t, rr, b, kind = var & 7, hi = RB(c + C_HILITE), on = SW(c + 18), fg, bk, tw, ty;
     const UBYTE *title = (const UBYTE *)(c + 40);
+    /* useWFont (variation 8): the title in the window's font, not the system font (Photoshop 3.0's
+     * palettes: Geneva 9) */
+    int font = (var & 8) && SW(w + 68) > 0 && SW(w + 74) > 0 && SW(w + 74) < 128 ? SW(w + 68) * 256 + SW(w + 74) : MFONT;
     if (msg == testCntl) {
         WORD v = param >> 16, hh = param;
         if (v >= SW(c + 8) && v < SW(c + 12) && hh >= SW(c + 10) && hh < SW(c + 14)) return kind == 0 ? 10 : 11;
@@ -1803,7 +2172,7 @@ static LONG StdCtl(ULONG h, int msg, LONG param, int var)
         bk = k >= 0 ? RGBIdx(CC[k].c[1]) : White();
         fg = hi == 255 ? Gray() : k >= 0 ? RGBIdx(CC[k].c[2]) : Black();
         fr = k >= 0 ? RGBIdx(CC[k].c[0]) : Black();
-        ty = t + (b - t - TextRawHeight(MFONT)) / 2;
+        ty = t + (b - t - TextRawHeight(font)) / 2;
     if (kind == 0) {
         int inv = hi && hi != 255;
         Box(l + 1, t + 1, rr - 1, b - 1, inv ? fg : bk);
@@ -1811,8 +2180,8 @@ static LONG StdCtl(ULONG h, int msg, LONG param, int var)
         Box(l, t + 2, l + 1, b - 2, fr); Box(rr - 1, t + 2, rr, b - 2, fr);
         HLine(l + 1, l + 2, t + 1, fr); HLine(rr - 2, rr - 1, t + 1, fr);
         HLine(l + 1, l + 2, b - 2, fr); HLine(rr - 2, rr - 1, b - 2, fr);
-        tw = MacTextWidth(title + 1, title[0]);
-        MacTextDraw(title + 1, title[0], l + (rr - l - tw) / 2, ty, inv ? bk : fg);
+        { UBYTE tb[256]; tw = TextRawWidth(tb, MacText(title + 1, title[0], tb), font, 1); }
+        { UBYTE tb[256]; TextRaw(tb, MacText(title + 1, title[0], tb), l + (rr - l - tw) / 2, ty, inv ? bk : fg, font, font == MFONT); }
     } else {
         int bx = l + 2, by = t + (b - t - 12) / 2;
         Box(l, t, rr, b, bk);
@@ -1824,8 +2193,85 @@ static LONG StdCtl(ULONG h, int msg, LONG param, int var)
             Glyph(RadioBits, 12, bx, by, fg);
             if (on) Glyph(RadioDot, 12, bx, by, fg);
         }
-        MacTextDraw(title + 1, title[0], l + 18, ty, fg);
+        { UBYTE tb[256]; TextRaw(tb, MacText(title + 1, title[0], tb), l + 18, ty, fg, font, font == MFONT); }
     }
+    }
+    ClipAll();
+    return 0;
+}
+/* the system's CDEF 0 for a program that asks for it: Word 5.1 gives its dialogs' check boxes a CDEF
+ * of its own that gets 'CDEF' 0 with GetResource and calls it for the standard drawing (nil: they
+ * stayed empty, with a beep). A handle with a JMP to a private trap that runs StdCtl. */
+#define STDCDEF 0xAB83
+static ULONG T_StdCDEF(Regs *r, ULONG sp)
+{
+    ULONG h = RL(sp + 6);                               /* (varCode, theControl, message, param): LONGINT */
+    WL(sp + 12, h && RL(h) ? StdCtl(h, SW(sp + 4), RL(sp), SW(sp + 10)) : 0);
+    return sp + 12;
+}
+ULONG StdCDEFHandle(void)
+{
+    extern ULONG TrapStub(UWORD trap);
+    static ULONG h;
+    if (!h && (h = MMNewHandle(6, 1)) && RL(h)) {
+        WW(RL(h), 0x4EF9); WL(RL(h) + 2, TrapStub(STDCDEF));   /* jmp (abs).l */
+        CacheClearU();
+    }
+    return h;
+}
+
+/* the system pop-up menu control (CDEF 63, procID 1008 + variation). NewControl: min = the MENU's ID,
+ * max = the title's width, value = the title's style. After that min 1, max the item count, value the
+ * item shown, and contrlData a handle to { MenuHandle, menu ID } - MacApp's TPopup reads the menu from
+ * there (Photoshop 3.0: nil gave "not enough memory to initialize Photoshop"). Own word after it: the
+ * title width. */
+static WORD Variant(ULONG h);
+static LONG PopCtl(ULONG h, int msg, LONG param)
+{
+    ULONG c = RL(h), w = RL(c + C_OWNER), d = RL(c + 28), mh = (d && RL(d)) ? RL(RL(d)) : 0;
+    const UBYTE *title = (const UBYTE *)(c + 40);
+    int l, t, rr, b, tw = (d && RL(d)) ? SW(RL(d) + 6) : 0, bl;
+    int font = (Variant(h) & 8) && SW(w + 68) > 0 && SW(w + 74) > 0 && SW(w + 74) < 128 ? SW(w + 68) * 256 + SW(w + 74) : MFONT;   /* useWFont */
+    UBYTE tb[256];
+    if (msg == initCntl) {
+        int id = SW(c + 20), k = MenuIndex(id);
+        ULONG m = k >= 0 ? Menus[k] : ResGet(0x4D454E55, id, 0);    /* inserted already, or its 'MENU' */
+        if (m && k < 0) WL(RL(m) + 6, StubMDEF());
+        if (!m) Log("pop-up control: no menu %d\n", id);
+        d = MMNewHandle(8, 1);
+        c = RL(h);
+        if (d) { WL(RL(d), m); WW(RL(d) + 4, id); WW(RL(d) + 6, SW(c + 22)); }
+        WL(c + 28, d);
+        WW(c + 18, 1); WW(c + 20, 1); WW(c + 22, m ? CountItems(m) : 0);
+        return 0;
+    }
+    if (msg == dispCntl) { if (d) MMDisposeHandle(d); WL(c + 28, 0); return 0; }
+    if (msg == testCntl) {
+        WORD v = param >> 16, hh = param;
+        if (RB(c + C_HILITE) != 255 && v >= SW(c + 8) && v < SW(c + 12) && hh >= SW(c + 10) + tw && hh < SW(c + 14)) return 2;
+        return 0;
+    }
+    if (msg != drawCntl || !RB(c + C_VIS) || !Screen || !RB(w + W_VIS)) return 0;
+    RectG(w, c + C_RECT, &l, &t, &rr, &b);
+    { WORD a, bb, cc, e; PortGlobal(w, &a, &bb, &cc, &e); ClipTo(bb, a, e, cc); }
+    {
+        int fg = RB(c + C_HILITE) == 255 ? Gray() : Black(), ty = t + (b - t - TextRawHeight(font)) / 2, k, mid;
+        ULONG ip = mh ? ItemAddr(mh, SW(c + 18), 0) : 0;
+        Box(l, t, rr, b, White());
+        if (title[0] && tw > 0) {                           /* the title, in its own width only */
+            ClipTo(l, t, l + tw, b);
+            TextRaw(tb, MacText(title + 1, title[0], tb), l, ty, fg, font, font == MFONT);
+            { WORD a, bb, cc, e; PortGlobal(w, &a, &bb, &cc, &e); ClipTo(bb, a, e, cc); }
+        }
+        bl = l + tw;
+        Frame1(bl, t, rr - 1, b - 1, Black());
+        HLine(bl + 3, rr, b - 1, Black());                                  /* the 1-pixel shadow */
+        for (k = t + 3; k < b; k++) HLine(rr - 1, rr, k, Black());
+        ClipTo(bl + 1, t + 1, rr - 20, b - 2);
+        if (ip) TextRaw(tb, MacText((UBYTE *)(ip + 1), RB(ip), tb), bl + 14, ty, fg, font, font == MFONT);
+        { WORD a, bb, cc, e; PortGlobal(w, &a, &bb, &cc, &e); ClipTo(bb, a, e, cc); }
+        mid = t + (b - 1 - t) / 2 - 2;
+        for (k = 0; k < 6; k++) HLine(rr - 18 + k, rr - 7 - k, mid + k, fg);  /* the down arrow */
     }
     ClipAll();
     return 0;
@@ -1933,6 +2379,48 @@ static LONG SBarCtl(ULONG h, int msg, LONG param)
     return 0;
 }
 
+/* the selection in a dialog's edit field, as TextEdit keeps it: selStart..selEnd (equal: the caret
+ * there), and the end a drag or a Shift-click started from. A dialog without a record has the caret at
+ * the end of its text. SelectDialogItemText, Tab and a new dialog's first field select all of it; a click
+ * places the caret, a drag or Shift-click selects, a double click selects a word. */
+#define NSEL 8
+static struct { ULONG d; WORD s, e, anchor; } SelT[NSEL];
+static int InList(ULONG w);
+static int FieldLen(ULONG d)
+{
+    int e = SW(d + D_EDIT);
+    ULONG p = e >= 0 ? DItem(d, e + 1, 0, 0) : 0, th = p ? RL(p) : 0;
+    return th && RL(th) ? (int)MMGetHandleSize(th) : 0;
+}
+static int SelIdx(ULONG d, int make)
+{
+    int i, fr = -1;
+    for (i = 0; i < NSEL; i++) {
+        if (SelT[i].d == d) return i;
+        if (fr < 0 && (!SelT[i].d || !InList(SelT[i].d))) fr = i;
+    }
+    if (!make) return -1;
+    if (fr < 0) fr = 0;
+    SelT[fr].d = d; SelT[fr].s = SelT[fr].e = SelT[fr].anchor = FieldLen(d);
+    return fr;
+}
+static void SelGet(ULONG d, int *s, int *e)
+{
+    int i = SelIdx(d, 0), n = FieldLen(d);
+    if (i < 0) { *s = *e = n; return; }
+    *s = SelT[i].s; *e = SelT[i].e;
+    if (*s > n) *s = n;
+    if (*e > n) *e = n;
+    if (*s > *e) { int t = *s; *s = *e; *e = t; }
+}
+static void SelSet(ULONG d, int s, int e)              /* (s is also where a Shift-click extends from) */
+{
+    int i = SelIdx(d, 1);
+    SelT[i].s = s; SelT[i].e = e; SelT[i].anchor = s;
+}
+static void SelSetAll(ULONG d) { SelSet(d, 0, FieldLen(d)); }
+static int SelAll(ULONG d) { int s, e, n = FieldLen(d); SelGet(d, &s, &e); return n > 0 && s == 0 && e == n; }
+
 /* items: p = item entry (handle, rect, type, data) */
 static void DlgDrawItem(ULONG d, int n)
 {
@@ -1951,22 +2439,60 @@ static void DlgDrawItem(ULONG d, int n)
         ULONG th = RL(p);
         Box(l, t, rr, b, White());
         if (k == 16) Frame1(l - 3, t - 3, rr + 3, b + 3, Black());
-        if (th && RL(th)) WrapText((UBYTE *)RL(th), MMGetHandleSize(th), l, t, rr, b, Black(), k == 8);
-        if (k == 16 && SW(d + D_EDIT) == n - 1) {       /* the field typed into: a text cursor after the text */
-            int cx = l + (th && RL(th) ? MacTextWidth((UBYTE *)RL(th), MMGetHandleSize(th)) : 0) + 1;
-            if (cx < rr) Box(cx, t + 1, cx + 1, t + TextRawHeight(MFONT), Black());
+        {
+            int cur = k == 16 && SW(d + D_EDIT) == n - 1;   /* the field typed into */
+            int len = th && RL(th) ? (int)MMGetHandleSize(th) : 0;
+            int tw = len ? MacTextWidth((UBYTE *)RL(th), len) : 0, h = TextRawHeight(MFONT), s = len, e = len;
+            int hb = t + h < b ? t + h : b;
+            if (cur) SelGet(d, &s, &e);
+            if (cur && tw < rr - l) {
+                /* one line: the selection highlighted where it is, or the caret at its place */
+                int xs = l + (s ? MacTextWidth((UBYTE *)RL(th), s) : 0), xe = l + (e ? MacTextWidth((UBYTE *)RL(th), e) : 0);
+                if (len) WrapText((UBYTE *)RL(th), len, l, t, rr, b, Black(), 0);
+                if (e > s) {
+                    Box(xs, t, xe + 1 < rr ? xe + 1 : rr, hb, Black());
+                    MacTextDraw((UBYTE *)RL(th) + s, e - s, xs, t, White());
+                } else if (xs + 1 < rr) Box(xs, t + 1, xs + 1, hb, Black());
+            } else {                                    /* more than a line: all selected or the caret at the end */
+                int sel = cur && SelAll(d) && tw;
+                if (sel) Box(l, t, l + tw + 1 < rr ? l + tw + 1 : rr, hb, Black());
+                if (len) WrapText((UBYTE *)RL(th), len, l, t, rr, b, sel ? White() : Black(), k == 8);
+                if (cur && !sel && l + tw + 1 < rr) Box(l + tw + 1, t + 1, l + tw + 2, hb, Black());
+            }
         }
         break;
     }
     case 32: {
         ULONG ih = RL(p), ic, x, y;
-        if (ih && (ic = RL(ih)))
+        if (ih && (ic = RL(ih))) {
             for (y = 0; y < 32; y++) for (x = 0; x < 32; x++)
                 if (RB(ic + y * 4 + (x >> 3)) & (0x80 >> (x & 7))) HLine(l + x, l + x + 1, t + y, Black());
+        } else if (SW(p + 14) >= 0 && SW(p + 14) <= 2) {
+            /* the System file's alert icons (stop 0, note 1, caution 2), which Execintosh does not have:
+             * simple ones of its own - a sign with "!" (Photoshop 4's "Save changes?" alert, ICON 2) */
+            int id = SW(p + 14), fill = id == 2 ? RGB8(255, 221, 0) : id == 0 ? RGB8(221, 0, 0) : White();
+            for (y = 1; y < 31; y++) {
+                int a, bb;
+                if (id == 2) { int hw = (y * 15) / 30; a = 16 - hw - 1; bb = 16 + hw; }                  /* triangle */
+                else if (id == 0) { int e = y < 9 ? 9 - y : y > 22 ? y - 22 : 0; a = 1 + e; bb = 31 - e; }   /* octagon */
+                else { a = 3; bb = 29; if (y > 24) continue; }                                         /* note: a balloon */
+                HLine(l + a, l + bb, t + y, Black());
+                if (y > 2 && y < 29 && (id != 1 || y < 23)) HLine(l + a + 2, l + bb - 2, t + y, fill);
+            }
+            if (id == 1) { HLine(l + 6, l + 12, t + 25, Black()); HLine(l + 6, l + 10, t + 26, Black()); HLine(l + 6, l + 8, t + 27, Black()); }
+            {   int c = id == 0 ? White() : Black(), top = id == 2 ? 11 : 6, bot = id == 1 ? 15 : 21;  /* "!" */
+                Box(l + 15, t + top, l + 17, t + bot, c);
+                Box(l + 15, t + bot + 3, l + 17, t + bot + 5, c);
+            }
+        }
         break;
     }
     case 64:
         if (RL(p)) { QDSetPort(d); QDDrawPicture(RL(p), rc); QDSetPort(save); }
+        else if (b - t <= 2 || rr - l <= 2) {           /* a system separator PICT (Standard File's PICT 11), not in the program: a grey line */
+            Box(l, t, rr, b, RGB8(154, 146, 154));
+            if (b - t <= 2) HLine(l, rr, b, White()); else Box(rr, t, rr + 1, b, White());
+        }
         break;
     case 0:
         if (RL(p)) {                                    /* the program's drawing procedure */
@@ -2036,7 +2562,66 @@ static void DlgDrawAll(ULONG d)
     for (i = 1; i <= n; i++) { DItem(d, i, &ty, 0); if ((RB(ty) & 127) < 4 || (RB(ty) & 127) > 7) DlgDrawItem(d, i); }
     for (i = 1; i <= n; i++) { DItem(d, i, &ty, 0); if ((RB(ty) & 127) >= 4 && (RB(ty) & 127) <= 7) DlgDrawItem(d, i); }
 }
-static void RecalcVis(void) { ULONG w; for (w = RL(LM_WindowList); w; w = RL(w + W_NEXT)) CalcVisW(w); }
+/* windows shown while a dialog was up (which saved the screen under itself): when the dialog goes,
+ * its saved picture predates them, so they are drawn again there - frame, content colour, update
+ * event - as PaintBehind does on the Mac (Photoshop 4.0 shows its palettes under its splash dialog;
+ * the restore put black over them) */
+static int InList(ULONG w) { ULONG f; for (f = RL(LM_WindowList); f; f = RL(f + W_NEXT)) if (f == w) return 1; return 0; }
+#define NWSHOW 64
+static struct { ULONG w, seq; } WShow[NWSHOW];
+static ULONG PendDlg, PendSeq;
+static WORD PendT, PendL, PendB, PendR;
+static void NoteShown(ULONG w)
+{
+    int i, fr = -1;
+    for (i = 0; i < NWSHOW; i++) {
+        if (WShow[i].w == w) { WShow[i].seq = DlgSeq; return; }
+        if (fr < 0 && (!WShow[i].w || !InList(WShow[i].w))) fr = i;
+    }
+    if (fr >= 0) { WShow[fr].w = w; WShow[fr].seq = DlgSeq; }
+}
+static void DlgRepaint(void)
+{
+    ULONG w;
+    int i;
+    for (w = RL(LM_WindowList); w; w = RL(w + W_NEXT)) {
+        ULONG s;
+        if (!RB(w + W_VIS) || DLGWIN(w) || !RL(w + W_STRUC) || !(s = RL(RL(w + W_STRUC)))) continue;
+        for (i = 0; i < NWSHOW && WShow[i].w != w; i++) ;
+        if (i == NWSHOW || WShow[i].seq < PendSeq) continue;    /* shown before the dialog: in its saved picture */
+        if (SW(s + 2) >= PendB || SW(s + 6) <= PendT || SW(s + 4) >= PendR || SW(s + 8) <= PendL) continue;
+        DrawFrame(w); DrawGrowBox(w); EraseContentColour(w, PendT, PendL, PendB, PendR);
+        UpdAll(w);
+    }
+}
+static void RecalcVis(void)
+{
+    ULONG w;
+    for (w = RL(LM_WindowList); w; w = RL(w + W_NEXT)) CalcVisW(w);
+    if (PendDlg && !InList(PendDlg)) { PendDlg = 0; DlgRepaint(); }
+}
+/* the title bar of a dialog that is up, drawn highlighted or not: a dialog coming up over another one
+ * leaves it inactive, as the Window Manager does on the Mac (Word 5.1's Document dialog kept its
+ * stripes behind File Series); when the front one goes, the one now in front is highlighted again.
+ * Only the title strip is drawn - the content stays as it is */
+static void DlgTitle(int k, int hi)
+{
+    ULONG d = DS[k].w;
+    WORD a, b, c, e;
+    if (!Screen || !d || !DS[k].save || (DS[k].proc >= 1 && DS[k].proc <= 3) || !RB(d + W_VIS)) return;
+    WB(d + W_HILITE, hi ? 0xFF : 0);
+    PortGlobal(d, &a, &b, &c, &e);
+    ClipTo(DS[k].l, DS[k].t, DS[k].r, a);
+    DrawDocFrame(d, DS[k].l, DS[k].t, DS[k].r, DS[k].b, b, a, e, c);
+    ClipAll();
+}
+static int DlgTop(int except)                           /* the dialog up most recently, or -1 */
+{
+    int k, best = -1;
+    for (k = 0; k < MAXDLG; k++)
+        if (k != except && DS[k].w && DS[k].save && (best < 0 || DS[k].seq > DS[best].seq)) best = k;
+    return best;
+}
 static void DlgShow(ULONG d)
 {
     int x = DSIdx(d), i, y;
@@ -2055,6 +2640,7 @@ static void DlgShow(ULONG d)
     if (DS[x].b > SCRH) DS[x].b = SCRH;
     if (DS[x].r > SCRW) DS[x].r = SCRW;
     if (DS[x].r <= DS[x].l || DS[x].b <= DS[x].t) return;
+    { int k = DlgTop(x); if (k >= 0) DlgTitle(k, 0); }  /* before the screen under it is saved */
     DS[x].save = AllocVec((ULONG)(DS[x].r - DS[x].l) * (DS[x].b - DS[x].t), MEMF_ANY);
     DS[x].seq = ++DlgSeq;
     if (DS[x].save && Screen)
@@ -2093,8 +2679,10 @@ static void DlgHide(ULONG d, int forget)
          * the palettes of the map screen) */
         DeskArea(DS[x].l, DS[x].t, DS[x].r, DS[x].b, d);
         ScreenDirty(DS[x].l, DS[x].t, DS[x].r, DS[x].b);
+        PendDlg = d; PendSeq = DS[x].seq; PendT = DS[x].t; PendL = DS[x].l; PendB = DS[x].b; PendR = DS[x].r;
         FreeVec(DS[x].save);
         DS[x].save = 0;
+        if (!above) { int k = DlgTop(x); if (k >= 0 && !RB(DS[k].w + W_HILITE)) DlgTitle(k, 1); }
     }
     if (forget) DS[x].w = 0;
 }
@@ -2128,7 +2716,7 @@ static void DlgItems(ULONG d)
         case 8: case 16:
             h = MMNewHandle(len, 0);
             if (h && len) memcpy((void *)RL(h), (void *)(p + 14), len);
-            if (k == 16 && SW(d + D_EDIT) < 0) WW(d + D_EDIT, i - 1);
+            if (k == 16 && SW(d + D_EDIT) < 0) { WW(d + D_EDIT, i - 1); SelSetAll(d); }   /* the first field, all selected */
             break;
         case 32: h = ResGet(0x49434F4E, SW(p + 14), 0); break;     /* 'ICON' */
         case 64: h = ResGet(0x50494354, SW(p + 14), 0); break;     /* 'PICT' */
@@ -2183,12 +2771,33 @@ static ULONG MakeDialog(ULONG storage, ULONG rect, const UBYTE *title, int vis, 
     return w;
 }
 static ULONG T_InitDialogs(Regs *r, ULONG sp) { return sp + 4; }
+/* the System 7 positioning word of an ALRT or DLOG (0x280A centre, 0x300A alert position, 0x380A
+ * stagger; the parent window variants are placed on the main screen too): rc (8 bytes, a copy) moved.
+ * Alert position: centred across, the window's frame a fifth of the way down below the menu bar, as on
+ * the Mac (Photoshop 4's "Save changes?" alert sat at the top of the screen) */
+static void AutoPos(UBYTE *rc, UWORD pos, int frame)
+{
+    int kind = (pos >> 11) & 7, t = (WORD)((rc[0] << 8) | rc[1]), l = (WORD)((rc[2] << 8) | rc[3]);
+    int h = (WORD)((rc[4] << 8) | rc[5]) - t, w = (WORD)((rc[6] << 8) | rc[7]) - l, mb = MBarH(), nt, nl;
+    if ((pos & 0xFF) != 0x0A || kind < 5) return;
+    nl = (SCRW - w) / 2;
+    if (kind == 5) nt = mb + (SCRH - mb - h) / 2;
+    else nt = mb + (SCRH - mb - h - 2 * frame) / 5 + frame;
+    if (nt < mb + frame) nt = mb + frame;
+    rc[0] = nt >> 8; rc[1] = nt; rc[2] = nl >> 8; rc[3] = nl;
+    nt += h; nl += w;
+    rc[4] = nt >> 8; rc[5] = nt; rc[6] = nl >> 8; rc[7] = nl;
+}
 static ULONG T_GetNewDialog(Regs *r, ULONG sp)
 {
     WORD id = SW(sp + 8);
     ULONG h = ResGet(0x444C4F47, id, 0), d, w = 0;      /* 'DLOG' */
     if (h && (d = RL(h))) {
-        w = MakeDialog(RL(sp + 4), d, (UBYTE *)(d + 20), RB(d + 10), SW(d + 8), RL(sp), RL(d + 14),
+        UBYTE rect[8];
+        ULONG po = (20 + 1 + RB(d + 20) + 1) & ~1;     /* the positioning word, after the title */
+        memcpy(rect, (void *)d, 8);
+        if (MMGetHandleSize(h) >= po + 2) AutoPos(rect, RW(d + po), SW(d + 8) == 1 ? 8 : 0);
+        w = MakeDialog(RL(sp + 4), (ULONG)rect, (UBYTE *)(d + 20), RB(d + 10), SW(d + 8), RL(sp), RL(d + 14),
                        ResGet(0x4449544C, SW(d + 18), 0), id);
         Log("GetNewDialog %d: %d items\n", id, w && RL(w + D_ITEMS) ? SW(RL(RL(w + D_ITEMS))) + 1 : 0);
     } else Log("GetNewDialog(%d): no DLOG\n", id);
@@ -2299,13 +2908,88 @@ static ULONG AuxGet(ULONG key, int size)
     Aux[i].key = key;
     return Aux[i].h;
 }
+/* SetWinColor: the window's colour table ('wctb'); its content colour (part 0) is what the content
+ * is erased to when the window is shown or uncovered, before the update event, as PaintOne does on
+ * the Mac. Windows without one keep Execintosh's black (Colonization's scenes). Photoshop 4.0's
+ * palettes draw only their items on the update and were left black. */
+#define MAXWCOL 32
+static struct { ULONG w, ct; } WCol[MAXWCOL];
+static int WColIdx(ULONG w) { int i; for (i = 0; i < MAXWCOL; i++) if (w && WCol[i].w == w) return i; return -1; }
+static ULONG T_SetWinColor(Regs *r, ULONG sp)  /* SetWinColor(window, newColorTable) */
+{
+    ULONG w = RL(sp + 4), ct = RL(sp);
+    int i = WColIdx(w);
+    if (i < 0) for (i = 0; i < MAXWCOL && WCol[i].w; i++) ;
+    if (w && i < MAXWCOL) { WCol[i].w = w; WCol[i].ct = ct; }  /* (read when used: the program may fill it in later) */
+    return sp + 8;
+}
+/* a window from a WIND resource gets the 'wctb' of the same ID (SimCity 2000's black city window) */
+static void WinColorRes(ULONG w, WORD id)
+{
+    ULONG ct = ResGet(0x77637462, id, 0);              /* 'wctb' */
+    int i = WColIdx(w);
+    if (!ct) return;
+    if (i < 0) for (i = 0; i < MAXWCOL && WCol[i].w; i++) ;
+    if (i < MAXWCOL) { WCol[i].w = w; WCol[i].ct = ct; }
+}
+/* the content colour: the window's own (SetWinColor, 'wctb'), else white for document and dialog-style
+ * windows as on the Mac (Photoshop 4.0 leaves the empty parts of its image window to it); the other
+ * kinds keep Execintosh's black (Colonization's scenes) */
+static int HasContentColour(ULONG w) { int k = FrameKind(w); return !DLGWIN(w) && (WColIdx(w) >= 0 || k == FR_DBOX || k == FR_MOVABLE || k == FR_DOC || k == FR_WDEF); }
+/* only the part inside gt,gl,gb,gr (global): what was clobbered - Photoshop 4.0 does not redraw its
+ * scroll bars on an update, so erasing the whole window lost them */
+static void EraseContentColour(ULONG w, WORD gt, WORD gl, WORD gb, WORD gr)
+{
+    extern void QDSetThePort(ULONG p); extern void QDEraseRect(WORD t, WORD l, WORD b, WORD r);
+    extern void QDPortBack(ULONG p, const UWORD *c);
+    UWORD col[3] = { 0xFFFF, 0xFFFF, 0xFFFF };
+    int i = WColIdx(w), e;
+    UBYTE rgb[6], idx[4];
+    ULONG save, p, pm;
+    WORD t, l, b, r;
+    if (!HasContentColour(w) || !RB(w + W_VIS) || !RL(w + 2) || !(pm = RL(RL(w + 2)))) return;
+    t = SW(w + 16); l = SW(w + 18); b = SW(w + 20); r = SW(w + 22);       /* the port rect, cut to the area */
+    if (gt + SW(pm + 6) > t) t = gt + SW(pm + 6);
+    if (gl + SW(pm + 8) > l) l = gl + SW(pm + 8);
+    if (gb + SW(pm + 6) < b) b = gb + SW(pm + 6);
+    if (gr + SW(pm + 8) < r) r = gr + SW(pm + 8);
+    if (b <= t || r <= l) return;
+    if (i >= 0 && WCol[i].ct && (p = RL(WCol[i].ct)))           /* wContentColor (part 0) */
+        for (e = 0; e <= SW(p + 6) && e < 16; e++) if (RW(p + 8 + e * 8) == 0) memcpy(col, (void *)(p + 10 + e * 8), 6);
+    save = QDThePort();
+    memcpy(rgb, (void *)(w + 42), 6); memcpy(idx, (void *)(w + 84), 4);      /* rgbBkColor, bkColor */
+    QDPortBack(w, col);
+    QDSetThePort(w);
+    {   /* the plain colour, not the port's background pattern (bkPixPat), and not limited by the
+         * port's clipRgn (Photoshop 4.0 keeps its windows' clip empty between drawings) */
+        static ULONG wide;
+        ULONG bpp = RL(w + 32), clip = RL(w + 28);
+        if (!wide && (wide = QDNewRgn())) QDRgnSet(wide, -32767, -32767, 32767, 32767);
+        WL(w + 32, 0);
+        if (wide) WL(w + 28, wide);
+        QDEraseRect(t, l, b, r);
+        WL(w + 32, bpp); WL(w + 28, clip);
+    }
+    memcpy((void *)(w + 42), rgb, 6); memcpy((void *)(w + 84), idx, 4);
+    QDSetThePort(save);
+}
+/* GetWVariant(window): INTEGER - the variation code of its procID. Photoshop 4.0 asks it to tell modal
+ * dialogs (dBoxProc 1, movableDBoxProc 5: in front of its palettes) from document windows */
+static ULONG T_GetWVariant(Regs *r, ULONG sp)
+{
+    ULONG w = RL(sp);
+    int i = WPIdx(w), x = w ? DSIdx(w) : -1;
+    WW(sp + 4, i >= 0 ? WP[i].proc & 15 : x >= 0 ? DS[x].proc & 15 : 0);
+    return sp + 4;
+}
 static ULONG T_GetAuxWin(Regs *r, ULONG sp)    /* GetAuxWin(window, VAR awHndl): BOOLEAN */
 {
     static const UWORD def[5][3] = { {0xFFFF,0xFFFF,0xFFFF}, {0,0,0}, {0,0,0}, {0,0,0}, {0xFFFF,0xFFFF,0xFFFF} };
     ULONG w = RL(sp + 4), h, own = 0;
     int x = w ? DSIdx(w) : -1;
     if (!DefWCTab) DefWCTab = MakeCTab(5, def);
-    if (x >= 0 && DS[x].ctab && RL(DS[x].ctab)) own = DS[x].ctab;
+    if (x >= 0 && DS[x].ctab && RL(DS[x].ctab) && SW(RL(DS[x].ctab) + 6) >= 0) own = DS[x].ctab;   /* (an empty 'dctb', ctSize -1: Photoshop 4.0's Save dialog; its controls came out green) */
+    if (!own && (x = WColIdx(w)) >= 0 && WCol[x].ct && RL(WCol[x].ct)) own = WCol[x].ct;
     h = AuxGet(w, 28);                                  /* awNext awOwner awCTable dialogCItem awFlags awReserved awRefCon */
     if (h) { WL(RL(h) + 4, w); WL(RL(h) + 8, own ? own : DefWCTab); }
     WL(RL(sp), h);
@@ -2342,6 +3026,7 @@ static void FreeWin(ULONG w, int storage)
     if (!w || w == WMgrPort) return;
     ForgetWProc(w);
     AuxForget(w);
+    { int i = WColIdx(w); if (i >= 0) WCol[i].w = 0; }
     while (RL(w + W_CTLS)) {
         ULONG h = RL(w + W_CTLS);
         DisposeCtl(h);
@@ -2367,25 +3052,61 @@ static void FreeWin(ULONG w, int storage)
     if (ActivatePending == w) ActivatePending = 0;
     if (storage) MMDisposePtr(w);
 }
-static ULONG T_DisposeDialog(Regs *r, ULONG sp) { ULONG d = RL(sp); DlgGone(d); Unlink(d); RecalcVis(); FreeWin(d, 1); return sp + 4; }
-static ULONG T_CloseDialog(Regs *r, ULONG sp) { ULONG d = RL(sp); DlgGone(d); Unlink(d); RecalcVis(); FreeWin(d, 0); return sp + 4; }
+/* a dialog that was the front window gone: the next window is highlighted and gets an activate event,
+ * as CloseWindow does on the Mac (Word 5.1's document title stayed grey after Insert Table) */
+static void DlgClosed(ULONG d, int storage)
+{
+    int front = d && RB(d + W_VIS) && d == FrontVisW();
+    DlgGone(d); Unlink(d); RecalcVis(); FreeWin(d, storage);
+    if (front) { ULONG f = FrontVisW(); if (f) ActivatePending = f; HiliteFront(); }
+}
+static ULONG T_DisposeDialog(Regs *r, ULONG sp) { DlgClosed(RL(sp), 1); return sp + 4; }
+static ULONG T_CloseDialog(Regs *r, ULONG sp) { DlgClosed(RL(sp), 0); return sp + 4; }
 static ULONG T_DisposeWindow(Regs *r, ULONG sp)
 {
     ULONG w = RL(sp);
-    int was = RB(w + W_VIS);
+    int was = RB(w + W_VIS), front = w && was && w == FrontVisW();
     Unlink(w);
     WB(w + W_VIS, 0);
     if (was) Uncover(w); else RecalcVis();
     FreeWin(w, 1);
+    /* the front window gone: the next one is highlighted and gets an activate event, as on the Mac
+     * (Photoshop 4: closing one of two documents left the other grey, its layers not shown) */
+    if (front) { ULONG f = FrontVisW(); if (f) ActivatePending = f; HiliteFront(); }
     return sp + 4;
 }
-static ULONG T_CloseWindow(Regs *r, ULONG sp) { ULONG w = RL(sp); Unlink(w); RecalcVis(); FreeWin(w, 0); return sp + 4; }
+/* CloseWindow as DisposeWindow, the record kept: what a shown window covered is drawn again (Railroad
+ * Tycoon closes its black world-generation window; its corners stayed black beside the game's windows) */
+static ULONG T_CloseWindow(Regs *r, ULONG sp)
+{
+    ULONG w = RL(sp);
+    int was = RB(w + W_VIS), front = w && was && w == FrontVisW();
+    Unlink(w);
+    WB(w + W_VIS, 0);
+    if (was) Uncover(w); else RecalcVis();
+    FreeWin(w, 0);
+    /* the front window gone: the next one is highlighted and gets an activate event, as on the Mac
+     * (Photoshop 4: closing one of two documents left the other grey, its layers not shown) */
+    if (front) { ULONG f = FrontVisW(); if (f) ActivatePending = f; HiliteFront(); }
+    return sp + 4;
+}
 /* follow the mouse on a control item until the button goes up: 1 = released inside */
-static int DlgTrack(ULONG d, int item)
+static ULONG T_TrackControl(Regs *r, ULONG sp);
+static int DlgTrack(ULONG d, int item, int px, int py)
 {
     ULONG ty, rc, p = DItem(d, item, &ty, &rc), h;
     int k = RB(ty) & 127, in = 1, was = -1;
     if (k < 4 || k > 7 || !(h = RL(p)) || !RL(h)) return 1;
+    if (RL(RL(h) + C_DEFPROC)) {
+        /* a control with the program's own CDEF: TrackControl(ctl, pt, -1), as the Dialog Manager does -
+         * Word 5.1's pop-ups (its CDEF 5) open their menu there; tracked as a button they never opened */
+        ULONG a[4], save = QDThePort();
+        a[0] = 0xFFFFFFFF; a[1] = ((ULONG)(UWORD)py << 16) | (UWORD)px; a[2] = h; a[3] = 0;
+        QDSetPort(d);
+        T_TrackControl(0, (ULONG)a);
+        QDSetPort(save);
+        return SW((ULONG)a + 12) != 0;
+    }
     while (InputButton()) {
         ULONG mp = RL(LM_Mouse);
         int x = (WORD)mp, y = (WORD)(mp >> 16);
@@ -2451,18 +3172,18 @@ static ULONG T_StdFilter(Regs *r, ULONG sp)
     return sp + 12;
 }
 
-static int DlgKey(ULONG d, UBYTE ch)
+static int DlgKey(ULONG d, UBYTE ch, UWORD mods)
 {
-    int e = SW(d + D_EDIT);
+    int e = SW(d + D_EDIT), s0, e0, ix;
     ULONG p, th, n;
     if (e < 0 || !(p = DItem(d, e + 1, 0, 0)) || !(th = RL(p)) || !RL(th)) return 0;
-    if (ch == 9) {                                      /* Tab: the next edit field */
+    if (ch == 9) {                                      /* Tab: the next edit field, all selected */
         ULONG ih = RL(d + D_ITEMS), ty;
         int n2 = ih && RL(ih) ? SW(RL(ih)) + 1 : 0, k;
         for (k = 1; k <= n2; k++) {
             int i = (e + k) % n2;
             if (DItem(d, i + 1, &ty, 0) && (RB(ty) & 127) == 16) {
-                WW(d + D_EDIT, i);
+                WW(d + D_EDIT, i); SelSetAll(d);
                 DlgDrawItem(d, e + 1); DlgDrawItem(d, i + 1);
                 return 0;
             }
@@ -2470,11 +3191,69 @@ static int DlgKey(ULONG d, UBYTE ch)
         return 0;
     }
     n = MMGetHandleSize(th);
-    if (ch == 8) { if (n) MMSetHandleSize(th, n - 1); }
-    else if (ch >= 32 && n < 255 && !MMSetHandleSize(th, n + 1)) WB(RL(th) + n, ch);
-    else return 0;
+    SelGet(d, &s0, &e0);
+    ix = SelIdx(d, 1);
+    if (ch >= 28 && ch <= 31) {
+        /* arrows, as TextEdit: left/right a character (a selection collapses to its side), up/down to the
+         * start/end; with Shift the selection grows from where it started */
+        int to, from = SelT[ix].anchor;
+        if (mods & 0x0200) {
+            int moving = from == s0 ? e0 : s0;
+            to = ch == 28 ? moving - 1 : ch == 29 ? moving + 1 : ch == 30 ? 0 : (int)n;
+            if (to < 0) to = 0;
+            if (to > (int)n) to = n;
+            if (from != s0 && from != e0) from = s0;
+            SelT[ix].s = from < to ? from : to; SelT[ix].e = from < to ? to : from; SelT[ix].anchor = from;
+        } else {
+            to = ch == 30 ? 0 : ch == 31 ? (int)n : e0 > s0 ? (ch == 28 ? s0 : e0) : ch == 28 ? s0 - 1 : s0 + 1;
+            if (to < 0) to = 0;
+            if (to > (int)n) to = n;
+            SelSet(d, to, to);
+        }
+        DlgDrawItem(d, e + 1);
+        return 0;
+    }
+    if (ch != 8 && ch != 127 && ch < 32) return 0;
+    {   /* the selection goes; then the key: a character at the caret, Backspace the one before it,
+         * Delete the one after it */
+        int del0 = s0, del1 = e0, ins = ch != 8 && ch != 127;
+        UBYTE *t;
+        if (e0 == s0) {
+            if (ch == 8) del0 = s0 > 0 ? s0 - 1 : 0;
+            else if (ch == 127) del1 = s0 < (int)n ? s0 + 1 : s0;
+        }
+        if (ins && n - (del1 - del0) >= 255) return 0;
+        if (del1 > del0) {
+            t = (UBYTE *)RL(th);
+            memmove(t + del0, t + del1, n - del1);
+            n -= del1 - del0;
+            MMSetHandleSize(th, n);
+        }
+        if (ins) {
+            if (MMSetHandleSize(th, n + 1)) return 0;
+            t = (UBYTE *)RL(th);
+            memmove(t + del0 + 1, t + del0, n - del0);
+            t[del0] = ch;
+            del0++;
+        }
+        SelSet(d, del0, del0);
+    }
     DlgDrawItem(d, e + 1);
     return e + 1;
+}
+/* the place in the field typed into nearest to local x: between two characters, where the click falls */
+static int FieldPos(ULONG d, ULONG rc, int x)
+{
+    int e = SW(d + D_EDIT), n = FieldLen(d), i, l = SW(rc + 2), prev = 0;
+    ULONG p = e >= 0 ? DItem(d, e + 1, 0, 0) : 0, th = p ? RL(p) : 0;
+    if (!th || !RL(th)) return 0;
+    x -= l;
+    for (i = 1; i <= n; i++) {
+        int w = MacTextWidth((UBYTE *)RL(th), i);
+        if (x < (prev + w) / 2) return i - 1;
+        prev = w;
+    }
+    return n;
 }
 /* one event for dialog d (standard handling): the item hit or 0; mods/ret for Return/Enter/Esc */
 static int DlgEvent(ULONG d, ULONG e, int modal)
@@ -2485,16 +3264,53 @@ static int DlgEvent(ULONG d, ULONG e, int modal)
         int x = (WORD)wh, y = (WORD)(wh >> 16), it;
         G2L(d, &x, &y);
         it = DlgHit(d, x, y, 1);
-        {   /* a click in an edit field makes it the one typed into */
-            ULONG ty;
+        {   /* a click in an edit field makes it the one typed into, the caret where it was clicked; a drag
+             * selects as the mouse goes, Shift-click from the caret, a double click selects the word */
+            static ULONG lastd, lastt; static int lasti;
+            ULONG ty, rc, when = RL(e + 6);
             int old = SW(d + D_EDIT);
-            if (it && DItem(d, it, &ty, 0) && (RB(ty) & 127) == 16 && old != it - 1) {
+            if (it && DItem(d, it, &ty, &rc) && (RB(ty) & 127) == 16) {
+                int dbl = d == lastd && it == lasti && when - lastt <= RL(LM_DoubleTime), pos, ix, from, s0, e0;
+                lastd = d; lasti = it; lastt = when;
                 WW(d + D_EDIT, it - 1);
-                if (old >= 0) DlgDrawItem(d, old + 1);
-                DlgDrawItem(d, it);
-            }
+                if (old >= 0 && old != it - 1) DlgDrawItem(d, old + 1);
+                pos = FieldPos(d, rc, x);
+                SelGet(d, &s0, &e0);
+                ix = SelIdx(d, 1);
+                if (dbl) {
+                    ULONG th = RL(DItem(d, it, 0, 0));
+                    int n = FieldLen(d), a = pos, z = pos;
+                    const UBYTE *t = (const UBYTE *)RL(th);
+                    #define WORDCH(c) (((c) >= '0' && (c) <= '9') || ((c) >= 'A' && (c) <= 'Z') || ((c) >= 'a' && (c) <= 'z') || (c) >= 128)
+                    while (a > 0 && WORDCH(t[a - 1])) a--;
+                    while (z < n && WORDCH(t[z])) z++;
+                    #undef WORDCH
+                    if (a == z && z < n) z++;
+                    SelSet(d, a, z);
+                    DlgDrawItem(d, it);
+                } else {
+                    from = (RW(e + 14) & 0x0200) && old == it - 1 ? SelT[ix].anchor : pos;
+                    for (;;) {
+                        int a = from < pos ? from : pos, z = from < pos ? pos : from;
+                        if (SelT[ix].s != a || SelT[ix].e != z || SelT[ix].anchor != from || old != it - 1) {
+                            SelT[ix].s = a; SelT[ix].e = z; SelT[ix].anchor = from; old = it - 1;
+                            DlgDrawItem(d, it);
+                            DisplayRefresh(1);
+                        }
+                        if (!InputButton()) break;
+                        Delay(1);
+                        {
+                            ULONG m = RL(LM_Mouse);
+                            int mx = (WORD)m, my = (WORD)(m >> 16);
+                            G2L(d, &mx, &my);
+                            pos = FieldPos(d, rc, mx);
+                        }
+                    }
+                    return it;                          /* (the field was tracked here: its item, as ModalDialog gives) */
+                }
+            } else lastd = 0;
         }
-        if (it && DlgTrack(d, it)) return it;
+        if (it && DlgTrack(d, it, x, y)) return it;
     } else if (what == 3 || what == 5) {
         UBYTE ch = RB(e + 5);
         if (modal && (ch == 13 || ch == 3)) return SW(d + D_DEF);
@@ -2504,7 +3320,7 @@ static int DlgEvent(ULONG d, ULONG e, int modal)
             if (c > 0) return c;                                        /* SetDialogCancelItem */
             if (DItem(d, 2, &ty, 0) && (RB(ty) & 127) == 4) return 2;   /* Esc: the second button (Cancel) */
         }
-        return DlgKey(d, ch);
+        return DlgKey(d, ch, RW(e + 14));
     } else if (what == 6 && RL(e + 2) == d) {
         DlgDrawAll(d);
         QDRgnSet(RL(d + W_UPD), 0, 0, 0, 0);
@@ -2556,7 +3372,8 @@ static int ModalLoop(ULONG d, ULONG filter, ULONG itemvar)
     while (!it) {
         TimeCheck();                    /* TIME= and SHOTS= also while a dialog waits for input */
         if (TimePoll) TimeRun();
-        if (!InputEvent(EvBuf, 0x3E, 0) && !WinNextEvent(EvBuf, (1 << 6) | (1 << 8))) {
+        /* the Mac's order, as GetNextEvent: activate, then mouse and keys, then update */
+        if (!WinNextEvent(EvBuf, 1 << 8) && !InputEvent(EvBuf, 0x3E, 0) && !WinNextEvent(EvBuf, 1 << 6)) {
             WW(EvBuf, 0); WL(EvBuf + 2, 0); WL(EvBuf + 6, RL(LM_Ticks)); WL(EvBuf + 10, RL(LM_Mouse)); WW(EvBuf + 14, InputMods());
         }
         if (filter) {
@@ -2590,19 +3407,21 @@ static ULONG T_DrawDialog(Regs *r, ULONG sp) { DlgDrawAll(RL(sp)); return sp + 4
 static ULONG T_UpdateDialog(Regs *r, ULONG sp) { DlgDrawAll(RL(sp + 4)); return sp + 8; }
 static void DlgShowItem(ULONG d, int n, int show)
 {
-    ULONG rc;
-    if (!DItem(d, n, 0, &rc)) return;
-    if (show && SW(rc + 2) > 8192) { WW(rc + 2, SW(rc + 2) - 16384); WW(rc + 6, SW(rc + 6) - 16384); DlgDrawItem(d, n); }
+    ULONG rc, ty, p;
+    int ctl, draw = 0;
+    if (!(p = DItem(d, n, &ty, &rc))) return;
+    ctl = (RB(ty) & 127) >= 4 && (RB(ty) & 127) <= 7 && RL(p) && RL(RL(p));
+    if (show && SW(rc + 2) > 8192) { WW(rc + 2, SW(rc + 2) - 16384); WW(rc + 6, SW(rc + 6) - 16384); draw = 1; }
     else if (!show && SW(rc + 2) < 8192) {
         int l, t, rr, b;
         RectG(d, rc, &l, &t, &rr, &b);
         if (RB(d + W_VIS)) Box(l, t, rr, b, White());
         WW(rc + 2, SW(rc + 2) + 16384); WW(rc + 6, SW(rc + 6) + 16384);
     }
-    {   /* a control item moves its control too */
-        ULONG ty, p = DItem(d, n, &ty, 0);
-        if ((RB(ty) & 127) >= 4 && (RB(ty) & 127) <= 7 && RL(p) && RL(RL(p))) memcpy((void *)(RL(RL(p)) + C_RECT), (void *)rc, 8);
-    }
+    /* a control item moves its control too - before it is drawn: Photoshop 4.0's Format popup was
+     * drawn at its hidden place and stayed missing after Show All Files */
+    if (ctl) memcpy((void *)(RL(RL(p)) + C_RECT), (void *)rc, 8);
+    if (draw) DlgDrawItem(d, n);
 }
 static ULONG T_HideDialogItem(Regs *r, ULONG sp) { DlgShowItem(RL(sp + 2), SW(sp), 0); return sp + 6; }
 static ULONG T_ShowDialogItem(Regs *r, ULONG sp) { DlgShowItem(RL(sp + 2), SW(sp), 1); return sp + 6; }
@@ -2628,11 +3447,19 @@ static ULONG T_Alert(Regs *r, ULONG sp, int icon)
     if (h && (a = RL(h))) {
         UBYTE rect[8];
         memcpy(rect, (void *)a, 8);
+        if (MMGetHandleSize(h) >= 14) AutoPos(rect, RW(a + 12), 8);
         if ((RW(a + 10) >> 3) & 1) def = 2;             /* stage 1: bold item */
         d = MakeDialog(0, (ULONG)rect, (const UBYTE *)"\0", 0, 1, 0xFFFFFFFF, 0, ResGet(0x4449544C, SW(a + 8), 0), id);
     }
     if (d) {
+        ULONG act = 0, f;
         (void)icon;
+        /* the active window gets a deactivate event while the alert is up and an activate after it, as
+         * on the Mac (Photoshop 4 draws its document through a port of its own: without the deactivate
+         * it went on drawing the image over its "Save changes?" alert) */
+        for (f = RL(LM_WindowList); f; f = RL(f + W_NEXT))
+            if (RB(f + W_VIS) && RB(f + W_HILITE) && !DLGWIN(f) && SW(f + W_KIND) != 64) { act = f; break; }
+        if (act) WL(0x0A68, act);
         WW(d + D_DEF, def);
         ToFront(d);
         Shown(d);
@@ -2642,6 +3469,7 @@ static ULONG T_Alert(Regs *r, ULONG sp, int icon)
         DlgGone(d);
         Unlink(d);
         RecalcVis();
+        if (act && InList(act) && RB(act + W_VIS)) WL(0x0A64, act);
     }
     QDSetPort(save);
     Log("Alert %d -> item %d\n", id, it);
@@ -2649,6 +3477,26 @@ static ULONG T_Alert(Regs *r, ULONG sp, int icon)
     return sp + 6;
 }
 static ULONG T_AlertN(Regs *r, ULONG sp) { return T_Alert(r, sp, 0); }
+/* SelectDialogItemText(dlg, item, strtSel, endSel): the edit field typed into; all of its text
+ * selected or the cursor at the end (Word 5.1 moves between its dialogs' fields with it on Tab) */
+static ULONG T_SelectDialogItemText(Regs *r, ULONG sp)
+{
+    ULONG d = RL(sp + 6), ty, p;
+    int it = SW(sp + 4), st = SW(sp + 2), en = SW(sp), old;
+    if (d && (p = DItem(d, it, &ty, 0)) && (RB(ty) & 127) == 16) {
+        ULONG th = RL(p);
+        int n = th && RL(th) ? MMGetHandleSize(th) : 0;
+        old = SW(d + D_EDIT);
+        WW(d + D_EDIT, it - 1);
+        if (st < 0) st = 0;
+        if (en > n) en = n;
+        if (st > en) st = en;
+        SelSet(d, st, en);
+        if (old >= 0 && old != it - 1) DlgDrawItem(d, old + 1);
+        DlgDrawItem(d, it);
+    }
+    return sp + 10;
+}
 static ULONG T_GetDialogItemText(Regs *r, ULONG sp)
 {
     ULONG h = RL(sp + 4);
@@ -2695,6 +3543,15 @@ static void SFButton(int l, int t, int rr, int b, const char *title, int def, in
 /* the program's file filter: TRUE = leave the file out. yd: 1 = it takes yourDataPtr too */
 static ULONG SFFilter, SFYourData;
 static int SFYD;
+/* the folder the file dialogs show (a dirID of fileman's volume); kept between calls, as the Mac does */
+#define FOLDTYPE 0x666F6C64UL
+static LONG SFDir = 2;
+static int SFHookReply;                 /* the hook ended the dialog with a reply of its own (Select "folder") */
+int FileDirListIn(LONG dir, UBYTE (*names)[64], ULONG *types, int max, int dirs);
+LONG FileSubDir(LONG dir, const UBYTE *pname);
+LONG FileParentDir(LONG dir);
+void FileDirName(LONG dir, UBYTE *pname);
+ULONG FileCreator(LONG dir, const UBYTE *pname);
 static int SFFiltered(const UBYTE *nm, ULONG type)
 {
     static ULONG pb, nameb;
@@ -2706,20 +3563,136 @@ static int SFFiltered(const UBYTE *nm, ULONG type)
     memset((void *)pb, 0, 128);
     memcpy((void *)nameb, nm, nm[0] + 1);
     WL(pb + 18, nameb); WW(pb + 22, -1);            /* ioNamePtr, ioVRefNum */
-    WL(pb + 32, type); WL(pb + 36, 0x57617231);     /* ioFlFndrInfo: type, creator War1 */
-    WL(pb + 48, 2);                                 /* ioDirID */
+    WL(pb + 32, type); WL(pb + 36, FileCreator(SFDir, nm));   /* ioFlFndrInfo: type, creator (was a fixed 'War1') */
+    WL(pb + 48, SFDir);                             /* ioDirID */
     if (SFYD) { a[0] = SFYourData >> 16; a[1] = SFYourData; a[2] = pb >> 16; a[3] = pb; a[4] = 0; res = Call68kStack(SFFilter, (ULONG)a, 10); }
     else { a[0] = pb >> 16; a[1] = pb; a[2] = 0; res = Call68kStack(SFFilter, (ULONG)a, 6); }
     return ((res >> 24) & 0xFF) != 0;
 }
+/* a custom SFPGetFile/SFPPutFile dialog (dlgID): its extra buttons (items past the standard ones) and
+ * its first extra static text (the prompt) are added to the box; a click on an extra button goes to the
+ * program's dlgHook(item, theDialog) with a hidden dialog made from the same DLOG, and the item it
+ * returns decides: Open/Save, Cancel, or stay (Photoshop 2.0: "Where is the preferences file?" + New) */
+#define SFXMAX 4
+static ULONG SFHook, SFDlg;
+static int SFXN, SFXItem[SFXMAX], SFHookYD;
+static UBYTE SFXTitle[SFXMAX][32], SFXText[80], SFTitle[2][32];   /* SFTitle: items 1 and 2 (Open/Save, Cancel) */
+/* newer: CustomGetFile/CustomPutFile (System 7), whose standard get dialog has 9 items, not 10 */
+static void SFCustom(WORD id, int put, int newer)
+{
+    ULONG h = ResGet(0x444C4F47, id, 0), d, items, p;   /* 'DLOG' */
+    int n, i, first = put ? 13 : newer ? 10 : 11, cancel = !put && !newer ? 3 : 2;   /* (old Get dialogs: Cancel is item 3) */
+    SFXN = 0; SFXText[0] = 0; SFDlg = 0; SFTitle[0][0] = SFTitle[1][0] = 0;
+    if (!h || !(d = RL(h))) return;
+    /* refCon 'stdf' (sfMainDialogRefCon): hooks look for it - Photoshop 4.0's did nothing without it,
+     * its Format popups stayed empty */
+    SFDlg = MakeDialog(0, d, (UBYTE *)(d + 20), 0, SW(d + 8), (ULONG)-1, 0x73746466, ResGet(0x4449544C, SW(d + 18), 0), id);
+    if (!SFDlg || !(items = RL(SFDlg + D_ITEMS)) || !RL(items)) return;
+    p = RL(items);
+    n = SW(p) + 1;
+    p += 2;
+    for (i = 1; i <= n; i++) {
+        UBYTE ty = RB(p + 12) & 0x7F, len = RB(p + 13);
+        if ((i == 1 || i == cancel) && ty == 4 && len) {   /* the dialog's own names for Open/Save and Cancel ("None") */
+            int k = i == 1 ? 0 : 1;
+            SFTitle[k][0] = len > 30 ? 30 : len;
+            memcpy(SFTitle[k] + 1, (void *)(p + 14), SFTitle[k][0]);
+        }
+        if (i >= first && ty == 4 && len && SFXN < SFXMAX) {   /* button (an untitled one is named by the hook: left out) */
+            SFXItem[SFXN] = i;
+            SFXTitle[SFXN][0] = len > 30 ? 30 : len;
+            memcpy(SFXTitle[SFXN] + 1, (void *)(p + 14), SFXTitle[SFXN][0]);
+            SFXN++;
+        } else if (i >= first && ty == 8 && !SFXText[0] && len) {
+            SFXText[0] = len > 78 ? 78 : len;
+            memcpy(SFXText + 1, (void *)(p + 14), SFXText[0]);
+        }
+        p += 14 + len + (len & 1);
+    }
+}
+/* extra buttons the hook hid at its first call (HideDItem: left + 16384) are left out of the box */
+static void SFDropHidden(void)
+{
+    int i, j = 0;
+    for (i = 0; i < SFXN; i++) {
+        ULONG rc;
+        if (DItem(SFDlg, SFXItem[i], 0, &rc) && SW(rc + 2) >= 8192) continue;
+        SFXItem[j] = SFXItem[i]; memcpy(SFXTitle[j], SFXTitle[i], 32); j++;
+    }
+    SFXN = j;
+}
+/* typing in a file list selects the first name that starts with what was typed, as Standard File does
+ * (the letters typed within a second count together) */
+static int SFTypeSel(int n, UBYTE ch, int cur)
+{
+    static UBYTE buf[32];
+    static int len;
+    static ULONG at;
+    int k;
+    if (RL(LM_Ticks) - at > 60) len = 0;
+    at = RL(LM_Ticks);
+    if (len < 31) buf[len++] = ch;
+    for (k = 0; k < n; k++) if (SFNames[k][0] >= len && !strnicmp((char *)SFNames[k] + 1, (char *)buf, len)) return k;
+    return cur;
+}
+static int SFCallHook(int item)
+{
+    UWORD a[6];
+    LONG res;
+    if (!SFHook || !SFDlg) return item;
+    if (SFHookYD) {     /* DlgHookYDProcPtr(item, theDialog, yourDataPtr): short */
+        a[0] = SFYourData >> 16; a[1] = SFYourData; a[2] = SFDlg >> 16; a[3] = SFDlg; a[4] = item; a[5] = 0;
+        res = Call68kStack(SFHook, (ULONG)a, 12);
+    } else {            /* DlgHookProcPtr(item, theDialog): short */
+        a[0] = SFDlg >> 16; a[1] = SFDlg; a[2] = item; a[3] = 0;
+        res = Call68kStack(SFHook, (ULONG)a, 8);
+    }
+    if (item != 100 || (WORD)(res >> 16) != 100) Log("StandardFile dlgHook(%d) -> %d\n", item, (WORD)(res >> 16));   /* (null events: only when they do something) */
+    return (WORD)(res >> 16);
+}
+/* Save over a file that is there: "Replace existing "name"?" with Cancel (the default) and Replace,
+ * as Standard File asks on the Mac. 1 = replace. Made from an item list built here (no resources) */
+static int SFExists(const UBYTE *name);
+static int SFAskReplace(const UBYTE *name)
+{
+    static const UBYTE pre[] = "Replace existing \xD2", post[] = "\xD3?";
+    UBYTE txt[96], rect[8] = { 0, 0, 0, 0, 0, 92, 1, 74 };    /* 92 x 330 */
+    ULONG ih, p, d, save = QDThePort();
+    int n = 0, it = 2, i;
+    memcpy(txt, pre, sizeof pre - 1); n = sizeof pre - 1;
+    for (i = 1; i <= name[0] && n < 90; i++) txt[n++] = name[i];
+    memcpy(txt + n, post, sizeof post - 1); n += sizeof post - 1;
+    if (!(ih = MMNewHandle(2 + 4 * 14 + 8 + 8 + ((n + 1) & ~1) + 2, 1))) return 1;
+    p = RL(ih);
+    WW(p, 3); p += 2;                                   /* 4 items */
+    #define SFITEM(T, L, B, R, K, S, N) do { WW(p + 4, T); WW(p + 6, L); WW(p + 8, B); WW(p + 10, R); WB(p + 12, K); WB(p + 13, N); \
+        memcpy((void *)(p + 14), S, N); p += 14 + (((N) + 1) & ~1); } while (0)
+    SFITEM(60, 162, 80, 230, 4, "Replace", 7);
+    SFITEM(60, 248, 80, 316, 4, "Cancel", 6);
+    SFITEM(10, 66, 50, 318, 0x88, txt, n);
+    SFITEM(10, 20, 42, 52, 0xA0, "\0\2", 2);           /* the caution icon */
+    #undef SFITEM
+    AutoPos(rect, 0x300A, 8);
+    d = MakeDialog(0, (ULONG)rect, (const UBYTE *)"\0", 0, 1, 0xFFFFFFFF, 0, ih, 0);
+    if (d) {
+        WW(d + D_DEF, 2);
+        ToFront(d); Shown(d); DlgShow(d); DlgOutline(d, 2);
+        it = ModalLoop(d, 0, 0);
+        DlgGone(d); Unlink(d); RecalcVis();
+    }
+    QDSetPort(save);
+    Log("StandardFile: replace \"%.*s\"? -> %s\n", name[0], name + 1, it == 1 ? "Replace" : "Cancel");
+    return it == 1;
+}
 static int SFBox(int put, const UBYTE *prompt, UBYTE *name, ULONG typelist, int ntypes, ULONG *type)
 {
     enum { L = 130, T = 100, R = 510, B = 370 };
-    int n = 0, i, sel = -1, top = 0, done = -1, lastclick = -1, y;
+    int n = 0, i, sel = -1, top = 0, done = -1, lastclick = -1, y, namesel = put && name[0];   /* the default name starts selected: typing replaces it */
     ULONG lastt = 0;
     UBYTE *save;
     int listT = put ? T + 70 : T + 36, listB = listT + SFROWS * 16 + 4;
     int okL = R - 100, okT = B - 34, okR = R - 20, okB = B - 14, caL = R - 200, caR = R - 120;
+    int xT = !put && SFXN >= 2 ? okT - 30 : okT;        /* two or more extra buttons: a row of their own above */
     {   /* the files to show */
         UBYTE (*all)[64] = SFNames;
         int k, m = FileDirList(all, SFTypes, SFMAX);
@@ -2742,9 +3715,15 @@ static int SFBox(int put, const UBYTE *prompt, UBYTE *name, ULONG typelist, int 
         if (put) {
             MacTextDraw(prompt + 1, prompt[0], L + 16, T + 14, Black());
             Frame1(L + 16, T + 38, R - 16, T + 58, Black());
-            MacTextDraw(name + 1, name[0], L + 20, T + 40, Black());
-            HLine(L + 20 + MacTextWidth(name + 1, name[0]) + 1, L + 22 + MacTextWidth(name + 1, name[0]), T + 54, Black());   /* caret */
-        } else MacTextDraw((const UBYTE *)"Open which saved game?", 22, L + 16, T + 12, Black());
+            if (namesel) {
+                Box(L + 18, T + 40, L + 22 + MacTextWidth(name + 1, name[0]), T + 56, Black());
+                MacTextDraw(name + 1, name[0], L + 20, T + 40, White());
+            } else {
+                MacTextDraw(name + 1, name[0], L + 20, T + 40, Black());
+                HLine(L + 20 + MacTextWidth(name + 1, name[0]) + 1, L + 22 + MacTextWidth(name + 1, name[0]), T + 54, Black());   /* caret */
+            }
+        } else if (SFXText[0]) MacTextDraw(SFXText + 1, SFXText[0], L + 16, T + 12, Black());
+        else MacTextDraw((const UBYTE *)"Open which file?", 16, L + 16, T + 12, Black());
         Frame1(L + 16, listT, R - 16, listB, Black());
         for (i = 0; i < SFROWS && top + i < n; i++) {
             int ry = listT + 2 + i * 16, hi = !put && top + i == sel;
@@ -2752,8 +3731,18 @@ static int SFBox(int put, const UBYTE *prompt, UBYTE *name, ULONG typelist, int 
             MacTextDraw(SFNames[top + i] + 1, SFNames[top + i][0], L + 22, ry + 1, put ? Gray() : hi ? White() : Black());
         }
         if (!n) MacTextDraw((const UBYTE *)"no files", 8, L + 22, listT + 3, Gray());
-        SFButton(okL, okT, okR, okB, put ? "Save" : "Open", 1, 0);
-        SFButton(caL, okT, caR, okB, "Cancel", 0, 0);
+        {
+            char t1[32], t2[32];
+            if (SFTitle[0][0]) { memcpy(t1, SFTitle[0] + 1, SFTitle[0][0]); t1[SFTitle[0][0]] = 0; } else strcpy(t1, put ? "Save" : "Open");
+            if (SFTitle[1][0]) { memcpy(t2, SFTitle[1] + 1, SFTitle[1][0]); t2[SFTitle[1][0]] = 0; } else strcpy(t2, "Cancel");
+            SFButton(okL, okT, okR, okB, t1, 1, 0);
+            SFButton(caL, okT, caR, okB, t2, 0, 0);
+        }
+        for (i = 0; i < SFXN; i++) {
+            char t[32];
+            memcpy(t, SFXTitle[i] + 1, SFXTitle[i][0]); t[SFXTitle[i][0]] = 0;
+            SFButton(L + 20 + i * 90, xT, L + 100 + i * 90, xT + okB - okT, t, 0, 0);
+        }
         DisplayRefresh(1);
         /* wait for an event */
         for (;;) {
@@ -2768,6 +3757,11 @@ static int SFBox(int put, const UBYTE *prompt, UBYTE *name, ULONG typelist, int 
             int mx = (WORD)wh, my = (WORD)(wh >> 16);
             if (my >= okT && my < okB && mx >= okL && mx < okR) done = 1;
             else if (my >= okT && my < okB && mx >= caL && mx < caR) done = 0;
+            else if (my >= xT && my < xT + okB - okT && mx >= L + 20 && mx < L + 100 + (SFXN - 1) * 90 && (mx - L - 20) % 90 < 80) {
+                int it = SFCallHook(SFXItem[(mx - L - 20) / 90]);
+                if (it == 1) done = 2;                  /* the hook said Open/Save: as it set up */
+                else if (it == (put ? 2 : 3)) done = 0;
+            }
             else if (!put && mx > L + 16 && mx < R - 16 && my > listT && my < listB - 2) {
                 int row = top + (my - listT - 2) / 16;
                 if (row < n) {
@@ -2781,34 +3775,286 @@ static int SFBox(int put, const UBYTE *prompt, UBYTE *name, ULONG typelist, int 
             else if (ch == 27) done = 0;
             else if (!put && (key == 0x7E || ch == 30) && sel > 0) sel--;
             else if (!put && (key == 0x7D || ch == 31) && sel < n - 1) sel++;
-            else if (put && ch == 8 && name[0]) name[0]--;
-            else if (put && ch >= 32 && ch != ':' && ch != '/' && name[0] < 31) name[++name[0]] = ch;
+            else if (!put && ch >= 32 && ch < 127) sel = SFTypeSel(n, ch, sel);
+            else if (put && ch == 8 && name[0]) { if (namesel) name[0] = 0; else name[0]--; namesel = 0; }
+            else if (put && ch >= 32 && ch != ':' && ch != '/' && (namesel || name[0] < 31)) { if (namesel) name[0] = 0; namesel = 0; name[++name[0]] = ch; }
+            else if (put && (key == 0x7B || key == 0x7C)) namesel = 0;   /* left/right arrow: caret at the end */
             if (sel >= 0 && sel < top) top = sel;
             if (sel >= top + SFROWS) top = sel - SFROWS + 1;
         }
         if (done == 1 && put && !name[0]) done = -1;            /* no name: nothing to save */
+        if (done == 1 && put && SFExists(name) && !SFAskReplace(name)) done = -1;
         if (done == 1 && !put && sel < 0) done = 0;
     }
-    if (done && !put) { memcpy(name, SFNames[sel], SFNames[sel][0] + 1); *type = SFTypes[sel]; }
+    if (done == 2) done = 1;
+    if (done && !put && sel >= 0) { memcpy(name, SFNames[sel], SFNames[sel][0] + 1); *type = SFTypes[sel]; }
     if (save) { for (y = T; y < B + 2; y++) memcpy(Screen + y * SCRW + L, save + (y - T) * (R - L + 2), R - L + 2); FreeVec(save); }
     ScreenDirty(L, T, R + 2, B + 2);
     DisplayRefresh(1);
     return done;
 }
 
-static int SFExists(const UBYTE *name)
+/* CustomPutFile/CustomGetFile with the program's own dialog: that dialog itself on the screen, as the Mac
+ * shows it - its layout, its controls drawn by the program's own CDEFs (Photoshop 4.0: the Format popup,
+ * the preview checkboxes), each item hit going to the hook. Execintosh draws the standard parts into
+ * their items: the file list (7), the folder (8), the volume (4) and the name field (10). */
+#define SFI_VOL 4
+#define SFI_LIST 7
+#define SFI_FOLDER 8
+#define SFI_NAME 10
+static ULONG T_TrackControl(Regs *r, ULONG sp);
+static void SFReplyNew(ULONG rp, int good, int replacing, ULONG type, const UBYTE *name);
+static int SFExists(const UBYTE *name);
+static int SFItemG(ULONG d, int it, int *l, int *t, int *rr, int *b)     /* a shown item's global box */
 {
-    int i, m = FileDirList(SFNames, SFTypes, SFMAX);
-    for (i = 0; i < m; i++) if (SFNames[i][0] == name[0] && !strnicmp((char *)SFNames[i] + 1, (char *)name + 1, name[0])) return 1;
+    ULONG rc;
+    *l = *t = *rr = *b = 0;
+    if (!DItem(d, it, 0, &rc) || SW(rc + 2) >= 8192 || SW(rc + 4) <= SW(rc)) return 0;
+    RectG(d, rc, l, t, rr, b);
+    return 1;
+}
+static void SFDlgParts(ULONG d, int put, const UBYTE *name, int namesel, int n, int top, int sel, int rows)
+{
+    int l, t, rr, b, i;
+    if (SFItemG(d, SFI_LIST, &l, &t, &rr, &b)) {
+        int sb = rr - 15;                               /* the list's scroll bar, 15 wide inside the frame */
+        Box(l, t, rr, b, White()); Frame1(l, t, rr, b, Black());
+        for (i = 0; i < rows && top + i < n; i++) {
+            int ry = t + 1 + i * 16, hi = top + i == sel, fold = SFTypes[top + i] == FOLDTYPE, c;
+            c = hi ? White() : put && !fold ? Gray() : Black();   /* Save box: files grey, folders black */
+            if (hi) Box(l + 1, ry, sb, ry + 16, Black());
+            if (fold) {                                 /* a small folder */
+                Frame1(l + 4, ry + 4, l + 18, ry + 14, c); HLine(l + 5, l + 10, ry + 3, c); HLine(l + 5, l + 17, ry + 6, c);
+            }
+            MacTextDraw(SFNames[top + i] + 1, SFNames[top + i][0], l + 22, ry + 1, c);
+        }
+        Box(sb, t + 1, rr - 1, b - 1, n > rows ? RGB8(219, 215, 219) : White());
+        Box(sb, t + 1, sb + 1, b - 1, Black());
+        HLine(sb, rr - 1, t + 15, Black()); HLine(sb, rr - 1, b - 16, Black());
+        for (i = 0; i < 4; i++) {                       /* the arrows: black when it can scroll, grey when not */
+            int c = n > rows ? Black() : Gray(), mx = sb + 7;
+            HLine(mx - i, mx + i + 1, t + 5 + i, c);
+            HLine(mx - i, mx + i + 1, b - 6 - i, c);
+        }
+        if (n > rows) {                                 /* the thumb */
+            int span = (b - 16) - (t + 15) - 16, ty2 = t + 15 + (int)((LONG)span * top / (n - rows));
+            Box(sb + 1, ty2 + 1, rr - 1, ty2 + 16, RGB8(154, 146, 154)); Frame1(sb, ty2, rr, ty2 + 17, Black());
+        }
+    }
+    if (SFItemG(d, SFI_FOLDER, &l, &t, &rr, &b)) {     /* the folder popup: the folder shown */
+        UBYTE fn[34];
+        FileDirName(SFDir, fn);
+        Box(l, t, rr, b, White()); Frame1(l, t, rr - 1, b - 1, Black()); HLine(l + 1, rr, b - 1, Black()); Box(rr - 1, t + 1, rr, b, Black());
+        MacTextDraw(fn + 1, fn[0], l + 8, t + 1, Black());
+        for (i = 0; i < 4; i++) HLine(rr - 18 + i, rr - 11 - i, t + 7 + i, Black());
+    }
+    if (SFItemG(d, SFI_VOL, &l, &t, &rr, &b)) { Box(l, t, rr, b, White()); MacTextDraw((const UBYTE *)"Execintosh", 10, l + 20, t, Black()); }   /* the volume (fileman's VOLNAME) */
+    if (put && SFItemG(d, SFI_NAME, &l, &t, &rr, &b)) {
+        int w = MacTextWidth(name + 1, name[0]);
+        Box(l, t, rr, b, White()); Frame1(l - 3, t - 3, rr + 3, b + 3, Black());
+        if (namesel && name[0]) { Box(l, t, l + w + 2, b, Black()); MacTextDraw(name + 1, name[0], l + 1, t, White()); }
+        else { MacTextDraw(name + 1, name[0], l + 1, t, Black()); if (l + w + 2 < rr) Box(l + w + 2, t + 1, l + w + 3, b - 1, Black()); }
+    }
+}
+/* the name field's text handle and name[] kept the same: the hook may read or set it */
+static void SFNameItem(ULONG d, UBYTE *name, int toitem)
+{
+    ULONG p = DItem(d, SFI_NAME, 0, 0), th, k;
+    if (!p || !(th = RL(p)) || !RL(th)) return;
+    if (toitem) { if (!MMSetHandleSize(th, name[0])) memcpy((void *)RL(th), name + 1, name[0]); }
+    else { k = MMGetHandleSize(th); if (k > 31) k = 31; name[0] = k; memcpy(name + 1, (void *)RL(th), k); }
+}
+static int SFFill(int put, ULONG typelist, int ntypes)     /* the files to show (again: sfHookRebuildList) */
+{
+    int k, i, n = 0, m = FileDirListIn(SFDir, SFNames, SFTypes, SFMAX, 1);
+    for (k = 0; k < m; k++) {
+        int ok = ntypes <= 0 || put || SFTypes[k] == FOLDTYPE;
+        if (SFTypes[k] == FOLDTYPE) { memmove(SFNames[n], SFNames[k], 64); SFTypes[n] = SFTypes[k]; n++; continue; }   /* folders: always */
+        for (i = 0; i < ntypes && !ok; i++) if (RL(typelist + i * 4) == SFTypes[k]) ok = 1;
+        if (ok && !put && SFFiltered(SFNames[k], SFTypes[k])) ok = 0;
+        if (ok) { memmove(SFNames[n], SFNames[k], 64); SFTypes[n] = SFTypes[k]; n++; }
+    }
+    return n;
+}
+static int SFDlgBox(int put, const UBYTE *prompt, UBYTE *name, ULONG typelist, int ntypes, ULONG *type, ULONG reply)
+{
+    ULONG d = SFDlg, lastt = 0, lastnull = 0;
+    int n = 0, sel = -1, top = 0, done = -1, lastclick = -1, namesel = put && name[0], rows = SFROWS, l, t, rr, b, dirty = 1;
+    WORD wd = SW(d + 22) - SW(d + 18), ht = SW(d + 20) - SW(d + 16);
+    (void)prompt;
+    n = SFFill(put, typelist, ntypes);
+    if (!put && n) sel = 0;
+    {   /* centred, a third of the way down, as Standard File places it */
+        ULONG pm = RL(RL(d + 2));
+        WORD v = (SCRH - ht) / 3, h = (SCRW - wd) / 2;
+        if (v < 28) v = 28;
+        WW(pm + 6, -v + SW(d + 16)); WW(pm + 8, -h + SW(d + 18));
+        WW(pm + 10, SW(pm + 6) + SCRH); WW(pm + 12, SW(pm + 8) + SCRW);
+        CalcRgns(d);
+    }
+    if (put) { SFNameItem(d, name, 1); WW(d + D_EDIT, SFI_NAME - 1); }
+    else WW(d + D_EDIT, -1);
+    WW(d + D_DEF, 1);
+    ToFront(d); Shown(d); DlgShow(d);
+    DlgDrawAll(d); DlgOutline(d, 1);
+    QDRgnSet(RL(d + W_UPD), 0, 0, 0, 0);
+    if (SFItemG(d, SFI_LIST, &l, &t, &rr, &b)) rows = (b - t - 2) / 16;
+    if (!EvBuf) EvBuf = MMNewPtr(16, 1);
+    while (done < 0) {
+        int it = 0, hit = 0;
+        LONG newdir = -1;
+        if (dirty) {
+            ULONG p1 = DItem(d, 1, 0, 0);
+            SFDlgParts(d, put, name, namesel, n, top, sel, rows);
+            if (!put && p1 && RL(p1) && RL(RL(p1))) {   /* Open is dimmed while nothing is selected, as on the Mac */
+                UBYTE want = sel < 0 ? 255 : 0;
+                if (RB(RL(RL(p1)) + C_HILITE) != want) { WB(RL(RL(p1)) + C_HILITE, want); DrawCtl(RL(p1)); }
+            }
+            DisplayRefresh(1); dirty = 0;
+        }
+        for (;;) {
+            TimeCheck();
+            if (TimePoll) TimeRun();
+            if (InputEvent(EvBuf, 0x3E, 0)) break;
+            if (SFHook && RL(LM_Ticks) - lastnull >= 6) { WW(EvBuf, 0); break; }    /* sfHookNullEvent */
+            DisplayRefresh(0);
+            Delay(1);
+        }
+        if (!RW(EvBuf)) { hit = 100; lastnull = RL(LM_Ticks); }
+        else dirty = 1;
+        if (RW(EvBuf) == 1) {
+            ULONG wh = RL(EvBuf + 10), ty, p;
+            int x = (WORD)wh, y = (WORD)(wh >> 16), k;
+            G2L(d, &x, &y);
+            it = DlgHit(d, x, y, 1);
+            p = it ? DItem(d, it, &ty, 0) : 0;
+            k = p ? RB(ty) & 127 : -1;
+            if (it == SFI_LIST && SFItemG(d, SFI_LIST, &l, &t, &rr, &b) && (WORD)wh >= rr - 15) {
+                int gy = (WORD)(wh >> 16), mx = n > rows ? n - rows : 0;     /* the scroll bar: arrows a line, track a page */
+                if (gy < t + 16) top--;
+                else if (gy >= b - 16) top++;
+                else if (mx) top += gy < t + 15 + (int)((LONG)((b - 16) - (t + 15) - 16) * top / mx) ? -rows : rows;
+                if (top > mx) top = mx;
+                if (top < 0) top = 0;
+            } else if (it == SFI_LIST) {
+                if (SFItemG(d, SFI_LIST, &l, &t, &rr, &b)) {
+                    int row = top + ((WORD)(wh >> 16) - t - 1) / 16;
+                    if (row < n && (!put || SFTypes[row] == FOLDTYPE)) {   /* (Save box: only folders are chosen) */
+                        if (row == lastclick && RL(LM_Ticks) - lastt < 30) hit = SFTypes[row] == FOLDTYPE ? 103 : 1;   /* double click: into it / Open */
+                        sel = row; lastclick = row; lastt = RL(LM_Ticks);
+                    } else if (put) sel = -1;
+                }
+            } else if (it == SFI_FOLDER && SFItemG(d, SFI_FOLDER, &l, &t, &rr, &b)) {
+                /* the folder popup: the folders up to the volume; the one chosen is shown */
+                ULONG mh = MMNewHandle(16, 1), res;
+                LONG dirs[16], dd = SFDir;
+                int nd = 0;
+                if (mh) {
+                    ULONG m = RL(mh);
+                    WW(m, 0x7FF0); WL(m + 6, StubMDEF()); WL(m + 10, 0xFFFFFFFF); WB(m + 14, 0); WB(m + 15, 0);
+                    for (;;) {
+                        UBYTE fn[34];
+                        FileDirName(dd, fn);
+                        AddItem(mh, fn + 1, fn[0]);
+                        dirs[nd++] = dd;
+                        if (dd == 2 || nd == 16) break;
+                        dd = FileParentDir(dd);
+                    }
+                    res = PopUpSel(mh, t, l, 1, rr - l);    /* as wide as the popup */
+                    MMDisposeHandle(mh);
+                    if ((res & 0xFFFF) > 1 && (int)(res & 0xFFFF) <= nd) newdir = dirs[(res & 0xFFFF) - 1];
+                }
+            } else if (put && it == SFI_NAME) namesel = 0;
+            else if (k >= 4 && k <= 7 && RL(p) && RL(RL(p))) {
+                ULONG a[4];                             /* TrackControl(control, startPt, actionProc): -1 = its own */
+                WL((ULONG)a, 0xFFFFFFFF); WL((ULONG)a + 4, ((ULONG)(UWORD)y << 16) | (UWORD)x); WL((ULONG)a + 8, RL(p));
+                QDSetPort(d);
+                T_TrackControl(0, (ULONG)a);
+                if (SW((ULONG)a + 12)) hit = it;
+            }
+        } else if (RW(EvBuf) == 3 || RW(EvBuf) == 5) {
+            UBYTE ch = RB(EvBuf + 5), key = RB(EvBuf + 4);
+            if (ch == 13 || ch == 3) hit = sel >= 0 && SFTypes[sel] == FOLDTYPE ? 103 : 1;   /* a folder chosen: into it */
+            else if (ch == 27 || (ch == '.' && (RW(EvBuf + 14) & 0x0100))) hit = 2;
+            else if ((key == 0x7E || ch == 30) && (RW(EvBuf + 14) & 0x0100)) { if (SFDir != 2) newdir = FileParentDir(SFDir); }   /* Cmd-Up: the folder above */
+            else if (!put && (key == 0x7E || ch == 30) && sel > 0) sel--;
+            else if (!put && (key == 0x7D || ch == 31) && sel < n - 1) sel++;
+            else if (!put && ch >= 32 && ch < 127) sel = SFTypeSel(n, ch, sel);
+            else if (put && ch == 8 && name[0]) { if (namesel) name[0] = 0; else name[0]--; namesel = 0; SFNameItem(d, name, 1); }
+            else if (put && ch >= 32 && ch != ':' && (namesel || name[0] < 31)) { if (namesel) name[0] = 0; namesel = 0; name[++name[0]] = ch; SFNameItem(d, name, 1); }
+            else if (put && (key == 0x7B || key == 0x7C)) namesel = 0;
+            if (sel >= 0 && sel < top) top = sel;
+            if (sel >= top + rows) top = sel - rows + 1;
+        }
+        if (hit == 1 && sel >= 0 && SFTypes[sel] == FOLDTYPE) hit = 103;   /* Open/Save on a folder: into it (sfHookOpenFolder) */
+        if (hit) {                                      /* the item goes to the hook; what it gives back counts */
+            int r2;
+            if (hit == 1 && put && !name[0]) continue;  /* no name: nothing to save */
+            /* the reply holds the current choice while the dialog is up: Photoshop 4.0 shows the
+             * selected file's format from it */
+            if (sel >= 0 && (!put || SFTypes[sel] == FOLDTYPE)) SFReplyNew(reply, 1, 0, SFTypes[sel], SFNames[sel]);
+            else if (put) SFReplyNew(reply, 1, hit == 1 && SFExists(name), 0, name);
+            else SFReplyNew(reply, 1, 0, 0, (const UBYTE *)"");   /* nothing chosen: the folder shown (parID) */
+            if (hit != 1) WB(reply, 0);                 /* sfGood only when it is chosen */
+            QDSetPort(d);
+            r2 = SFCallHook(hit);
+            if (put) { UBYTE was[32]; memcpy(was, name, name[0] + 1); SFNameItem(d, name, 0); if (memcmp(was, name, name[0] + 1)) dirty = 1; }
+            if (r2 == 1 && hit != 1 && hit != 100) { done = 1; SFHookReply = 1; WB(reply, 1); }   /* the hook's own button (Select "folder"): its reply */
+            else if (r2 == 1 && !(put && !name[0]) && (put || (sel >= 0 && SFTypes[sel] != FOLDTYPE))) {
+                if (!put || !SFExists(name) || SFAskReplace(name)) done = 1;
+                dirty = 1;
+            }
+            else if (r2 == 2) done = 0;
+            else if (r2 == 103 && sel >= 0 && SFTypes[sel] == FOLDTYPE) newdir = FileSubDir(SFDir, SFNames[sel]);   /* sfHookOpenFolder */
+            else if (r2 == 6 || r2 == 105) newdir = 2;  /* Desktop / sfHookGoToDesktop: the volume's top */
+            else if (r2 == 107) newdir = FileParentDir(SFDir);   /* sfHookGoToParent */
+            else if (r2 == 101) {                       /* sfHookRebuildList: Show All Files */
+                n = SFFill(put, typelist, ntypes);
+                sel = !put && n ? 0 : -1; top = 0; lastclick = -1; dirty = 1;
+            } else if (r2 == 110 && !put) {             /* sfHookChangeSelection: the file in reply.sfFile */
+                const UBYTE *want = (const UBYTE *)(reply + 12);
+                int k;
+                for (k = 0; k < n; k++)
+                    if (SFNames[k][0] == want[0] && !strnicmp((char *)SFNames[k] + 1, (const char *)want + 1, want[0])) { sel = k; dirty = 1; break; }
+                if (sel >= 0 && sel < top) top = sel;
+                if (sel >= top + rows) top = sel - rows + 1;
+            }
+        }
+        if (newdir >= 2 && newdir != SFDir) {           /* another folder: its files */
+            SFDir = newdir;
+            n = SFFill(put, typelist, ntypes);
+            sel = !put && n ? 0 : -1; top = 0; lastclick = -1; dirty = 1;
+        }
+    }
+    if (SFHook && !SFHookReply) {                       /* sfHookLastCall, the reply as chosen */
+        if (put) SFReplyNew(reply, done == 1, done == 1 && SFExists(name), 0, name);   /* sfReplacing */
+        else if (sel >= 0) SFReplyNew(reply, done == 1, 0, SFTypes[sel], SFNames[sel]);
+        QDSetPort(d);
+        SFCallHook(-2);
+    }
+    if (SFHookReply) { memcpy(name, (void *)(reply + 12), RB(reply + 12) > 63 ? 64 : RB(reply + 12) + 1); *type = RL(reply + 2); }
+    else if (done && !put && sel >= 0) { memcpy(name, SFNames[sel], SFNames[sel][0] + 1); *type = SFTypes[sel]; }
+    return done;
+}
+
+static int SFExists(const UBYTE *name)          /* (its own list: SFNames is the one on the screen) */
+{
+    static UBYTE nm[SFMAX][64];
+    static ULONG ty[SFMAX];
+    int i, m = FileDirListIn(SFDir, nm, ty, SFMAX, 0);
+    char an[64];
+    for (i = 0; i < name[0] && i < 63; i++) an[i] = name[1 + i] == '/' ? '_' : name[1 + i];   /* as fileman stores it */
+    for (i = 0; i < m; i++) if (nm[i][0] == name[0] && !strnicmp((char *)nm[i] + 1, an, name[0])) return 1;
     return 0;
 }
-/* StandardFileReply (new calls) or SFReply (old calls) */
+/* StandardFileReply (new calls) or SFReply (old calls); a folder: sfIsFolder, no type */
 static void SFReplyNew(ULONG rp, int good, int replacing, ULONG type, const UBYTE *name)
 {
     memset((void *)rp, 0, 88);
-    WB(rp, good ? 1 : 0); WB(rp + 1, replacing ? 1 : 0); WL(rp + 2, type);
-    WW(rp + 6, -1); WL(rp + 8, 2);
+    WB(rp, good ? 1 : 0); WB(rp + 1, replacing ? 1 : 0); WL(rp + 2, type == FOLDTYPE ? 0 : type);
+    WW(rp + 6, -1); WL(rp + 8, SFDir);
     if (good) memcpy((void *)(rp + 12), name, name[0] + 1);
+    if (type == FOLDTYPE) WB(rp + 80, 1);               /* sfIsFolder */
 }
 static void SFReplyOld(ULONG rp, int good, int replacing, ULONG type, const UBYTE *name)
 {
@@ -2843,13 +4089,33 @@ static ULONG T_Pack3(Regs *r, ULONG sp)
     else if (sel == 4) SFFilter = RL(sp + 22);
     else if (sel == 6) SFFilter = RL(sp + 12);
     else if (sel == 8) { SFFilter = RL(sp + 38); SFYD = 1; SFYourData = RL(sp + 2); }
+    SFHook = 0; SFXN = 0; SFXText[0] = 0; SFDlg = 0; SFHookYD = 0; SFTitle[0][0] = SFTitle[1][0] = 0;
+    if ((sel == 3 || sel == 4) && SW(sp + 6) != -4000 && SW(sp + 6) != -3999) {   /* SFPPutFile/SFPGetFile with their own dialog */
+        SFHook = RL(sp + 12);
+        SFCustom(SW(sp + 6), put, 0);
+        /* System 7 gives old-style hooks sfHookFirstCall too; Word 5.1 hides its New and None there */
+        if (sel == 4 && SFHook && SFDlg) { SFCallHook(-1); SFDropHidden(); }
+        Log("StandardFile: dialog %d, %d extra buttons, hook $%08lX\n", SW(sp + 6), SFXN, SFHook);
+    } else if ((sel == 7 || sel == 8) && SW(sp + 26) != -6042 && SW(sp + 26) != -6043) {   /* CustomGetFile/CustomPutFile: own dialog */
+        SFYourData = RL(sp + 2); SFHookYD = 1;
+        SFHook = RL(sp + 18);
+        SFCustom(SW(sp + 26), put, 1);
+        Log("StandardFile: dialog %d, %d extra buttons, hook $%08lX\n", SW(sp + 26), SFXN, SFHook);
+        if (SFHook && SFDlg) SFCallHook(-1);            /* sfHookFirstCall */
+    }
     name[0] = 0;
     if (defname && RB(defname)) memcpy(name, (void *)defname, RB(defname) > 31 ? 32 : RB(defname) + 1);
     if (name[0] > 31) name[0] = 31;
     if (!typelist) ntypes = -1;
-    good = Screen ? SFBox(put, prompt ? (UBYTE *)prompt : (const UBYTE *)"\013Save as:", name, typelist, ntypes, &type) : 0;
-    if (sel >= 5) SFReplyNew(reply, good, put && good && SFExists(name), type, name);
+    SFHookReply = 0;
+    if (!(SFHookYD && SFDlg)) SFDir = 2;                /* Execintosh's own box: the program folder only */
+    if (!Screen) good = 0;
+    else if (SFHookYD && SFDlg) good = SFDlgBox(put, prompt ? (UBYTE *)prompt : (const UBYTE *)"\013Save as:", name, typelist, ntypes, &type, reply);
+    else good = SFBox(put, prompt ? (UBYTE *)prompt : (const UBYTE *)"\013Save as:", name, typelist, ntypes, &type);
+    if (SFHookReply) ;                                  /* the hook's reply stands */
+    else if (sel >= 5) SFReplyNew(reply, good, put && good && SFExists(name), type, name);
     else SFReplyOld(reply, good, put && good && SFExists(name), type, name);
+    if (SFDlg) { DlgGone(SFDlg); Unlink(SFDlg); RecalcVis(); FreeWin(SFDlg, 1); SFDlg = 0; }
     QDSetPort(save);
     Log("StandardFile %s -> %s \"%.*s\"\n", put ? "save" : "open", good ? "ok" : "cancel", name[0], (char *)name + 1);
     return sp + pop;
@@ -2884,6 +4150,7 @@ static WORD CProcID(ULONG h)        /* (the whole procID is kept: CDEF 1 = scrol
     return 0;
 }
 static WORD Variant(ULONG h) { return CProcID(h) & 15; }
+static ULONG T_GetControlVariant(Regs *r, ULONG sp) { WW(sp + 4, RL(sp) ? Variant(RL(sp)) : 0); return sp + 4; }   /* GetControlVariant(control): INTEGER (Photoshop 4.0) */
 static void SetVariant(ULONG h, WORD var)
 {
     int i, fr = -1;
@@ -2906,8 +4173,8 @@ static LONG CallCDEF(ULONG h, int msg, LONG param)
 {
     ULONG c = RL(h), def = RL(c + C_DEFPROC), port = QDThePort();
     UWORD args[8];
-    if (!def || !RL(def))                                           /* system CDEF 0 and 1: ours */
-        return (CProcID(h) >> 4) == 1 ? SBarCtl(h, msg, param) : StdCtl(h, msg, param, Variant(h));
+    if (!def || !RL(def))                                           /* system CDEF 0, 1 and 63: ours */
+        return (CProcID(h) >> 4) == 1 ? SBarCtl(h, msg, param) : (CProcID(h) >> 4) == 63 ? PopCtl(h, msg, param) : StdCtl(h, msg, param, Variant(h));
     /* lowest address = last argument: param.l, message.w, theControl.l, varCode.w, result.l */
     args[0] = param >> 16; args[1] = param;
     args[2] = msg;
@@ -3070,11 +4337,25 @@ static ULONG T_SetControlTitle(Regs *r, ULONG sp)
     if (a) { memcpy((void *)a, (void *)RL(sp), RB(RL(sp)) + 1); DrawCtl(RL(sp + 4)); }
     return sp + 8;
 }
+static ULONG T_GetControlTitle(Regs *r, ULONG sp)   /* (theControl, VAR title) */
+{
+    ULONG a = CtlField(RL(sp + 4), 40);
+    if (a) memcpy((void *)RL(sp), (void *)a, RB(a) + 1); else WB(RL(sp), 0);
+    return sp + 8;
+}
 static int TestCtl(ULONG h, ULONG pt)
 {
     ULONG c = RL(h);
     if (!RB(c + C_VIS) || RB(c + C_HILITE) == 255) return 0;
     return (WORD)CallCDEF(h, testCntl, pt);
+}
+/* TestControl(control, pt (local)): the part under pt, 0 if none, the control hidden or inactive.
+ * Photoshop 4.0's own dialogs (New...) hit-test their buttons with it; the stub's 0 lost every click */
+static ULONG T_TestControl(Regs *r, ULONG sp)
+{
+    ULONG h = RL(sp + 4);
+    WW(sp + 8, h && RL(h) ? TestCtl(h, RL(sp)) : 0);
+    return sp + 8;
 }
 /* FindControl(pt (local), window, VAR control): part code */
 static ULONG T_FindControl(Regs *r, ULONG sp)
@@ -3116,6 +4397,29 @@ static ULONG T_TrackControl(Regs *r, ULONG sp)
         }
         Log("TrackControl: thumb to %d\n", SW(RL(h) + 18));
         WW(sp + 12, tp != tp0 ? inThumb : 0);
+        return sp + 12;
+    }
+    if (!RL(RL(h) + C_DEFPROC) && (CProcID(h) >> 4) == 63) {
+        /* the system pop-up control: its menu opens over the box, the item chosen becomes the value */
+        ULONG c = RL(h), d = RL(c + 28), mh = (d && RL(d)) ? RL(RL(d)) : 0, res = 0;
+        int l, t, rr, b;
+        RectG(RL(c + C_OWNER), c + C_RECT, &l, &t, &rr, &b);
+        l += (d && RL(d)) ? SW(RL(d) + 6) : 0;
+        if (mh) res = PopUpSel(mh, t, l, SW(c + 18), rr - l);
+        if ((res & 0xFFFF) && RL(h)) WW(RL(h) + 18, res & 0xFFFF);
+        DrawCtl(h);
+        Log("TrackControl: pop-up menu -> item %d\n", RL(h) ? SW(RL(h) + 18) : 0);
+        WW(sp + 12, (res & 0xFFFF) ? part : 0);
+        return sp + 12;
+    }
+    if (action == 0xFFFFFFFF && RL(RL(h) + C_DEFPROC)) {
+        /* contrlAction -1: the CDEF tracks itself (autoTrack, message 8) - Photoshop 4.0's popup CDEF 63
+         * runs its menu there and sets the value. (Calling -1 as a procedure crashed.) */
+        WORD was = SW(RL(h) + 18);
+        CallCDEF(h, 8, part);
+        if (RL(h) && SW(RL(h) + 18) != was) DrawCtl(h);   /* the new item shown (the CDEF only sets the value) */
+        Log("TrackControl: part %d, the CDEF's own tracking -> value %d\n", part, SW(RL(h) + 18));
+        WW(sp + 12, part);
         return sp + 12;
     }
     save = RB(RL(h) + C_HILITE);
@@ -3161,15 +4465,63 @@ static ULONG T_GetFNum(Regs *r, ULONG sp)
         else if (n[0] == 5 && !strnicmp((char *)n + 1, "Times", 5)) id = 20;
         else if (n[0] == 9 && !strnicmp((char *)n + 1, "Helvetica", 9)) id = 21;
         else if (n[0] == 7 && !strnicmp((char *)n + 1, "Courier", 7)) id = 22;
-        else id = 3;
+        else {
+            /* a font of the program's own: its 'FOND' by name, or the family record of its 'FONT's (ID =
+             * family * 128). Microsoft Word 5.1 draws its menus and ruler in ".Word Chicago" and
+             * ".Word Geneva" from its resources; as Geneva its menus had boxes for the Command symbol */
+            extern int ResNamedID(ULONG type, const UBYTE *name, WORD *id);
+            WORD rid;
+            if (ResNamedID(0x464F4E44, n, &rid)) id = rid;
+            else if (ResNamedID(0x464F4E54, n, &rid)) id = (UWORD)rid >> 7;
+            else id = 3;
+        }
         Log("GetFNum \"%.*s\" -> %d\n", n[0], (char *)n + 1, id);
     }
     WW(RL(sp), id);
     return sp + 8;
 }
-static ULONG T_GetFontName(Regs *r, ULONG sp) { WB(RL(sp), 0); return sp + 6; }
+static ULONG T_GetFontName(Regs *r, ULONG sp)  /* (familyID, VAR name) */
+{
+    int i, id = SW(sp + 4);
+    if (id == 1) id = SW(0x984);                    /* applFont: the application font's name */
+    WB(RL(sp), 0);
+    for (i = 0; i < (int)(sizeof FontNames / sizeof FontNames[0]); i++)
+        if (FontNames[i].id == id) {
+            int n = strlen(FontNames[i].name);
+            WB(RL(sp), n);
+            memcpy((void *)(RL(sp) + 1), FontNames[i].name, n);
+        }
+    return sp + 6;
+}
 static ULONG T_RealFont(Regs *r, ULONG sp) { BOOLRES(sp + 4, 1); return sp + 4; }
-static ULONG T_GetCursor(Regs *r, ULONG sp) { WL(sp + 2, ResGet(0x43555253, SW(sp), 0)); return sp + 2; }   /* 'CURS' */
+/* the System file's cursors 1-4 (iBeamCursor, crossCursor, plusCursor, watchCursor): Photoshop 4.0
+ * says "the required resources were not found" without the watch. Own drawings: 16 data rows,
+ * 16 mask rows, hot spot (v,h). */
+static const UWORD SysCursData[4][34] = {
+    { 0x0C60,0x0280,0x0100,0x0100,0x0100,0x0100,0x0100,0x0100,0x0100,0x0100,0x0100,0x0100,0x0100,0x0280,0x0C60,0,
+      0x0C60,0x0280,0x0100,0x0100,0x0100,0x0100,0x0100,0x0100,0x0100,0x0100,0x0100,0x0100,0x0100,0x0280,0x0C60,0, 7,7 },
+    { 0x0100,0x0100,0x0100,0x0100,0x0100,0x0100,0x0100,0xFFFE,0x0100,0x0100,0x0100,0x0100,0x0100,0x0100,0x0100,0,
+      0x0100,0x0100,0x0100,0x0100,0x0100,0x0100,0x0100,0xFFFE,0x0100,0x0100,0x0100,0x0100,0x0100,0x0100,0x0100,0, 7,7 },
+    { 0,0x0380,0x0380,0x0380,0x0380,0x0380,0x7FFC,0x7FFC,0x7FFC,0x0380,0x0380,0x0380,0x0380,0x0380,0,0,
+      0,0x0380,0x0380,0x0380,0x0380,0x0380,0x7FFC,0x7FFC,0x7FFC,0x0380,0x0380,0x0380,0x0380,0x0380,0,0, 7,7 },
+    { 0x07E0,0x07E0,0x0FF0,0x1818,0x3184,0x3184,0x3184,0x31FC,0x3004,0x3004,0x1818,0x0FF0,0x07E0,0x07E0,0,0,
+      0x07E0,0x07E0,0x0FF0,0x1FF8,0x3FFC,0x3FFC,0x3FFC,0x3FFC,0x3FFC,0x3FFC,0x1FF8,0x0FF0,0x07E0,0x07E0,0,0, 7,7 },
+};
+static ULONG T_GetCursor(Regs *r, ULONG sp)    /* 'CURS' */
+{
+    static MacHandle sys[4];
+    WORD id = SW(sp);
+    ULONG h = ResGet(0x43555253, id, 0);
+    int i;
+    if (!h && id >= 1 && id <= 4) {
+        if (!sys[id - 1] && (sys[id - 1] = MMNewHandle(68, 0)))
+            for (i = 0; i < 34; i++) WW(RL(sys[id - 1]) + 2 * i, SysCursData[id - 1][i]);
+        h = sys[id - 1];
+    }
+    if (!h) Log("GetCursor %d: no such CURS\n", id);
+    WL(sp + 2, h);
+    return sp + 2;
+}
 static ULONG T_GetCCursor(Regs *r, ULONG sp) { WL(sp + 2, ResGet(0x63727372, SW(sp), 0)); return sp + 2; } /* 'crsr' */
 static ULONG ScrapRec;
 static ULONG T_InfoScrap(Regs *r, ULONG sp)
@@ -3199,11 +4551,11 @@ static ULONG T_TETextBox(Regs *r, ULONG sp)
     RectG(port, box, &l, &t, &rr, &b);
     { WORD a, bb, cc, e; PortGlobal(port, &a, &bb, &cc, &e); ClipTo(bb > l ? bb : l, a > t ? a : t, e < rr ? e : rr, cc < b ? cc : b); }
     Box(l, t, rr, b, White());
-    if (just) {
-        UBYTE buf[256];
-        int n = MacText((UBYTE *)RL(sp + 10), len > 80 ? 80 : len, buf), w = TextRawWidth(buf, n, MFONT, 1);
-        TextRaw(buf, n, just > 0 ? l + (rr - l - w) / 2 : rr - w, t, Black(), MFONT, 1);
-    } else WrapText((UBYTE *)RL(sp + 10), len, l, t, rr, b, Black(), 0);
+    /* centred and flush right wrap and break at a return like left (-2, teFlushLeft, is left as 0):
+     * Microsoft Word 5.1's About box is three centred lines, and came out as one clipped line */
+    WrapJust = just == 1 || just == -1 ? just : 0;
+    WrapText((UBYTE *)RL(sp + 10), len, l, t, rr, b, Black(), 0);
+    WrapJust = 0;
     ClipAll();
     return sp + 14;
 }
@@ -3476,6 +4828,8 @@ void WinInstallTraps(void)
     SetTB(0xA913, T_NewWindow);
     SetTB(0xAA45, T_NewWindow);         /* NewCWindow */
     SetTB(0xA9BD, T_GetNewWindow);
+    SetTB(0xA80A, T_GetWVariant);
+    SetTB(0xA809, T_GetControlVariant);
     SetTB(0xAA46, T_GetNewWindow);      /* GetNewCWindow */
     SetTB(0xA924, T_FrontWindow);
     SetTB(0xA92C, T_FindWindow);
@@ -3496,7 +4850,7 @@ void WinInstallTraps(void)
     SetTB(0xA922, T_BeginUpdate);
     SetTB(0xA923, T_EndUpdate);
     SetTB(0xA928, T_InvalRect);
-    SetTB(0xA927, T_Pop4);              /* InvalRgn */
+    SetTB(0xA927, T_InvalRgn);
     SetTB(0xA92A, T_Pop4);              /* ValidRect */
     SetTB(0xA929, T_Pop4);              /* ValidRgn */
     SetTB(0xA911, T_CheckUpdate);
@@ -3518,15 +4872,19 @@ void WinInstallTraps(void)
     SetTB(0xA9BF, T_GetMenu);
     SetTB(0xA931, T_NewMenu);
     SetTB(0xA933, T_AppendMenu);
-    SetTB(0xA94D, T_Pop8);              /* AppendResMenu */
+    SetTB(0xA826, T_InsertMenuItem);
+    SetTB(0xA951, T_InsertResMenu);
+    SetTB(0xA94D, T_AppendResMenu);
     SetTB(0xA935, T_InsertMenu);
     SetTB(0xA936, T_DeleteMenu);
+    SetTB(0xA932, T_DisposeMenu);
     SetTB(0xA934, T_ClearMenuBar);
     SetTB(0xA949, T_GetMenuHandle);
     SetTB(0xA9C0, T_GetNewMBar);
     SetTB(0xA93C, T_SetMenuBar);
     SetTB(0xA93B, T_GetMenuBar);
     SetTB(0xA937, T_DrawMenuBar);
+    SetTB(0xA81D, T_DrawMenuBar);       /* InvalMenuBar: drawn now, not at the next event */
     SetTB(0xA938, T_HiliteMenu);
     SetTB(0xA939, T_EnableItem);
     SetTB(0xA93A, T_DisableItem);
@@ -3536,6 +4894,7 @@ void WinInstallTraps(void)
     SetTB(0xA84F, T_SetItemCmd);
     SetTB(0xA84E, T_GetItemCmd);
     SetTB(0xA942, T_SetItemStyle);
+    SetTB(0xA941, T_GetItemStyle);
     SetTB(0xA947, T_SetMenuItemText);
     SetTB(0xA946, T_GetMenuItemText);
     SetTB(0xA950, T_CountMItems);
@@ -3546,11 +4905,12 @@ void WinInstallTraps(void)
     SetTB(0xA80B, T_PopUpMenuSelect);
     SetTB(0xA93E, T_MenuKey);
     SetTB(0xA94C, T_Pop2);              /* FlashMenuBar */
-    SetTB(0xA948, T_Pop4);              /* CalcMenuSize */
+    SetTB(0xA948, T_CalcMenuSize);
     SetTB(0xA97B, T_InitDialogs);
     SetTB(0xA97C, T_GetNewDialog);
     SetTB(0xAA68, T_DialogDispatch);
     SetTB(STDFILTER, T_StdFilter);
+    SetTB(STDCDEF, T_StdCDEF);
     SetTB(0xA98D, T_GetDialogItem);
     SetTB(0xA98E, T_SetDialogItem);
     SetTB(0xA984, T_FindDialogItem);
@@ -3564,9 +4924,11 @@ void WinInstallTraps(void)
     SetTB(0xA987, T_AlertN);            /* NoteAlert */
     SetTB(0xA988, T_AlertN);            /* CautionAlert */
     SetTB(0xA97D, T_NewDialog);
+    SetTB(0xAA4B, T_NewDialog);         /* NewColorDialog: the same arguments (Word 5.1) */
     SetTB(0xA978, T_UpdateDialog);
     SetTB(0xA98B, T_ParamText);
     SetTB(0xA990, T_GetDialogItemText);
+    SetTB(0xA97E, T_SelectDialogItemText);
     SetTB(0xA98F, T_SetDialogItemText);
     SetTB(0xA981, T_DrawDialog);
     SetTB(0xA827, T_HideDialogItem);
@@ -3591,8 +4953,10 @@ void WinInstallTraps(void)
     SetTB(0xA95A, T_GetControlReference);
     SetTB(0xA95B, T_SetControlReference);
     SetTB(0xA95F, T_SetControlTitle);
+    SetTB(0xA95E, T_GetControlTitle);
     SetTB(0xA968, T_TrackControl);
     SetTB(0xA96C, T_FindControl);
+    SetTB(0xA966, T_TestControl);
     SetTB(0xA8FE, T_Pop0);              /* InitFonts */
     SetTB(0xA900, T_GetFNum);
     SetTB(0xA8FF, T_GetFontName);
@@ -3600,6 +4964,7 @@ void WinInstallTraps(void)
     SetTB(0xA903, T_Pop2);              /* SetFontLock */
     SetTB(0xA9B9, T_GetCursor);
     SetTB(0xAA42, T_GetAuxWin);
+    SetTB(0xAA41, T_SetWinColor);
     SetTB(0xAA44, T_GetAuxCtl);
     SetTB(0xAA1B, T_GetCCursor);
     SetTB(0xAA26, T_Pop4);              /* DisposeCCursor */
