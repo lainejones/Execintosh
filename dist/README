@@ -114,6 +114,9 @@ Pick the way that fits what you have:
 Copying with a tool that does not know about ._ files (a ZIP made on Windows, for example) loses
 the resource forks. When in doubt, look for the ._ files on the Amiga before adding the game.
 
+To look at a Mac CD or image first, double-click MacBrowse in the Execintosh drawer: it shows
+what is on it, and copies folders off it with their ._ files (see "MacBrowse" below).
+
 Adding a game
 
 You need the game in one of two forms: an image of its Mac CD or disk (see "Images MacBrowse
@@ -219,15 +222,31 @@ its CD, add CDIMAGE Work:Images/game.cdr (an image, or a drawer with the CD's fi
 
 Images MacBrowse can read
 
-MacBrowse, MacMount and MacHFS-Handler come with Execintosh (from the MacBrowse project, GPL-3.0,
-https://github.com/lainejones/MacBrowse). They read Mac disk images, and Mac disks in a drive
-(CD0:, or an exec device and unit such as scsi.device/2), without a Mac:
+MacBrowse 1.5, MacMount and MacHFS-Handler come with Execintosh (from the MacBrowse project,
+GPL-3.0, https://github.com/lainejones/MacBrowse). They read Mac disk images, and Mac disks in a
+drive (CD0:, or an exec device and unit such as scsi.device/2), without a Mac:
 
 * .iso, .cdr, .toast, .img, .hfv and DiskCopy 4.2 images (HFS)
 * HFS+ volumes (made on Mac OS X), read-only, also inside an HFS wrapper
-* compressed Disk Copy 6 images (.img with its ._ file)
+* compressed Disk Copy 6 images (.img with its ._ file), read-only; ADC compression only
 * CD images with raw 2352-byte sectors: give the .cue (or the .bin)
 * Images with an Apple partition map. Use PARTS to list the partitions and PART n to choose one.
+
+Not read: .dmg (UDIF) images, and Disk Copy 6 images with other compression.
+
+MacBrowse
+
+Double-click MacBrowse in the Execintosh drawer to look at a Mac disk and copy from it:
+
+* Open... opens an image file; CD drive... reads the Mac CD in the CD drive.
+* Double-click a folder to open it. Copy out... copies the selected file or folder to a
+  drawer; shift-click marks several first. Copying out as AppleDouble (the default) keeps the
+  ._ files, which is what Execintosh needs.
+* Mount makes the disk a volume (HFV0:) that Workbench and any other program can use;
+  click it again to unmount. Disks that can only be read are mounted read-only.
+* Info... shows the disk's format and size.
+
+The manual, MacBrowse.readme, is on the MacBrowse project page.
 
 By hand
 
@@ -238,8 +257,9 @@ Execintosh needs:
 * the files and folders the game expects next to it
 * its CD, if it needs one: a drawer, a mounted volume or the image file (CD=)
 
-You can mount an image with MacMount HFV0: <image> RO and copy the files with any tool, such as
-the Workbench, Directory Opus or the Shell. Keep the ._name files. Then put Execintosh and its
+You can copy the game's folder out with the MacBrowse window, or mount the image (MacBrowse's
+Mount button, or MacMount HFV0: <image> RO) and copy the files with any tool, such as the
+Workbench, Directory Opus or the Shell. Keep the ._name files. Then put Execintosh and its
 icon in a drawer and set the icon up with SETICON (below).
 
 Starting Execintosh
