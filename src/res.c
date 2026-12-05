@@ -220,6 +220,7 @@ static int FileIndex(WORD refnum)
     return -1;
 }
 
+static int StubPatch(RRef *r, RFile *f);
 static int LoadRef(RRef *r, RFile *f)
 {
     if (r->h && RL(r->h)) return 1;
@@ -231,8 +232,60 @@ static int LoadRef(RRef *r, RFile *f)
     memcpy((void *)RL(r->h), f->buf + r->off, r->len);
     CacheClearE((APTR)RL(r->h), r->len, CACRF_ClearI | CACRF_ClearD);   /* it may be code (CODE, MDEF, the game's own loader): 040/060 copyback */
     MMSetFlags(r->h, MPF_RSRC | ((r->attrs & 0x04) ? MPF_LOCK : 0) | ((r->attrs & 0x20) ? MPF_PURGE : 0), 0);
-    return 1;
+    return StubPatch(r, f);
 }
+
+/* the resource's entry (12 bytes: id, name offset, attributes + data offset, handle) in the file's map
+ * in the Mac heap, or 0 */
+static ULONG MapEntry(RFile *f, RRef *r)
+{
+    ULONG m, tl, rl;
+    int nt, t, n, j;
+    if (!f->maph || !(m = RL(f->maph))) return 0;
+    tl = m + RW(m + 24);
+    nt = (RW(tl) == 0xFFFF) ? 0 : RW(tl) + 1;
+    for (t = 0; t < nt; t++) {
+        ULONG te = tl + 2 + t * 8;
+        if (RL(te) != r->type) continue;
+        n = RW(te + 4) + 1;
+        rl = tl + RW(te + 6);
+        for (j = 0; j < n; j++)
+            if ((WORD)RW(rl + j * 12) == r->id) return rl + j * 12;
+    }
+    return 0;
+}
+
+/* a program that patched _ResourceStub ($A0FC) sees every resource the Resource Manager loads, as on a
+ * Mac: called with A4 = the map handle, A2 = the resource's map entry, D3 = type, D2 = ID and A0 = the
+ * handle; the handle it returns in A0 is the resource from then on (0 = failed). Lemmings 1.4.2 is
+ * compressed with AutoDoubler, whose stub patch expands its 'SALN' resources (CODE among them) here. */
+static int StubPatch(RRef *r, RFile *f)
+{
+    extern ULONG OSPatch[256];
+    extern void Call68kRegs(ULONG addr, ULONG *regs);
+    static int depth;
+    ULONG reg[15], e;
+    if (!OSPatch[0xFC] || depth > 4 || !(e = MapEntry(f, r))) return 1;
+    WL(e + 8, r->h);
+    memset(reg, 0, sizeof reg);
+    reg[2] = (UWORD)r->id; reg[3] = r->type;
+    reg[8] = r->h; reg[10] = e; reg[12] = f->maph;
+    depth++;
+    Call68kRegs(OSPatch[0xFC], reg);
+    depth--;
+    if (reg[8] != r->h) {
+        if (TraceOn) Log("  ResourceStub patch: %08lX %d -> handle %08lX\n", r->type, r->id, reg[8]);
+        r->h = reg[8];
+    }
+    if (r->h && RL(r->h)) {
+        ULONG n = MMGetHandleSize(r->h);
+        CacheClearE((APTR)RL(r->h), n, CACRF_ClearI | CACRF_ClearD);
+    }
+    return r->h != 0;
+}
+/* _ResourceStub itself (what GetTrapAddress hands a program that patches it): the patch calls it with
+ * A2 = the map entry and expects the loaded resource's handle in A0 (StubPatch has put it at entry+8) */
+static void T_ResourceStub(Regs *r, UWORD t) { r->a[0] = r->a[2] ? RL(r->a[2] + 8) : 0; }
 
 static RRef *Find(ResType type, WORD id, const UBYTE *name, int one, RFile **ff)
 {
@@ -759,6 +812,7 @@ void ResInstallTraps(void)
     SetTB(0xA810, T_UniqueID);          /* Unique1ID */
     SetTB(0xA9A0, T_GetResource);
     SetTB(0xA81F, T_Get1Resource);
+    SetOS(0xA0FC, T_ResourceStub);
     SetTB(0xA9A1, T_GetNamedResource);
     SetTB(0xA820, T_Get1NamedResource);
     SetTB(0xA9A3, T_ReleaseResource);

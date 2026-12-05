@@ -397,7 +397,8 @@ static ULONG TrapDispatch2(Regs *r, UWORD *wout)
         if (!OSTab[k])
             Fatal("unimplemented OS trap %04X %s at %s", w, TrapName(w), WhereIs(pc));
         OSTab[k](r, w);
-        if (!(w & 0x0100)) r->a[0] = a0;                /* A0 is kept unless bit 8 is set */
+        if (!(w & 0x0100) && k != 0xFC) r->a[0] = a0;   /* A0 is kept unless bit 8 is set
+                                                           (_ResourceStub returns a handle in A0) */
         return sp;
     }
 }
@@ -583,10 +584,25 @@ void SegInstallTraps(void)
 void TrapInit(void)
 {
     int i;
-    Stubs = AllocMem(1280 * 4, MEMF_PUBLIC);
+    Stubs = AllocMem(1280 * 4 + 32, MEMF_PUBLIC);
     if (!Stubs) Fatal("no memory for stubs");
     for (i = 0; i < 256; i++) { Stubs[i * 2] = 0x4E4F; Stubs[i * 2 + 1] = 0xA000 | i; }
     for (i = 0; i < 1024; i++) { Stubs[(256 + i) * 2] = 0x4E4F; Stubs[(256 + i) * 2 + 1] = 0xA800 | i; }
+    {
+        /* the low-level cursor jump vectors ($800 jHideCursor, $804 jShowCursor, $808 jShieldCursor,
+         * $81C jCrsrObscure) and the SwapMMUMode vector at $574: Dark Castle's blitters call them
+         * directly to hide the cursor around screen writes (they were 0: a jump to address 0) */
+        UWORD *x = &Stubs[2560];
+        static const UWORD shield[] = { 0x205F, 0x508F, 0x2F08, 0x4E4F, 0xA852 };  /* pop the rect, HideCursor */
+        static const UWORD mmu[] = { 0x7001, 0x4E75 };                              /* old mode: 32-bit */
+        memcpy(x, shield, sizeof shield);
+        memcpy(x + 6, mmu, sizeof mmu);
+        WL(0x800, StubFor(0xA852));
+        WL(0x804, StubFor(0xA853));
+        WL(0x808, (ULONG)x);
+        WL(0x81C, StubFor(0xA856));
+        WL(0x574, (ULONG)(x + 6));
+    }
     CacheClearU();
     {
         char v[8];

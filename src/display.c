@@ -38,6 +38,19 @@ static int DL, DT, DR = 640, DB = 480;   /* dirty box since the last refresh (al
 static ULONG Pal[2 + 256 * 3];
 static int UseC2P;              /* the screen is a standard 8-plane bitmap: Execintosh's own c2p */
 
+/* VRAM: on an RTG screen whose bitmap is 8-bit chunky with 640-byte rows, the Mac screen buffer IS the
+ * card's video memory (the bitmap stays locked while Execintosh runs). Nothing is compared, copied or
+ * sent: what the program writes is on screen. Fast for a program that redraws big areas with long
+ * writes (Marathon's 3D view: no shadow compare/copy, no WriteChunkyPixels - the Zorro III bus to the
+ * ZZ9000 is the limit either way), slow for one that writes single bytes or reads the screen (video
+ * memory over the bus: bytes 1.5 MB/s, longs and reads 5.7 MB/s on the A4000). The Mac cursor is then
+ * drawn with save-under into the screen itself. The bitmap stays locked so it cannot be paged out of
+ * video memory; every few seconds its address is checked all the same, and a move is logged. */
+int WantVram;
+static APTR VLock;
+static UBYTE *Vram;
+UBYTE *DisplayVram(void) { return Vram; }
+
 /* WINDOW: the Mac screen in a window on the Workbench (default public) screen instead of a screen of
  * its own. On a screen deeper than 8 bits the picture goes through cybergraphics' WriteLUTPixelArray
  * with the Mac colour table; on 8 bits or less each Mac colour is drawn with the nearest pen the screen
@@ -251,6 +264,20 @@ int DisplayOpen(void)
         UseC2P = GetBitMapAttr(bm, BMA_DEPTH) == 8 && (GetBitMapAttr(bm, BMA_FLAGS) & BMF_STANDARD) && !(bm->BytesPerRow & 3);
     }
     Log("display: screen mode $%08lX, %dx%d, %s\n", mode, Scr->Width, Scr->Height, UseC2P ? "own c2p (assembler)" : "WriteChunkyPixels");
+    if (WantVram && !UseC2P) {
+        ULONG base = 0, bpr = 0, fmt = ~0UL;
+        if (!CyberGfxBase) CyberGfxBase = OpenLibrary("cybergraphics.library", 40);
+        if (CyberGfxBase)
+            VLock = LockBitMapTags(Scr->RastPort.BitMap, LBMI_BASEADDRESS, (ULONG)&base, LBMI_BYTESPERROW, (ULONG)&bpr,
+                                   LBMI_PIXFMT, (ULONG)&fmt, TAG_DONE);
+        /* kept locked while Execintosh runs: the lock pins the bitmap in video memory (PrismRTG on a 2 MB
+         * GBAPII++ pages bitmaps that are not on display and not locked out to fast RAM, and a screen
+         * flipped to the back could move under the program's writes) */
+        if (VLock && base && bpr == SCRW && fmt == PIXFMT_LUT8) Vram = (UBYTE *)base;
+        else if (VLock) { UnLockBitMap(VLock); VLock = 0; }
+        Log("display: VRAM %s (base $%08lX, %lu bytes a row, pixel format %lu)\n",
+            Vram ? "on: the Mac screen is the card's video memory" : "not possible here, the normal way", base, bpr, fmt);
+    } else if (WantVram) Log("display: VRAM needs an RTG screen (this one is planar): the normal way\n");
     return 1;
 }
 
@@ -284,23 +311,32 @@ static int Convert(int l, int t, int r, int b)
     if (r <= l || b <= t) return 0;
     if (UseC2P) return C2P(l, t, r, b);                 /* compares, converts and copies to the shadow */
     w = r - l;
+    {
+    unsigned long long c0 = ProfOn ? ProfNow() : 0, cout = 0;
     for (y = t; y <= b; y++) {
         int diff = y < b && RowDiff(Screen + y * SCRW + l, Shadow + y * SCRW + l, w, &lo, &hi);
         if (diff && y0 < 0) y0 = y;
         if (!diff && y0 >= 0) {   /* a run of changed rows: only its changed columns go to the card (a
                                    * small change on a full-width sweep was sent as whole rows) */
             int k, xl = l + lo * 32, xw = (hi - lo) * 32;
-            for (k = y0; k < y; k++) memcpy(Shadow + k * SCRW + xl, Screen + k * SCRW + xl, xw);
             if (ProfOn) {
-                unsigned long long w0 = ProfNow();
+                unsigned long long m0 = ProfNow(), w0;
+                for (k = y0; k < y; k++) memcpy(Shadow + k * SCRW + xl, Screen + k * SCRW + xl, xw);
+                w0 = ProfNow();
+                Prof[PR_SHADOW] += w0 - m0;
                 Out(xl, y0, xw, y);
                 StWcpT += ProfNow() - w0; StWcp++; StBytes += (ULONG)xw * (y - y0);
+                cout += ProfNow() - m0;
                 while (StBytes >= 1024) { StBytes -= 1024; StWcpKB++; }
-            } else
-            Out(xl, y0, xw, y);
+            } else {
+                for (k = y0; k < y; k++) memcpy(Shadow + k * SCRW + xl, Screen + k * SCRW + xl, xw);
+                Out(xl, y0, xw, y);
+            }
             n += y - y0;
             y0 = -1; lo = 9999; hi = 0;
         }
+    }
+    if (ProfOn) Prof[PR_ROWDIFF] += ProfNow() - c0 - cout;
     }
     return n;
 }
@@ -336,7 +372,10 @@ static int SweepBand(int t, int b)
 {
     int y, n = 0, y0 = -1;      /* neighbouring changed tiles go up together: one call to the card, not one per tile */
     for (y = t; y <= b; y += 8) {
-        int diff = y < b && (RowAny(y + 1) || RowAny(y + 5));
+        int diff;
+        unsigned long long q0 = ProfOn ? ProfNow() : 0;
+        diff = y < b && (RowAny(y + 1) || RowAny(y + 5));
+        if (ProfOn) Prof[PR_CMP] += ProfNow() - q0;
         if (diff && y0 < 0) y0 = y;
         if (!diff && y0 >= 0) { n += Convert(0, y0, SCRW, y > b ? b : y); y0 = -1; }
     }
@@ -362,7 +401,7 @@ static WORD LastMX = -1000, LastMY = -1000;
  * only three colours, and those came from the Mac palette's entries 17-19). ---- */
 int CursorVisible(void);
 void CursorRemap(void);
-static UBYTE CurPix[256], CurMask[256], CurUnder[256];
+static UBYTE CurPix[256], CurMask[256], CurUnder[256], CurShown[256], ShownMask[256];
 static int CurHX, CurHY, CurNew = 1, CurX = -1000, CurY = -1000, CurWas;
 void DisplayCursorImage(const UBYTE *pix, const UBYTE *msk, int hx, int hy)
 {
@@ -452,7 +491,6 @@ static void BoxCheck(void)
  * which holds the pointer at its new place just now); the rest of their 32-pixel blocks is written as the
  * display already shows it (the shadow). Converting the whole blocks from the Mac screen showed a small
  * box of the new picture round the pointer while a new screen was still going up band by band. */
-static UBYTE ShownMask[256];
 static void CurBlocks(int x0, int y0, const UBYTE *mask)
 {
     static ULONG tmp[(16 + 64) / 4];
@@ -475,10 +513,55 @@ static void CurBlocks(int x0, int y0, const UBYTE *mask)
 }
 
 static void DisplayRefresh2(int force);
+/* VRAM: the cursor is in the screen itself, put back only where the program has not drawn since */
+static void VramCursor(void)
+{
+    WORD mx = SW(LM_Mouse + 2), my = SW(LM_Mouse);
+    int cvis, cx, cy, y, x;
+    if (CTSeed != LastSeed) CursorRemap();
+    cvis = CursorVisible();
+    cx = mx - CurHX; cy = my - CurHY;
+    if (cvis == CurWas && cx == CurX && cy == CurY && !CurNew) {
+        /* not moved: where the program drew over it, that is what lies under it now, and it goes on top again */
+        if (cvis)
+            for (y = 0; y < 16; y++) for (x = 0; x < 16; x++) {
+                int xx = cx + x, yy = cy + y, i = y * 16 + x;
+                UBYTE v;
+                if (xx < 0 || xx >= SCRW || yy < 0 || yy >= SCRH || !ShownMask[i]) continue;
+                if ((v = Screen[yy * SCRW + xx]) != CurShown[i]) { CurUnder[i] = v; Screen[yy * SCRW + xx] = CurShown[i]; }
+            }
+        return;
+    }
+    if (CurWas)
+        for (y = 0; y < 16; y++) for (x = 0; x < 16; x++) {
+            int xx = CurX + x, yy = CurY + y, i = y * 16 + x;
+            if (xx < 0 || xx >= SCRW || yy < 0 || yy >= SCRH || !ShownMask[i]) continue;
+            if (Screen[yy * SCRW + xx] == CurShown[i]) Screen[yy * SCRW + xx] = CurUnder[i];
+        }
+    if (cvis) {
+        CurPaint(cx, cy, 1);
+        memcpy(ShownMask, CurMask, 256); memcpy(CurShown, CurPix, 256);
+    }
+    CurX = cx; CurY = cy; CurWas = cvis; CurNew = 0;
+}
 void DisplayRefresh(int force)
 {
     int cvis, cx, cy;
     InputPoll();
+    if (Vram && Scr) {
+        static int chk;
+        if (++chk >= 250) {     /* still where it was? */
+            ULONG base = 0;
+            APTR h;
+            chk = 0;
+            if ((h = LockBitMapTags(Scr->RastPort.BitMap, LBMI_BASEADDRESS, (ULONG)&base, TAG_DONE))) UnLockBitMap(h);
+            if (base != (ULONG)Vram) { static int said; if (!said++) Log("display: VRAM: the screen bitmap moved from $%08lX to $%08lX - the picture is lost from here\n", (ULONG)Vram, base); }
+        }
+        VramCursor();
+        if (CTSeed != LastSeed) DisplayRefresh2(force);   /* only the colours */
+        DL = SCRW; DT = SCRH; DR = 0; DB = 0;
+        return;
+    }
     if (!Scr || !Screen || !Shadow) return;
     {   /* the cursor goes in first: every conversion below shows it */
         WORD mx = SW(LM_Mouse + 2), my = SW(LM_Mouse);
@@ -526,6 +609,7 @@ static void DisplayRefresh2(int force)
         if (WindowMode) WinColours(lo, hi);
         else LoadRGB32(&Scr->ViewPort, Pal);
     }
+    if (Vram) return;
     l = DL; t = DT; r = DR; b = DB;
     dirty = r > l && b > t;
     small = dirty && (r - l) * (b - t) <= SMALL_AREA;
@@ -621,6 +705,8 @@ void DisplayClose(void)
         if (!WDeep) for (i = 0; i < 256; i++) if (WPen[i] >= 0) ReleasePen(WWin->WScreen->ViewPort.ColorMap, WPen[i]);
         WWin = 0; Scr = 0;                      /* (InputClose closes the window) */
     }
+    /* the lock goes before cybergraphics.library is closed (UnLockBitMap through a closed base crashed the A4000) */
+    if (VLock) { UnLockBitMap(VLock); VLock = 0; }   /* (Vram stays set: qd.c must not free it as its own) */
     InputClose();
     if (CyberGfxBase) CloseLibrary(CyberGfxBase);
     CyberGfxBase = 0;

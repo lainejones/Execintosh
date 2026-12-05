@@ -29,7 +29,7 @@
 #include "mac.h"
 
 extern struct ExecBase *SysBase;
-static const char Version[] __attribute__((used)) = "$VER: Execintosh 0.7 (30.11.2026)";
+static const char Version[] __attribute__((used)) = "$VER: Execintosh 0.8 (5.12.2026)";
 
 ULONG MacA5, MacStackLo, MacStackHi;
 ULONG PollLo, PollHi;           /* the running stack, for the VBlank poll (entry.s, thread.c) */
@@ -64,7 +64,7 @@ static ULONG EFreq;
 
 static ULONG ExitTicks, ShotEvery, TraceAt;
 int ProfOn;
-unsigned long long Prof[8];          /* see PR_ in mac.h */
+unsigned long long Prof[10];         /* see PR_ in mac.h */
 unsigned long long ProfNow(void);
 void TrapProfReport(ULONG efreq);
 
@@ -96,11 +96,11 @@ void MacExit(int code)
         char path[300];
         Exiting = 1;
         if (ProfOn) {
-            unsigned long long tot = ProfNow() - Prof[7];
-            static const char *nm[7] = { "screen compare", "WriteChunkyPixels", "Time Manager (incl. screen)", "all traps", "CopyBits", "fills", "text" };
+            unsigned long long tot = ProfNow() - Prof[PR_START];
+            static const char *nm[9] = { "screen compare (sampling)", "display refresh (all)", "Time Manager (incl. screen)", "all traps", "CopyBits", "fills", "text", "row compare (Convert)", "shadow copies" };
             int i;
             Log("profile: %ld ms in all\n", (long)(tot * 1000 / EFreq));
-            for (i = 0; i < 7; i++) Log("  %-28s %7ld ms  %3ld%%\n", nm[i], (long)(Prof[i] * 1000 / EFreq), (long)(Prof[i] * 100 / tot));
+            for (i = 0; i < 9; i++) Log("  %-28s %7ld ms  %3ld%%\n", nm[i], (long)(Prof[i] * 1000 / EFreq), (long)(Prof[i] * 100 / tot));
             TrapProfReport(EFreq);
         }
         strcpy(path, AppDir);
@@ -206,6 +206,19 @@ static void SetupLowMem(void)
     WW(LM_SysEvtMask, 0xFFEF);
     WW(LM_FSFCBLen, 94);                    /* HFS */
     WL(LM_ROMBase, 0x40800000);
+    {   /* the Mac's hardware pointers (VIA $1D4, SoundBase $266, ASCBase $CC0) lead to dummy memory: a
+         * program that drives the sound hardware itself writes there instead of at address 0 and the
+         * low vectors. Lemmings' music driver (MDRV 11, a VBL task) fills the Mac Plus sound buffer at
+         * SoundBase+$40 and clears a VIA bit; with NULL pointers that crashed the Amiga ("memory freed
+         * twice" alert). Nothing is heard from it. */
+        static UBYTE via[0x2000], snd[0x400], asc[0x1000];
+        WL(0x1D4, (ULONG)via);
+        WL(0x266, (ULONG)snd);
+        WL(0xCC0, (ULONG)asc);
+        /* SdVolume ($260): the speaker volume, 0-7. Marathon plays no sound effect at all while it
+         * is 0 (a Mac with the volume turned down); a Mac with the volume up has 7 */
+        WB(0x260, 7);
+    }
     WL(LM_MinStack, 0x2000);
     WL(LM_DefltStack, StackSize);
     WW(LM_CurJTOffset, 32);
@@ -313,7 +326,7 @@ static int SetIcon(const char *cd, LONG *heap)
 }
 int main(void)
 {
-    static LONG args[21];
+    static LONG args[22];
     struct RDArgs *rda;
     ULONG heap = 16 * 1024, above, below, jtsize, jtoff, code0;
     MacHandle h0;
@@ -328,7 +341,7 @@ int main(void)
         static char tt[512];
         if (_WBenchMsg) {               /* Workbench: Execintosh's own tool types make the argument line */
             static const char *keys[] = { "DIR", "HEAP", "PEER", "NETPORT", "LOG", "TIME", "SCRIPT", "SHOTS", "TRACEAT", "APP", "CD", "CUE", "SIZE", 0 };
-            static const char *sw[] = { "TRACE", "STRICT", "PROF", "WINDOW", 0 };
+            static const char *sw[] = { "TRACE", "STRICT", "PROF", "WINDOW", "VRAM", 0 };
             struct Library *IconBase = OpenLibrary("icon.library", 36);
             struct WBArg *wa = _WBenchMsg->sm_ArgList;
             FromWB = 1;
@@ -361,7 +374,7 @@ int main(void)
         src->RDA_Source.CS_Buffer = line;
         src->RDA_Source.CS_Length = n;
         src->RDA_Source.CS_CurChr = 0;
-        rda = ReadArgs("DIR,HEAP/K/N,TRACE/S,TIME/K/N,STRICT/S,LOG/K,SCRIPT/K,SHOTS/K/N,TRACEAT/K/N,PROF/S,PEER/K,NETPORT/K/N,APP/K,CD/K,CUE/K,SETICON/S,DRAWERNAME/S,LAUNCHER/S,GAMENAME/S,WINDOW/S,SIZE/K", args, src);
+        rda = ReadArgs("DIR,HEAP/K/N,TRACE/S,TIME/K/N,STRICT/S,LOG/K,SCRIPT/K,SHOTS/K/N,TRACEAT/K/N,PROF/S,PEER/K,NETPORT/K/N,APP/K,CD/K,CUE/K,SETICON/S,DRAWERNAME/S,LAUNCHER/S,GAMENAME/S,WINDOW/S,SIZE/K,VRAM/S", args, src);
         if (!rda) {
             char m[200];
             Fault(IoErr(), (STRPTR)"Execintosh", (STRPTR)m, sizeof m);
@@ -489,6 +502,7 @@ int main(void)
          * lives in the RDArgs buffer, and read after it, SIZE=MAX was lost now and then - a 640x480 window.) */
         extern int WindowMode, WantW, WantH;
         WindowMode = args[19] != 0;
+        { extern int WantVram; WantVram = args[21] != 0; }   /* VRAM: the Mac screen in the card's video memory (display.c) */
         if (args[20]) {
             const char *z = (const char *)args[20];
             int w = 0, h = 0;
@@ -505,7 +519,7 @@ int main(void)
     if (OpenDevice("timer.device", UNIT_ECLOCK, (struct IORequest *)&TimeReq, 0)) return 20;
     TimerBase = TimeReq.tr_node.io_Device;
     EFreq = ReadEClock(&Start);
-    Prof[7] = ProfNow();
+    Prof[PR_START] = ProfNow();
 
     SavedLow = AllocMem(LM_END, MEMF_ANY);
     if (!SavedLow) goto out;

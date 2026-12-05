@@ -84,9 +84,9 @@ typedef struct Regs {
 #define LM_SysFontFam   0xBA6
 #define LM_SysFontSiz   0xBA8
 /* profiling (PROF option): Prof[] in EClock ticks */
-enum { PR_CMP, PR_WCP, PR_TIME, PR_TRAPS, PR_COPYBITS, PR_FILL, PR_TEXT };
+enum { PR_CMP, PR_WCP, PR_TIME, PR_TRAPS, PR_COPYBITS, PR_FILL, PR_TEXT, PR_ROWDIFF, PR_SHADOW, PR_START };
 extern int ProfOn;
-extern unsigned long long Prof[8];
+extern unsigned long long Prof[10];
 unsigned long long ProfNow(void);
 #define LM_MBarHeight   0xBAA
 #define LM_MMU32Bit     0xCB2

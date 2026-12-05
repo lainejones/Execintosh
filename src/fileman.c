@@ -225,11 +225,21 @@ static LONG DirID(const char *rel)
 /* FindFolder's Desktop Folder: a dirID of its own that leads to the program directory. With ROOTID
  * Photoshop 4.0 took the program directory for the Desktop ("Select "Desktop"") */
 #define DESKID 0x7FFF0002L
+/* Working directories: a WD refnum stands for one directory (OpenWD, and the default directory as
+ * GetVol reports it). WDBASE - dirID, so -0x4002 .. -0x40A1. The default directory is set by
+ * (H)SetVol: Civilization II sets it to its Support folder and opens INTER.DAT with vRef 0, dirID 0. */
+#define WDBASE (-0x4000)
+#define IsWD(v) ((v) <= WDBASE - ROOTID && (v) > WDBASE - MAXDIRS)
+#define WDOf(d) ((WORD)(WDBASE - (d)))
+static LONG DefDir = ROOTID;
 static LONG DirFor(WORD vref, LONG dirid)
 {
     if (dirid == DESKID) return ROOTID;
     if (vref == CDVREF && CDRoot > 0 && (dirid == 0 || dirid == ROOTID || dirid == 1)) return CDRoot;
-    return dirid ? dirid : ROOTID;
+    if (dirid) return dirid;
+    if (IsWD(vref)) return WDBASE - vref;
+    if (vref == 0) return DefDir;
+    return ROOTID;
 }
 /* an Amiga path as a DirPath entry (CDMARK + path under CDDir, or the path under AppDir) */
 static int RelOf(const char *path, char *rel, int size)   /* 0: path is outside both volumes */
@@ -494,7 +504,11 @@ static WORD OpenFork(const char *path, const char *leaf, LONG dirid, int perm, i
     if (i == MAXFCB) { *err = tmfoErr; return 0; }
     fh = Open((STRPTR)p, (perm == 1) ? MODE_OLDFILE : MODE_OLDFILE);
     if (!fh && rsrc) { *err = noErr; fh = Open((STRPTR)p, MODE_NEWFILE); }   /* empty resource fork */
-    if (!fh) { *err = fnfErr; return 0; }
+    if (!fh) {
+        static int n;
+        if (n++ < 20) Log("open %s fork \"%s\": not found (%s)\n", rsrc ? "resource" : "data", leaf, p);
+        *err = fnfErr; return 0;
+    }
     FCB[i].fh = fh;
     FCB[i].pos = 0;
     Seek(fh, 0, OFFSET_END);
@@ -524,7 +538,7 @@ static WORD OpenFork(const char *path, const char *leaf, LONG dirid, int perm, i
 #define PB_DIRID 48
 
 static void Done(Regs *r, WORD e) { WW(r->a[0] + PB_RESULT, e); RES(r, e); }
-static LONG PBDir(ULONG pb, UWORD t) { return DirFor(SW(pb + PB_VREF), (t & 0x200) ? (LONG)RL(pb + PB_DIRID) : ROOTID); }
+static LONG PBDir(ULONG pb, UWORD t) { return DirFor(SW(pb + PB_VREF), (t & 0x200) ? (LONG)RL(pb + PB_DIRID) : 0); }
 
 static void T_Open(Regs *r, UWORD t)
 {
@@ -539,6 +553,12 @@ static void T_Open(Regs *r, UWORD t)
         return;
     }
     ref = OpenFork(path, leaf, d, RB(pb + PB_PERM) & 0x0F, (t & 0xFF) == 0x0A, &e);   /* (& $0F: OpenDeny's deny bits) */
+    if (e == fnfErr) {
+        static int n;
+        ULONG np = RL(pb + PB_NAME);
+        if (n++ < 8 && np) Log("  (name at $%08lX: %02X %02X %02X %02X %02X %02X %02X %02X, dirID %ld, vRef %d)\n", np, RB(np), RB(np + 1),
+                               RB(np + 2), RB(np + 3), RB(np + 4), RB(np + 5), RB(np + 6), RB(np + 7), (t & 0x200) ? (LONG)RL(pb + PB_DIRID) : 0L, SW(pb + PB_VREF));
+    }
     WW(pb + PB_REF, ref);
     Done(r, e);
 }
@@ -687,14 +707,22 @@ static void T_GetVol(Regs *r, UWORD t)
 {
     ULONG pb = r->a[0];
     PutVolName(pb);
-    WW(pb + PB_VREF, VREF);
+    WW(pb + PB_VREF, DefDir == ROOTID ? VREF : WDOf(DefDir));   /* the default directory as a WD refnum */
     /* PBHGetVol: a WDParam block is 52 bytes - ioWDProcID 28, ioWDVRefNum 32, ioWDDirID 48. Writing
      * fields at 52/54 (as before) overwrote SimCity 2000's saved a6 and return address after its
      * 52-byte block on the stack */
-    if (t & 0x200) { WL(pb + 28, 0); WW(pb + 32, VREF); WL(pb + PB_DIRID, ROOTID); }
+    if (t & 0x200) { WL(pb + 28, 0); WW(pb + 32, VREF); WL(pb + PB_DIRID, DefDir); }
     Done(r, noErr);
 }
-static void T_SetVol(Regs *r, UWORD t) { Done(r, noErr); }
+/* PBSetVol(ioVRefNum: a volume or a WD) / PBHSetVol(ioVRefNum + ioWDDirID): the default directory */
+static void T_SetVol(Regs *r, UWORD t)
+{
+    ULONG pb = r->a[0];
+    WORD v = SW(pb + PB_VREF);
+    LONG d = DirFor(v ? v : VREF, (t & 0x200) ? (LONG)RL(pb + PB_DIRID) : 0);
+    if (d >= ROOTID && d < NumDirs) DefDir = d;
+    Done(r, noErr);
+}
 static void T_GetVInfo(Regs *r, UWORD t)
 {
     ULONG pb = r->a[0];
@@ -955,16 +983,21 @@ static void T_HFSDispatch(Regs *r, UWORD t)
         Done(r, noErr);
         return;
     }
-    case 0x01:                                          /* OpenWD: the directory id is the WD refnum */
-        WW(pb + PB_VREF, VREF);
+    case 0x01: {                                        /* OpenWD(ioVRefNum, ioWDDirID [, name]) -> WD refnum */
+        LONG d = DirFor(SW(pb + PB_VREF), RL(pb + PB_DIRID));
+        WW(pb + PB_VREF, d > ROOTID && d < NumDirs ? WDOf(d) : VREF);
         Done(r, noErr);
         break;
+    }
     case 0x02: Done(r, noErr); break;                   /* CloseWD */
-    case 0x07:                                          /* GetWDInfo */
-        WW(pb + 32, VREF); WL(pb + 48, ROOTID);
+    case 0x07: {                                        /* GetWDInfo(ioVRefNum = WD) -> volume + dirID */
+        WORD v = SW(pb + PB_VREF);
+        LONG d = IsWD(v) ? WDBASE - v : v == 0 ? DefDir : v == CDVREF && CDRoot > 0 ? CDRoot : ROOTID;
+        WW(pb + 32, DirPath[d][0] == CDMARK ? CDVREF : VREF); WL(pb + 48, d);
         PutVolName(pb);
         Done(r, noErr);
         break;
+    }
     case 0x08: {                                        /* GetFCBInfo */
         int i = FcbIndex(SW(pb + PB_REF));
         if (SW(pb + 28) != 0 || i < 0) { Done(r, rfNumErr); break; }
@@ -983,9 +1016,20 @@ static void T_HFSDispatch(Regs *r, UWORD t)
         BPTR l;
         int rsrconly = 0;
         if (SW(pb + 28) < 0) {                          /* the directory itself */
-            LONG id = DirFor(SW(pb + PB_VREF), RL(pb + PB_DIRID));
-            WB(pb + 30, 0x10); WL(pb + PB_DIRID, RL(pb + PB_DIRID) ? RL(pb + PB_DIRID) : ROOTID);
-            WL(pb + 100, 1);                             /* ioDrParID */
+            LONG id = DirFor(SW(pb + PB_VREF), RL(pb + PB_DIRID)), par = 1;
+            /* ioDrParID: the folder it is in (1 above the root). Always 1 left Civilization II's
+             * full-path builder climbing from its Support folder forever (it stops at the root) */
+            if (id > ROOTID && id < NumDirs && DirPath[id][0] && !(DirPath[id][0] == CDMARK && !DirPath[id][1])) {
+                char pr[128], *sl;
+                strcpy(pr, DirPath[id]);
+                sl = strrchr(pr, '/');
+                if (sl) *sl = 0; else pr[pr[0] == CDMARK ? 1 : 0] = 0;
+                par = pr[0] ? DirID(pr) : ROOTID;
+                if (pr[0] == CDMARK && !pr[1]) par = CDRoot > 0 ? CDRoot : ROOTID;
+                if (par < 0) par = ROOTID;
+            }
+            WB(pb + 30, 0x10); if (RL(pb + PB_DIRID) != (ULONG)DESKID) WL(pb + PB_DIRID, id);
+            WL(pb + 100, par);                           /* ioDrParID */
             if (RL(pb + PB_NAME)) {                      /* and its name, as the Mac gives it (Photoshop 4.0 titles
                                                           * its "Select ..." button from it; it said "Desktop") */
                 const char *nm = id > ROOTID && id < NumDirs ? (const char *)FilePart((STRPTR)DirPath[id]) : "";

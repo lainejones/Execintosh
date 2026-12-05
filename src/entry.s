@@ -266,6 +266,28 @@ _Call68kStack:	movem.l	d2-d7/a2-a6,-(sp)
 		movem.l	(sp)+,d2-d7/a2-a6
 		rts
 
+; void Call68kRegs(addr, regs): call 68k code with d0-d7/a0-a4/a6 from regs[0..12], regs[14]
+; (a5 = MacA5) and store them back there when it returns (register-based OS routines and patches,
+; e.g. a program's _ResourceStub patch)
+		xdef	_Call68kRegs
+_Call68kRegs:	movem.l	d2-d7/a2-a6,-(sp)
+		move.l	8+44(sp),-(sp)		; regs
+		move.l	4+48(sp),d0		; addr
+		pea	.crback(pc)
+		move.l	d0,-(sp)
+		move.l	8(sp),a6
+		movem.l	(a6),d0-d7/a0-a4
+		move.l	56(a6),a6
+		move.l	_MacA5,a5
+		rts				; into addr; its rts comes back to .crback
+.crback:	move.l	a6,-(sp)
+		move.l	4(sp),a6
+		movem.l	d0-d7/a0-a4,(a6)
+		move.l	(sp)+,56(a6)
+		addq.l	#4,sp
+		movem.l	(sp)+,d2-d7/a2-a6
+		rts
+
 ; VERTB interrupt server: ask the dispatcher to run due Time Manager tasks
 ; also counts the Mac Ticks ($16A) at 60 per second from the 50/60 Hz VBlank.
 ; If the poll is still pending from the frame before (the Mac code made no trap call since, e.g. a

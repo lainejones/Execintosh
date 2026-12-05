@@ -16,7 +16,15 @@ but expect missing pieces.
 | SimCity 2000 Special Edition | plays: building, scrolling, windows, graphs |
 | Sid Meier's Colonization | runs to the game map, with music and sound |
 | Sid Meier's Civilization (1.1) | runs to the map and the city screen |
+| Sid Meier's Civilization II (the CD's 68K build) | runs through a new game to the map and founding the first city |
 | Railroad Tycoon | runs to its game map; laying track works |
+| Lemmings (1.4.2) | plays, with music |
+| Marathon (1.2) | plays, with sound effects (no music) |
+| Marathon 2: Durandal | plays, with music and sound |
+| Marathon Infinity | plays |
+| The Ultimate DOOM | plays, with sound effects (no music) |
+| Dark Castle (3.0.2) | plays, with sound |
+| Maelstrom (1.0) | plays, with sound |
 | Ms. MacPerson | plays |
 | Microsoft Word 5.1 | typing, formatting dialogs, tables, Find/Replace, Save/Open, Print Preview |
 | Adobe Photoshop 4.0 | painting, selections, layers, filters with plug-ins, Save/Open in its own dialogs |
@@ -61,6 +69,43 @@ your games:
 The game list needs gadtools.library and asl.library (part of AmigaOS). Starting a game from it
 needs workbench.library 44 (OS 3.5 or newer); on OS 3.1 the game is started from a Shell window
 instead.
+
+## Getting the Mac files onto the Amiga
+
+A Mac file has two parts: the data fork and the resource fork, where a Mac program keeps its code,
+pictures and sounds. AmigaOS files have only one part, so the resource fork travels in a second file
+beside it: `._name` (AppleDouble). Execintosh reads `._name` (or `name.rsrc`). However the files come
+over, the `._` files must come with them; without them a program cannot start.
+
+Pick the way that fits what you have:
+
+* **An image of the Mac CD or disk** (`.iso`, `.cdr`, `.toast`, `.img`, `.hfv`, `.cue`/`.bin`,
+  DiskCopy 4.2), made from an HFS disk. Copy the image file to the Amiga and use **Add from
+  image...** (below). Nothing else is needed: MacBrowse reads the image on the Amiga. This is the
+  easiest way.
+* **A Mac game CD.** Make an image of it on any computer (on Windows with a tool that writes
+  `.iso` or `.bin`/`.cue`, on Linux with `dd` or `cdrdao`), copy the image over and use **Add from
+  image...**.
+* **An archive from the internet** (`.sit`, `.sitx`, `.sea`, `.hqx`, `.bin`, `.cpt`). Unpack it on
+  a PC with The Unarchiver's command line tool, which keeps the resource forks as `._` files:
+
+  ```
+  unar -forks hidden "Maelstrom 1.0.sit"
+  ```
+
+  (`unar` comes with The Unarchiver on macOS, and as a package on Linux and Windows.) Copy the
+  folder it makes, `._` files and all, to the Amiga (network share, CF card, USB stick) and use
+  **Add from folder...**. Some files are made of a resource fork only; for those you get just
+  `._name`, which is fine.
+* **A disk image made on Mac OS X** (HFS+, often a `.dmg`, or a `.img` whose resource fork holds a
+  compressed DiskCopy 6 image). MacBrowse cannot read HFS+. On a Mac, mount the image and copy the
+  game's folder to a FAT-formatted card or stick, or to an SMB share: macOS writes the `._` files by
+  itself. Then use **Add from folder...** on the Amiga.
+* **Files on a real Mac.** Copy them the same way, to a FAT card or stick or an SMB share, and use
+  **Add from folder...**.
+
+Copying with a tool that does not know about `._` files (a ZIP made on Windows, for example) loses
+the resource forks. When in doubt, look for the `._` files on the Amiga before adding the game.
 
 ## Adding a game
 
@@ -186,7 +231,7 @@ icon in a drawer and set the icon up with `SETICON` (below).
 ## Starting Execintosh
 
 ```
-Execintosh [DIR] [APP=name] [CD=...] [HEAP=kbytes] [CUE=file.cue] [WINDOW] [SIZE=WxH|MAX] [PEER=host[:port]] [NETPORT=n] [LOG=file] [SETICON] [DRAWERNAME] [GAMENAME] [LAUNCHER]
+Execintosh [DIR] [APP=name] [CD=...] [HEAP=kbytes] [CUE=file.cue] [WINDOW] [SIZE=WxH|MAX] [VRAM] [PEER=host[:port]] [NETPORT=n] [LOG=file] [SETICON] [DRAWERNAME] [GAMENAME] [LAUNCHER]
 ```
 
 * `DIR`: the drawer with the game. The default is the drawer Execintosh is in.
@@ -212,6 +257,11 @@ Execintosh [DIR] [APP=name] [CD=...] [HEAP=kbytes] [CUE=file.cue] [WINDOW] [SIZE
   The width is rounded down to a multiple of 32 and the height to a multiple of 8, between
   640x480 and 1280x1024. Programs that use their windows (Word, Photoshop) gain from a bigger
   screen; most games want 640x480.
+* `VRAM`: on a graphics card (Picasso96 or CyberGraphX, 8-bit chunky screen), the Mac screen is the
+  card's own video memory, so the program draws straight onto the card. This suits games that redraw
+  much of the screen every frame with long writes: Marathon runs about 30% faster with it on a ZZ9000.
+  Programs that draw in small pieces or read the screen back can get slower, because the card's
+  memory is slow to reach from the CPU. Without a graphics card, or with `WINDOW`, it is ignored.
 * `PEER` and `NETPORT`: two players over TCP/IP (Warcraft, Warcraft II).
 * `LOG`: write a log there. This is useful for a bug report.
 * `SETICON`: do not start the game; write `APP`, `CD`, `HEAP` and (when the game is not in
@@ -266,12 +316,34 @@ names and paths.
   Execute InstallGame Work:Images/MacHD.hfv Work:Games FOLDER "Warcraft" APP "Warcraft"
   ```
 
+* **Civilization II**, from its Mac CD. The CD has a 68K and a PowerPC build; Execintosh runs the
+  68K one. Make one folder with the program from "Civilization II for 68K" and the folder
+  "Civilization II Files" next to it (the `Civ2:Video` folder of movies can be left out to save
+  330 MB; the game then skips them). The game says it cannot find its CD and plays without it.
+  It needs about 10 MB of heap: `HEAP=16384` is fine.
+
+  ```
+  Execute InstallGame Work:Transfer/Civ2 Work:Games APP "Civilization II"
+  ```
+
+* **Lemmings, Dark Castle, Maelstrom, Marathon, Marathon 2, Marathon Infinity, The Ultimate
+  DOOM**: from their folders (unpacked from their archives, see "Getting the Mac files onto the
+  Amiga"), with **Add from folder...**; none of them needs its CD. On a graphics card add the
+  `VRAM` tool type for Marathon and DOOM: it makes them noticeably faster. Marathon 2 asks for its
+  serial number at the first start. DOOM's keys are in its own Preferences (by default I/K/J/L to
+  move and turn, D to fire, Space to use); Maelstrom's are in its "Configure the game controls"
+  screen. Maelstrom's status line needs the Mac's Geneva 9 (see Mac fonts); without it the labels
+  overlap.
+
 ## Known limits
 
 * No CD audio (music tracks): games that play their music from the CD are silent.
+* No QuickTime: movies are skipped, and music played through QuickTime (Marathon, DOOM) is silent.
 * No printing.
 * Without `WINDOW`, only one screen mode (640x480, 256 colours).
-* HFS+ images cannot be read.
+* HFS+ images cannot be read on the Amiga (copy the files over instead, see "Getting the Mac files
+  onto the Amiga").
+* PowerPC-only programs cannot run; only 68K code.
 * Text uses a Mac bitmap font when there is one at the asked size (the game's own, then
   `FONTS:Mac`); otherwise, and for TrueType-only fonts such as Charcoal, an Amiga font of a similar
   size. Italic, outline and shadow are not drawn in Mac fonts.

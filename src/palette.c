@@ -111,7 +111,12 @@ static void Activate(ULONG ph)
     }
 }
 
-static ULONG T_NewPalette(Regs *r, ULONG sp) { WL(sp + 10, NewPal(SW(sp + 8), RL(sp + 4), SW(sp + 2), SW(sp))); return sp + 10; }
+static ULONG T_NewPalette(Regs *r, ULONG sp)
+{
+    ULONG h = NewPal(SW(sp + 8), RL(sp + 4), SW(sp + 2), SW(sp));
+    WL(sp + 10, h);
+    return sp + 10;
+}
 static ULONG T_GetNewPalette(Regs *r, ULONG sp)
 {
     ULONG h = ResGet(0x706C7474, SW(sp), 0), nh = 0;      /* 'pltt' has the Palette layout */
@@ -122,6 +127,18 @@ static ULONG T_GetNewPalette(Regs *r, ULONG sp)
     }
     WL(sp + 2, nh);
     return sp + 2;
+}
+/* GetNewCWindow: a 'pltt' with the WIND's ID becomes the window's palette (Palette Manager rule).
+ * Civilization II's dialog windows (WIND/pltt 1000) build their textures from GetPalette(window):
+ * without it the grey marble came out in the default colours, red and green noise. */
+void PalForWindowRes(ULONG win, WORD id)
+{
+    ULONG h = ResGet(0x706C7474, id, 0), nh, n;
+    if (!win || !h || !RL(h)) return;
+    n = MMGetHandleSize(h);
+    if (!(nh = MMNewHandle(n, 0))) return;
+    memcpy((void *)RL(nh), (void *)RL(h), n);
+    SetPalOf(win, nh);
 }
 static ULONG T_DisposePalette(Regs *r, ULONG sp)
 {

@@ -367,11 +367,35 @@ MacPtr MMNewPtr(ULONG size, int clear)
     return b + HDR;
 }
 
+/* Small disposed pointers are kept out of the free list for a while (the last QUAR of them): Dark
+ * Castle copies its data file's name into an 8-byte NewPtr, disposes it, and copies the name out of
+ * it after the next call - which loaded a code segment. First fit put the 5 KB segment at exactly the
+ * freed address (it had merged with the free space after it), the name was code, and the game quit
+ * with "file not found". On the Mac small pointers sit low in the heap, away from where code goes, so
+ * the bytes stay as they were for a while. */
+#define QUAR 8
+#define QUARMAX 64
+static ULONG Quar[QUAR];
+static int QuarN;
+static void QuarRelease(ULONG b)
+{
+    int z = CurZ;
+    if (B_TAG(b) != (TAG_FREE | 0x20)) return;       /* (its zone was reused meanwhile) */
+    if (UseFor(b)) { FreeInsert(b); if (z >= 0) Use(z); }
+}
 void MMDisposePtr(MacPtr p)
 {
+    ULONG b;
     if (!ValidPtr(p) || B_TAG(p - HDR) != TAG_NONREL) { SetMemErr(memWZErr); return; }
-    MemEvent('p', p, B_SIZE(p - HDR) - HDR);
-    FreeInsert(p - HDR);
+    b = p - HDR;
+    MemEvent('p', p, B_SIZE(b) - HDR);
+    if (B_SIZE(b) - HDR <= QUARMAX) {
+        int k = QuarN++ % QUAR;
+        B_TAG(b) = TAG_FREE | 0x20;            /* not free yet, and no longer a valid pointer */
+        if (Quar[k]) QuarRelease(Quar[k]);
+        Quar[k] = b;
+    } else
+        FreeInsert(b);
     SetMemErr(noErr);
 }
 

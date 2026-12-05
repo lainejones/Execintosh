@@ -20,6 +20,7 @@
 #define BOOLRES(a, v) WW(a, (v) ? 0x0100 : 0)
 
 ULONG QDThePort(void);
+void QDSetThePort(ULONG p);
 void QDInitCPort(ULONG p);
 ULONG QDNewRgn(void);
 void QDRgnSet(ULONG h, WORD t, WORD l, WORD b, WORD r);
@@ -169,19 +170,31 @@ static ULONG MakeWindow(ULONG storage, ULONG bounds, const UBYTE *title, int vis
     return w;
 }
 
+/* NewWindow and GetNewWindow leave the current port as it was, as on the Mac (the real Mac's trace:
+ * Dark Castle's GetPort after making its 1x1 placeholder window still gives the game window; with the
+ * new window current, its blitters drew the playfield at the top left of the screen) */
 static ULONG T_NewWindow(Regs *r, ULONG sp)
 {
+    ULONG save = QDThePort();
     WL(sp + 26, MakeWindow(RL(sp + 22), RL(sp + 18), (UBYTE *)RL(sp + 14), RB(sp + 12), SW(sp + 10),
                            RL(sp + 6), RB(sp + 4), RL(sp), 156));
+    if (save) QDSetThePort(save);
     return sp + 26;
 }
 static ULONG T_GetNewWindow(Regs *r, ULONG sp)
 {
-    ULONG h = ResGet(0x57494E44, SW(sp + 8), 0), d, w = 0;    /* 'WIND' */
+    ULONG h = ResGet(0x57494E44, SW(sp + 8), 0), d, w = 0, save = QDThePort();    /* 'WIND' */
     if (h && (d = RL(h)))
         w = MakeWindow(RL(sp + 4), d, (UBYTE *)(d + 18), RB(d + 10), SW(d + 8), RL(sp), RB(d + 12), RL(d + 14), 156);
     else Log("GetNewWindow(%d): no WIND\n", SW(sp + 8));
     if (w) WinColorRes(w, SW(sp + 8));                  /* its 'wctb', if there is one */
+    if (w) {                                            /* GetNewCWindow: and its 'pltt' */
+        extern void CurTrapInfo(UWORD *trap, ULONG *pc); extern void PalForWindowRes(ULONG, WORD);
+        UWORD tr; ULONG pc;
+        CurTrapInfo(&tr, &pc);
+        if ((tr & 0xF3FF) == 0xA246) PalForWindowRes(w, SW(sp + 8));
+    }
+    if (save) QDSetThePort(save);
     WL(sp + 10, w);
     return sp + 10;
 }
@@ -457,7 +470,9 @@ static void Shown(ULONG w)
         QDEraseRect(SW(w + 16), SW(w + 18), SW(w + 20), SW(w + 22));
         QDSetThePort(save);
     }
-    if (!DLGWIN(w)) { if (!was) RecalcVis(); DrawFrame(w); DrawGrowBox(w); if (!was) EraseContentColour(w, -32767, -32767, 32767, 32767); }
+    /* the visRgns also for a window made visible by NewWindow (was set): MakeWindow gave it its whole
+     * port rectangle, menu bar included. Lemmings' 640x480 window at (0,0) painted the bar black */
+    if (!DLGWIN(w)) { RecalcVis(); DrawFrame(w); DrawGrowBox(w); if (!was) EraseContentColour(w, -32767, -32767, 32767, 32767); }
 }
 /* a window (not a dialog: those restore what was under them) went away: its area is erased to the
  * desktop and the windows behind it get update events, as PaintBehind does on the Mac. Before this,
@@ -733,6 +748,11 @@ static void UpdAll(ULONG w)
 {
     WORD dv, dh;
     if (!w || !RL(w + W_UPD)) return;
+    /* a shown window whose WDEF made no content region has nothing to update (see CalcRgns) */
+    if (RB(w + W_VIS) && FrameKind(w) == FR_WDEF && RL(w + W_CONT) && RL(RL(w + W_CONT))) {
+        ULONG cr = RL(RL(w + W_CONT));
+        if (SW(cr + 6) <= SW(cr + 2) || SW(cr + 8) <= SW(cr + 4)) { QDRgnSet(RL(w + W_UPD), 0, 0, 0, 0); return; }
+    }
     LocalOrigin(w, &dv, &dh);
     QDRgnSet(RL(w + W_UPD), SW(w + 16) + dv, SW(w + 18) + dh, SW(w + 20) + dv, SW(w + 22) + dh);
 }
@@ -1335,8 +1355,10 @@ static void CalcRgns(ULONG w)
         CallWDEF(w, 2, 0);                                  /* wCalcRgns */
         cr = RL(RL(w + W_CONT));
         if (SW(cr + 6) > SW(cr + 2) && SW(cr + 8) > SW(cr + 4)) return;
-        Log("WDEF wCalcRgns left an empty contRgn: plain regions\n");
-        QDRgnSet(RL(w + W_CONT), a, b, c, d); QDRgnSet(RL(w + W_STRUC), a, b, c, d);
+        /* an empty contRgn stays empty, as on the Mac: Dark Castle's 1x1 placeholder window (WDEF 129
+         * computes nothing) then gets no update events. With plain regions filled in, its update never
+         * cleared and GetNextEvent returned it forever, so the Great Hall's update never came */
+        Log("WDEF wCalcRgns left an empty contRgn\n");
         return;
     }
     FrameInsets(w, &t, &l, &bo, &r);
@@ -4270,9 +4292,9 @@ static ULONG T_ShowControl(Regs *r, ULONG sp)
 }
 /* HideControl erases the control with the window's background and adds its rect to the update
  * region, as on the Mac: a hidden scroll bar must not stay on screen as a dead picture */
-static ULONG T_HideControl(Regs *r, ULONG sp)
+static void HideCtl(ULONG h)
 {
-    ULONG h = RL(sp), a = CtlField(h, C_VIS);
+    ULONG a = CtlField(h, C_VIS);
     if (a && RB(a)) {
         ULONG c = RL(h), w = RL(c + C_OWNER), save = QDThePort();
         WB(a, 0);
@@ -4284,8 +4306,8 @@ static ULONG T_HideControl(Regs *r, ULONG sp)
             QDSetPort(save);
         }
     }
-    return sp + 4;
 }
+static ULONG T_HideControl(Regs *r, ULONG sp) { HideCtl(RL(sp)); return sp + 4; }
 static ULONG T_Draw1Control(Regs *r, ULONG sp) { DrawCtl(RL(sp)); return sp + 4; }
 static void DrawAll(ULONG win)
 {
@@ -4328,7 +4350,9 @@ static void DisposeCtl(ULONG h)
     ClearVariant(h);
     MMDisposeHandle(h);
 }
-static ULONG T_DisposeControl(Regs *r, ULONG sp) { DisposeCtl(RL(sp)); return sp + 4; }
+/* DisposeControl takes a visible control off the screen first, like HideControl: erase plus
+ * update region. Dark Castle's Great Hall starts from the update event this causes. */
+static ULONG T_DisposeControl(Regs *r, ULONG sp) { HideCtl(RL(sp)); DisposeCtl(RL(sp)); return sp + 4; }
 static ULONG T_GetControlReference(Regs *r, ULONG sp) { ULONG a = CtlField(RL(sp), 36); WL(sp + 4, a ? RL(a) : 0); return sp + 4; }
 static ULONG T_SetControlReference(Regs *r, ULONG sp) { ULONG a = CtlField(RL(sp + 4), 36); if (a) WL(a, RL(sp)); return sp + 8; }
 static ULONG T_SetControlTitle(Regs *r, ULONG sp)
@@ -4983,12 +5007,17 @@ void WinDump(void)
 {
     ULONG w;
     int n = 0;
+    {
+        ULONG g = RL(LM_GrayRgn);
+        if (g && RL(g)) Log("  GrayRgn (%d,%d)-(%d,%d) size %d, MBarHeight %d\n", SW(RL(g) + 4), SW(RL(g) + 2),
+                            SW(RL(g) + 8), SW(RL(g) + 6), RW(RL(g)), SW(LM_MBarHeight));
+    }
     for (w = RL(LM_WindowList); w && n < 12; w = RL(w + W_NEXT), n++) {
         ULONG vr = RL(w + 24), cr = RL(w + 28), pm = RL(w + 2) ? RL(RL(w + 2)) : 0;
-        Log("  win $%08lX kind %d vis %d rect (%d,%d)-(%d,%d) origin %d,%d vis (%d,%d)-(%d,%d) clip (%d,%d)-(%d,%d)\n",
+        Log("  win $%08lX kind %d vis %d rect (%d,%d)-(%d,%d) origin %d,%d visRgn $%08lX (%d,%d)-(%d,%d) clip (%d,%d)-(%d,%d)\n",
             w, SW(w + W_KIND), RB(w + W_VIS) != 0,
             SW(w + 18), SW(w + 16), SW(w + 22), SW(w + 20),
-            pm ? -SW(pm + 8) : 0, pm ? -SW(pm + 6) : 0,
+            pm ? -SW(pm + 8) : 0, pm ? -SW(pm + 6) : 0, vr,
             vr && RL(vr) ? SW(RL(vr) + 4) : -1, vr && RL(vr) ? SW(RL(vr) + 2) : -1, vr && RL(vr) ? SW(RL(vr) + 8) : -1, vr && RL(vr) ? SW(RL(vr) + 6) : -1,
             cr && RL(cr) ? SW(RL(cr) + 4) : -1, cr && RL(cr) ? SW(RL(cr) + 2) : -1, cr && RL(cr) ? SW(RL(cr) + 8) : -1, cr && RL(cr) ? SW(RL(cr) + 6) : -1);
     }

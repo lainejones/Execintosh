@@ -87,6 +87,23 @@ void DisplayRefresh(int force);
 #define MAXVBL 16
 static ULONG VBL[MAXVBL];
 static ULONG VBLTicks;
+/* the tasks also form the Mac's VBL queue (VBLQueue: QHdr at $160, qHead $162, qTail $166), linked by
+ * qLink: Lemmings walks it after VInstall to find its task ("Could not locate the vbl just installed in
+ * the sys queue!") */
+#define LM_VBLQueue 0x160
+static void VBLLink(void)
+{
+    ULONG prev = 0;
+    int i;
+    WW(LM_VBLQueue, 0); WL(LM_VBLQueue + 2, 0); WL(LM_VBLQueue + 6, 0);
+    for (i = 0; i < MAXVBL; i++) {
+        if (!VBL[i]) continue;
+        WL(VBL[i], 0);
+        if (prev) WL(prev, VBL[i]); else WL(LM_VBLQueue + 2, VBL[i]);
+        WL(LM_VBLQueue + 6, VBL[i]);
+        prev = VBL[i];
+    }
+}
 static void T_VInstall(Regs *r, UWORD trap)
 {
     ULONG t = r->a[0];
@@ -94,6 +111,7 @@ static void T_VInstall(Regs *r, UWORD trap)
     for (i = 0; i < MAXVBL; i++) { if (VBL[i] == t) fr = i; else if (!VBL[i] && fr < 0) fr = i; }
     if (fr < 0) { r->d[0] = (ULONG)-2; return; }        /* qErr: queue full */
     VBL[fr] = t;
+    VBLLink();
     if (!VBLTicks) VBLTicks = RL(LM_Ticks);
     { static int n; if (n++ < 8) Log("%s: task $%08lX, routine $%08lX, count %d\n", (trap & 0xFF) == 0x6F ? "SlotVInstall" : "VInstall", t, RL(t + 6), RW(t + 10)); }
     r->d[0] = 0;
@@ -102,7 +120,7 @@ static void T_VRemove(Regs *r, UWORD trap)
 {
     ULONG t = r->a[0];
     int i;
-    for (i = 0; i < MAXVBL; i++) if (VBL[i] == t) { VBL[i] = 0; r->d[0] = 0; return; }
+    for (i = 0; i < MAXVBL; i++) if (VBL[i] == t) { VBL[i] = 0; VBLLink(); r->d[0] = 0; return; }
     r->d[0] = (ULONG)-1;                                /* qErr: not in the queue */
 }
 static void VBLRun(void)
@@ -112,7 +130,8 @@ static void VBLRun(void)
     if (n <= 0) return;
     if (n > 4) n = 4;                                   /* far behind: no flood of catch-up runs */
     VBLTicks = now;
-    for (k = 0; k < n; k++)
+    for (k = 0; k < n; k++) {
+        extern void SoundHWTick(void);
         for (i = 0; i < MAXVBL; i++) {
             ULONG t = VBL[i];
             WORD c;
@@ -122,6 +141,8 @@ static void VBLRun(void)
             WW(t + 10, --c);
             if (!c) Call68k(RL(t + 6), t, 0, 0);
         }
+        SoundHWTick();                                  /* what a VBL task put in the Mac sound buffer */
+    }
 }
 
 void TimeRun(void)

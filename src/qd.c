@@ -25,6 +25,7 @@ static ULONG CurGD;
 static ULONG QDGlobals;             /* address of thePort in the A5 world */
 ULONG CTSeed = 100;
 static int ITabDirty = 1;               /* the device inverse table needs building (ITabCheck) */
+static int ITLo = 256, ITHi = -1, ITFull = 1;   /* device entries changed since it was built; or all of it */
 int ClutLo = 0, ClutHi = 255;        /* device colours changed since the display last loaded them (display.c) */
 static int MapFlush;                /* DisposeGWorld: forget the CopyBits colour-map cache */
 
@@ -956,9 +957,24 @@ static ULONG NewPixMapH(void)
     return h;
 }
 
+static void InitColorPortRest(ULONG p, int t, int l, int b, int rt);
+static int IsOwnGD(ULONG h);
+static ULONG NewPixMapOwnCT(void);
 static void InitColorPort(ULONG p)
 {
     ULONG pmh = RL(p + 2), pm;
+    if (!pmh && IsOwnGD(CurGD) && RL(RL(CurGD) + 22)) {
+        /* a new port on the program's own device (NewGDevice): the port uses the device's PixMap
+         * itself, and its rectangle is the PixMap's bounds. Shared, not copied: Marathon resizes its
+         * off-screen world by changing only gdPMap's bounds and rowBytes (and shrinking the pixel
+         * buffer), and its renderer reads the port's PixMap - with a copy that kept the old 448-byte
+         * rows, the 3D view was drawn far past the 224-wide buffer, over Marathon's own code */
+        pmh = RL(DEREF(CurGD) + 22);
+        WL(p + 2, pmh);
+        pm = RL(pmh);
+        InitColorPortRest(p, SW(pm + 6), SW(pm + 8), SW(pm + 10), SW(pm + 12));
+        return;
+    }
     if (!pmh) { pmh = NewPixMapH(); WL(p + 2, pmh); }
     pm = RL(pmh);
     memcpy((void *)pm, (void *)DEREF(RL(DEREF(MainGD) + 22)), 50);
@@ -969,13 +985,19 @@ static void InitColorPort(ULONG p)
         if (n++ < 4) Log("OpenCPort: screen device PixMap bounds were moved to (%d,%d); new port starts at (0,0)\n", -SW(pm + 8), -SW(pm + 6));
     }
     WW(pm + 6, 0); WW(pm + 8, 0); WW(pm + 10, SCRH); WW(pm + 12, SCRW);
+    InitColorPortRest(p, 0, 0, SCRH, SCRW);
+}
+
+/* the rest of a colour port, PixMap set: port rectangle and visRgn (t,l,b,r), pens, patterns, colours */
+static void InitColorPortRest(ULONG p, int t, int l, int b, int rt)
+{
     WW(p, 0);
     WW(p + 6, 0xC000);
     WL(p + 8, MMNewHandle(16, 1));          /* grafVars */
     WW(p + 12, 0); WW(p + 14, 0);
-    WW(p + 16, 0); WW(p + 18, 0); WW(p + 20, SCRH); WW(p + 22, SCRW);
+    WW(p + 16, t); WW(p + 18, l); WW(p + 20, b); WW(p + 22, rt);
     if (!RL(p + 24)) WL(p + 24, NewRgnH());
-    RgnSet(RL(p + 24), 0, 0, SCRH, SCRW);
+    RgnSet(RL(p + 24), t, l, b, rt);
     if (!RL(p + 28)) WL(p + 28, NewRgnH());
     RgnSet(RL(p + 28), -32767, -32767, 32767, 32767);
     WL(p + 32, NewPixPatOld(PatWhite));
@@ -1021,7 +1043,11 @@ static void MakeDevice(void)
 {
     ULONG gd, pm, ct;
     if (MainGD) return;
-    Screen = AllocMem(SCRW * SCRH, MEMF_ANY | MEMF_CLEAR);
+    {   /* VRAM (display.c): the card's video memory is the screen buffer */
+        extern UBYTE *DisplayVram(void);
+        Screen = DisplayVram();
+        if (!Screen) Screen = AllocMem(SCRW * SCRH, MEMF_ANY | MEMF_CLEAR);
+    }
     MainCT = MMNewHandle(8 + 256 * 8, 1);
     MainPM = NewPixMapH();
     MainGD = MMNewHandle(62, 1);
@@ -1472,6 +1498,31 @@ static ULONG T_CharWidth(Regs *r, ULONG sp) { UBYTE c = RB(sp + 1); WidthTab(); 
 static ULONG T_StringWidth(Regs *r, ULONG sp) { UBYTE *s = (UBYTE *)RL(sp); WidthTab(); WW(sp + 4, TextWidthOf(s + 1, s[0])); return sp + 4; }
 static ULONG T_TextWidth(Regs *r, ULONG sp) { WidthTab(); WW(sp + 8, TextWidthOf((UBYTE *)RL(sp + 4) + SW(sp + 2), SW(sp))); return sp + 8; }
 static ULONG T_GetFontInfo(Regs *r, ULONG sp) { WidthTab(); TextFontInfo(RL(sp)); return sp + 4; }
+/* FMSwapFont(inRec: FMInput): FMOutPtr. FMInput: family 0, size 2, face 4. FMOutput: errNum 0, fontHandle 2,
+ * bold/italic/ul/shadow pixels 6-11, extra 12, ascent 13, descent 14, widMax 15, leading 16, curStyle 17,
+ * numer 18, denom 22. Civilization II lays out its dialogs by ascent+descent+leading from it; the NIL of
+ * the old auto-stub made it read address 0 and size a 4-line note 1100 pixels tall. */
+static ULONG T_FMSwapFont(Regs *r, ULONG sp)
+{
+    static ULONG out;
+    ULONG in = RL(sp), port = ThePort(), fi[2];
+    UWORD fam, size;
+    UBYTE face;
+    if (!out) out = MMNewPtr(26, 1);
+    if (!out || !port) { WL(sp + 4, out); return sp + 4; }
+    fam = SW(port + 68); face = RB(port + 70); size = SW(port + 74);
+    WW(port + 68, RW(in)); WB(port + 70, RB(in + 4)); WW(port + 74, RW(in + 2));
+    WidthTab();
+    TextFontInfo((ULONG)fi);
+    WW(port + 68, fam); WB(port + 70, face); WW(port + 74, size);
+    memset((void *)out, 0, 26);
+    WB(out + 6, (RB(in + 4) & 1) ? 1 : 0);              /* boldPixels */
+    WB(out + 13, RW((ULONG)fi)); WB(out + 14, RW((ULONG)fi + 2)); WB(out + 15, RW((ULONG)fi + 4)); WB(out + 16, RW((ULONG)fi + 6));
+    WB(out + 17, RB(in + 4));
+    WL(out + 18, 0x00010001); WL(out + 22, 0x00010001);
+    WL(sp + 4, out);
+    return sp + 4;
+}
 /* FontMetrics(VAR FMetricRec): ascent, descent, leading, widMax as Fixed, then a width table handle
  * (256 Fixed character widths first). Photoshop 4's Type Tool measures text with it */
 static ULONG T_FontMetrics(Regs *r, ULONG sp)
@@ -2073,6 +2124,7 @@ void QDSetClut(int start, int n, const UWORD *rgb)
     if (n > 0) { if (start < ClutLo) ClutLo = start; if (start + n - 1 > ClutHi) ClutHi = start + n - 1 > 255 ? 255 : start + n - 1; }
     WL(ct, ++CTSeed);
     ITabDirty = 1;
+    if (n > 0) { if (start < ITLo) ITLo = start; if (start + n - 1 > ITHi) ITHi = start + n - 1; }
 }
 /* palette animation (AnimateEntry/AnimatePalette): the colours change on the screen, but the device
  * table keeps its ctSeed, as on the Mac. Otherwise every CopyBits from a GWorld made with the old seed
@@ -2089,7 +2141,7 @@ void QDAnimClut(int start, int n, const UWORD *rgb)
 /* a palette was activated: its pmAnimated entries are the animated ones from now on */
 void QDSetAnimated(int i, int on)
 {
-    if (i > 0 && i < 255 && ClutAnimated[i] != (on != 0)) { ClutAnimated[i] = on != 0; MapFlush = 1; CtAnimGen++; }
+    if (i > 0 && i < 255 && ClutAnimated[i] != (on != 0)) { ClutAnimated[i] = on != 0; MapFlush = 1; CtAnimGen++; ITFull = ITabDirty = 1; }
 }
 void QDGetClut(int i, UWORD *rgb)
 {
@@ -2115,21 +2167,103 @@ static ULONG T_SetEntries(Regs *r, ULONG sp)
  * nearest colour of the device table. Photoshop 4 converts colours with it itself (a table of zeros
  * made its layer thumbnails dotted grey instead of white). Rebuilt when the device colours changed,
  * the next time a program asks for the device. */
+/* The whole table at once: the colours are read once, and each component's weighted squared
+ * difference to the 16 levels is a table, so a cell costs three lookups per entry instead of a CtIdx
+ * call (256 entries read through the Mac memory macros, three multiplies each) - Dark Castle's fades
+ * rebuilt it every step and took minutes on the 68030. Same answers as CtIdx for the device table
+ * (weights 3/4/2 on 8-bit values, animated entries skipped, the lowest index on a tie, the white and
+ * black rules for the first and last cell); another table goes through CtIdx. */
 static void ITabBuild(ULONG ith, ULONG ct)
 {
+    static ULONG dr[16][256], dg[16][256], db[16][256];
+    static UBYTE use[256];
     ULONG t;
-    int i;
+    int i, n, e, lv;
     if (!ith || MMSetHandleSize(ith, 6 + 4096) || !(t = RL(ith))) return;
     WL(t, RL(ct)); WW(t + 4, 4);
-    for (i = 0; i < 4096; i++)
-        WB(t + 6 + i, CtIdx(ct, ((i >> 8) & 15) * 0x1111, ((i >> 4) & 15) * 0x1111, (i & 15) * 0x1111));
+    if (ct != DevCT()) {
+        for (i = 0; i < 4096; i++)
+            WB(t + 6 + i, CtIdx(ct, ((i >> 8) & 15) * 0x1111, ((i >> 4) & 15) * 0x1111, (i & 15) * 0x1111));
+        return;
+    }
+    n = RW(ct + 6) + 1;
+    if (n > 256) n = 256;
+    for (e = 0; e < n; e++) {
+        ULONG p = ct + 8 + e * 8;
+        LONG r = RW(p + 2) >> 8, g = RW(p + 4) >> 8, b = RW(p + 6) >> 8;
+        use[e] = !ClutAnimated[e];
+        for (lv = 0; lv < 16; lv++) {
+            LONG x = lv * 0x11;
+            dr[lv][e] = (ULONG)((r - x) * (r - x) * 3);
+            dg[lv][e] = (ULONG)((g - x) * (g - x) * 4);
+            db[lv][e] = (ULONG)((b - x) * (b - x) * 2);
+        }
+    }
+    for (i = 0; i < 4096; i++) {
+        const ULONG *pr = dr[(i >> 8) & 15], *pg = dg[(i >> 4) & 15], *pb = db[i & 15];
+        ULONG bd = 0xFFFFFFFF;
+        int best = 0;
+        if (i == 0 || i == 4095) {              /* CtIdx's black and white rules */
+            WB(t + 6 + i, CtIdx(ct, ((i >> 8) & 15) * 0x1111, ((i >> 4) & 15) * 0x1111, (i & 15) * 0x1111));
+            continue;
+        }
+        for (e = 0; e < n; e++) {
+            ULONG d;
+            if (!use[e]) continue;
+            d = pr[e] + pg[e] + pb[e];
+            if (d < bd) { bd = d; best = e; if (!d) break; }
+        }
+        WB(t + 6 + i, best);
+    }
+}
+/* Only a few entries changed (palette animation through SetEntryColor: Dark Castle changes some every
+ * frame, and each full rebuild - 4096 cells times 256 entries - took seconds on a 68030: its Great
+ * Hall stood still): each cell keeps its entry unless a changed one is now nearer, and a cell whose
+ * own entry changed is worked out again. Same answers as CtIdx (weights, skipped animated entries,
+ * the lowest index on a tie); entries 0 and 255 (its white and black rules) mean a full rebuild. */
+static void ITabUpdate(ULONG t, ULONG ct, int lo, int hi)
+{
+    int i, k;
+    LONG er[16], eg[16], eb[16];
+    int ok[16];
+    for (k = lo; k <= hi; k++) {
+        ULONG e = ct + 8 + k * 8;
+        er[k - lo] = RW(e + 2) >> 8; eg[k - lo] = RW(e + 4) >> 8; eb[k - lo] = RW(e + 6) >> 8;
+        ok[k - lo] = !ClutAnimated[k];
+    }
+    for (i = 1; i < 4095; i++) {
+        LONG r = ((i >> 8) & 15) * 0x11, g = ((i >> 4) & 15) * 0x11, b = (i & 15) * 0x11, bd, d, dr, dg, db;
+        int best = RB(t + 6 + i);
+        ULONG e;
+        if (best >= lo && best <= hi) {         /* its own colour changed: work it out again */
+            WB(t + 6 + i, CtIdx(ct, (UWORD)(r * 0x101), (UWORD)(g * 0x101), (UWORD)(b * 0x101)));
+            continue;
+        }
+        e = ct + 8 + best * 8;
+        dr = (RW(e + 2) >> 8) - r; dg = (RW(e + 4) >> 8) - g; db = (RW(e + 6) >> 8) - b;
+        bd = dr * dr * 3 + dg * dg * 4 + db * db * 2;
+        for (k = lo; k <= hi; k++) {
+            if (!ok[k - lo]) continue;
+            dr = er[k - lo] - r; dg = eg[k - lo] - g; db = eb[k - lo] - b;
+            d = dr * dr * 3 + dg * dg * 4 + db * db * 2;
+            if (d < bd || (d == bd && k < best)) { bd = d; best = k; }
+        }
+        WB(t + 6 + i, best);
+    }
 }
 static void ITabCheck(void)
 {
-    ULONG gd;
+    ULONG gd, ith, t;
     if (!ITabDirty || !MainGD || !(gd = RL(MainGD))) return;
     ITabDirty = 0;
-    ITabBuild(RL(gd + 6), DevCT());
+    ith = RL(gd + 6);
+    if (!ITFull && ITHi >= ITLo && ITHi - ITLo < 16 && ITLo > 0 && ITHi < 255 && ith && (t = RL(ith))
+        && MMGetHandleSize(ith) >= 6 + 4096)
+        ITabUpdate(t, DevCT(), ITLo, ITHi);
+    else
+        ITabBuild(ith, DevCT());
+    if (ith && (t = RL(ith))) WL(t, RL(DevCT()));      /* (the table's seed: the colours it was made for) */
+    ITFull = 0; ITLo = 256; ITHi = -1;
 }
 static ULONG T_GetMainDevice(Regs *r, ULONG sp) { ITabCheck(); WL(sp, MainGD); return sp; }
 static ULONG T_GetDeviceList(Regs *r, ULONG sp) { ITabCheck(); WL(sp, MainGD); return sp; }
@@ -2164,6 +2298,57 @@ static ULONG T_MakeITable(Regs *r, ULONG sp)
     return sp + 10;
 }
 static ULONG T_GetGrayRgnHandle(Regs *r, ULONG sp) { WL(sp, RL(LM_GrayRgn)); return sp; }
+
+/* NewGDevice(refNum, mode): an off-screen device of the program's own, with a PixMap (and colour
+ * table) and an inverse table of its own. Marathon builds its 3D view's off-screen world this way
+ * (on a Mac whose trap table has no $AB03): it fills in the device and its PixMap, SetGDevice, then
+ * OpenCPort, whose port takes the device's PixMap (InitColorPort). Mode -1: left for the program to
+ * fill in; any other mode gives an 8-bit device like the screen, with an empty rectangle. */
+#define MAXOWNGD 8
+static ULONG OwnGD[MAXOWNGD];
+static int IsOwnGD(ULONG h) { int i; for (i = 0; h && i < MAXOWNGD; i++) if (OwnGD[i] == h) return 1; return 0; }
+static ULONG T_NewGDevice(Regs *r, ULONG sp)
+{
+    WORD ref = SW(sp + 4);
+    LONG mode = (LONG)RL(sp);
+    ULONG h = MMNewHandle(62, 1), gd;
+    int i;
+    if (h) {
+        gd = RL(h);
+        WW(gd + 0, ref);
+        WL(gd + 6, MMNewHandle(6 + 4096, 1));       /* gdITable */
+        WW(gd + 10, 4);                              /* gdResPref */
+        WL(gd + 22, NewPixMapOwnCT());               /* gdPMap */
+        if (!RL(gd + 6) || !RL(gd + 22)) { Log("NewGDevice: no memory\n"); h = 0; }
+        else {
+            if (mode != -1) { WW(gd + 20, 0x0001); WL(gd + 42, 0x80); }   /* colour, 8 bpp */
+            for (i = 0; i < MAXOWNGD && OwnGD[i]; i++) ;
+            if (i < MAXOWNGD) OwnGD[i] = h;
+            else Log("NewGDevice: more than %d devices; ports opened on the extra ones copy the screen\n", MAXOWNGD);
+        }
+    }
+    Log("NewGDevice(refNum %d, mode %ld) -> $%08lX\n", ref, mode, h);
+    WL(sp + 6, h);
+    return sp + 6;
+}
+static ULONG T_DisposeGDevice(Regs *r, ULONG sp)
+{
+    ULONG h = RL(sp), gd;
+    int i;
+    if (h && h != MainGD && IsOwnGD(h)) {
+        for (i = 0; i < MAXOWNGD; i++) if (OwnGD[i] == h) OwnGD[i] = 0;
+        if (CurGD == h) { CurGD = MainGD; WL(LM_TheGDevice, CurGD); }
+        gd = RL(h);
+        if (RL(gd + 6)) MMDisposeHandle(RL(gd + 6));
+        if (RL(gd + 22)) {
+            ULONG ct = RL(RL(RL(gd + 22)) + 42);
+            if (ct && ct != MainCT) MMDisposeHandle(ct);
+            MMDisposeHandle(RL(gd + 22));
+        }
+        MMDisposeHandle(h);
+    }
+    return sp + 4;
+}
 
 /* pixel patterns, pixmaps */
 /* NewPixMap's PixMap has a colour table of its own (a copy of the screen's), as on the Mac: a program
@@ -2571,7 +2756,7 @@ void QDDumpScreen(const char *path)
 
 void QDCleanup(void)
 {
-    if (Screen) FreeMem(Screen, SCRW * SCRH);
+    { extern UBYTE *DisplayVram(void); if (Screen && Screen != DisplayVram()) FreeMem(Screen, SCRW * SCRH); }
     Screen = 0;
 }
 
@@ -2628,6 +2813,7 @@ void QDInstallTraps(void)
     SetTB(0xA88C, T_StringWidth);
     SetTB(0xA886, T_TextWidth);
     SetTB(0xA88B, T_GetFontInfo);
+    SetTB(0xA901, T_FMSwapFont);
     SetTB(0xA835, T_FontMetrics);
     SetTB(0xA8A1, T_FrameRect);
     SetTB(0xA8A2, T_PaintRect);
@@ -2709,6 +2895,8 @@ void QDInstallTraps(void)
     SetTB(0xAA2C, T_TestDeviceAttribute);
     SetTB(0xAA2D, T_SetDeviceAttribute);
     SetTB(0xAA39, T_MakeITable);
+    SetTB(0xAA2F, T_NewGDevice);
+    SetTB(0xAA30, T_DisposeGDevice);
     SetTB(0xAA07, T_NewPixPat);
     SetTB(0xAA08, T_DisposePixPat);
     SetTB(0xAA0C, T_GetPixPat);

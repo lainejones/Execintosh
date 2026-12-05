@@ -186,10 +186,54 @@ static void T_MemoryDispatch(Regs *r, UWORD t)
     if (!said++) Log("MemoryDispatch selector %ld: no virtual memory, noErr\n", r->d[0] & 0xFFFF);
     RES(r, noErr);
 }
+/* selectors the program added with NewGestalt/ReplaceGestalt: Gestalt calls its function,
+ * FUNCTION f(selector: OSType; VAR response: LONGINT): OSErr. Lemmings 1.4.2 adds 'ADRC' at start
+ * and quits with a beep if Gestalt then does not know it. */
+#define MAXGPROC 16
+static struct { ULONG sel, proc; } GProc[MAXGPROC];
+static int NGProc;
+static int GProcFind(ULONG sel)
+{
+    int i;
+    for (i = 0; i < NGProc; i++) if (GProc[i].sel == sel) return i;
+    return -1;
+}
 static void T_Gestalt(Regs *r, UWORD t)
 {
+    extern ULONG Call68kStack(ULONG addr, ULONG args, ULONG nbytes);
     ULONG sel = r->d[0], v = 0;
-    int ok = 1;
+    int ok = 1, k = GProcFind(sel);
+    switch (t & 0x0E00) {
+    case 0x0200:                                             /* NewGestalt(sel, proc in A0) */
+    case 0x0400:                                             /* ReplaceGestalt(sel, proc in A0): old one in A0 */
+        if ((t & 0x0E00) == 0x0200 && k >= 0) { RES(r, -5552); return; }   /* gestaltDupSelectorErr */
+        if (k < 0) {
+            if (NGProc == MAXGPROC) { RES(r, -108); return; }
+            k = NGProc++; GProc[k].sel = sel; GProc[k].proc = 0;
+        }
+        v = GProc[k].proc; GProc[k].proc = r->a[0];
+        Log("%sGestalt '%c%c%c%c' -> function $%lX\n", (t & 0x0E00) == 0x0200 ? "New" : "Replace",
+            (int)(sel >> 24), (int)(sel >> 16 & 255), (int)(sel >> 8 & 255), (int)(sel & 255), r->a[0]);
+        r->a[0] = v;
+        RES(r, noErr);
+        return;
+    case 0x0600:                                             /* GetGestaltProcPtr */
+        if (k < 0) { RES(r, -5551); return; }
+        r->a[0] = GProc[k].proc; RES(r, noErr); return;
+    }
+    if (k >= 0 && GProc[k].proc) {
+        static ULONG resp;
+        ULONG a[3];
+        LONG res;
+        resp = 0;
+        a[0] = (ULONG)&resp; a[1] = sel; a[2] = 0;           /* response, selector, room for the OSErr */
+        res = (LONG)Call68kStack(GProc[k].proc, (ULONG)a, 10) >> 16;
+        Log("Gestalt '%c%c%c%c' -> program's function: %ld, $%lX\n", (int)(sel >> 24), (int)(sel >> 16 & 255),
+            (int)(sel >> 8 & 255), (int)(sel & 255), res, resp);
+        r->a[0] = resp;
+        RES(r, (WORD)res);
+        return;
+    }
     switch (sel) {
     case OST('v','e','r','s'): v = 2; break;
     case OST('e','v','n','t'): v = 1; break;                 /* AppleEvents present */
@@ -237,6 +281,23 @@ static void T_Gestalt(Regs *r, UWORD t)
     RES(r, ok ? noErr : -5551);
 }
 
+/* Notification Manager: NMInstall(A0 = NMRec) / NMRemove. Nothing is shown on screen; the message
+ * (nmStr at +24) goes to the log. The response procedure (nmResp at +28) is not called: on a Mac
+ * that waits for the user to acknowledge an alert. Lemmings 1.4.2's AutoDoubler stub posts one. */
+static void T_NMInstall(Regs *r, UWORD t)
+{
+    ULONG nm = r->a[0];
+    if ((t & 0xFF) == 0x5E) {
+        ULONG s = RL(nm + 24);
+        char buf[256];
+        int n = 0;
+        if (s) { n = RB(s); memcpy(buf, (void *)(s + 1), n); }
+        buf[n] = 0;
+        Log("NMInstall: \"%s\" (response $%lX)\n", buf, RL(nm + 28));
+    } else
+        Log("NMRemove\n");
+    RES(r, noErr);
+}
 static ULONG T_GetAppParms(Regs *r, ULONG sp)
 {
     memcpy((void *)RL(sp + 8), (void *)LM_CurApName, RB(LM_CurApName) + 1);
@@ -257,6 +318,30 @@ static void NullEvent(ULONG e)
     WW(e, 0); WL(e + 2, 0); WL(e + 6, RL(LM_Ticks)); WL(e + 10, RL(LM_Mouse)); WW(e + 14, InputMods());
 }
 static void T_FlushEvents(Regs *r, UWORD t) { InputFlush(r->d[0]); RES(r, 0); }
+/* Debugger ($A9FF) and DebugStr ($ABFF, a Pascal string on the stack): no debugger here, the message
+ * goes to the log and the program goes on */
+static ULONG T_Debugger(Regs *r, ULONG sp)
+{
+    extern void CurTrapInfo(UWORD *trap, ULONG *pc);
+    UWORD w; ULONG pc;
+    CurTrapInfo(&w, &pc);
+    if ((w & 0x3FF) == 0x3FF) {
+        ULONG s = RL(sp);
+        char buf[256];
+        int n = s ? RB(s) : 0;
+        memcpy(buf, (void *)(s + 1), n); buf[n] = 0;
+        Log("DebugStr at $%08lX: \"%s\"\n", pc, buf);
+        return sp + 4;
+    }
+    Log("Debugger at $%08lX\n", pc);
+    return sp;
+}
+/* PostEvent(A0 = what, D0 = message) - Lemmings posts its own mouse-down */
+static void T_PostEvent(Regs *r, UWORD t)
+{
+    extern int InputPost(UWORD what, ULONG msg);
+    RES(r, InputPost((UWORD)r->a[0], r->d[0]));
+}
 static void T_GetOSEvent(Regs *r, UWORD t)
 {
     if (InputEvent(r->a[0], r->d[0], (t & 0xFF) == 0x30)) { RES(r, 0); return; }   /* 0x30 = OSEventAvail */
@@ -403,6 +488,8 @@ static ULONG T_HideCursor(Regs *r, ULONG sp) { CursorHide(); return sp; }
 void ScreenDirty(int l, int t, int r, int b);
 static WORD ShL, ShT, ShR, ShB;
 static int ShOn;
+/* ObscureCursor: hidden until the mouse moves (input.c) */
+static ULONG T_ObscureCursor(Regs *r, ULONG sp) { extern void CursorObscure(void); CursorObscure(); return sp; }
 static ULONG T_ShieldCursor(Regs *r, ULONG sp)
 {
     ULONG rc = RL(sp + 4);
@@ -1017,7 +1104,36 @@ static ULONG T_Movies(Regs *r, ULONG sp)
     ULONG d0 = r->d[0], pop = d0 >> 16;
     if ((d0 & 0xFFFF) == 0x0001) { WW(sp, noErr); return sp; }          /* EnterMovies */
     if ((d0 & 0xFFFF) == 0x0002) return sp;                              /* ExitMovies */
+    /* OpenMovieFile(fileSpec, &resRefNum, permission): no movies here. Doom plays its MIDI music as
+     * QuickTime movies; when the file will not open it tries another name and then goes without music.
+     * It sets d0 with move.w, so the high word is whatever was there: the argument size is known here */
+    if ((d0 & 0xFFFF) == 0x0192) {
+        static int n;
+        if (n++ < 4) Log("QuickTime OpenMovieFile: no QuickTime movies, fnfErr\n");
+        WW(sp + 10, (UWORD)-43);
+        return sp + 10;
+    }
+    /* other calls: the high word is taken as the argument size only when it looks like one (a junk
+     * high word popped 2347 bytes for Doom and wrecked its stack) */
+    if (pop > 64) Fatal("QuickTime call $%04lX (arguments unknown, d0 = $%08lX)", d0 & 0xFFFF, d0);
     Log("QuickTime call $%08lX: not implemented, arguments dropped\n", d0);
+    return sp + pop;
+}
+/* Component Manager (A82A, selector in d0): there are no components. Marathon asks for QuickTime
+ * Musical Instruments ('inst' 'ss  ') with FindNextComponent once Gestalt 'qtim' says QuickTime 2;
+ * none found means it plays its own music. Any other selector stops with a message (the argument
+ * size of a Component Manager call is not in d0, so it cannot be dropped safely). */
+static ULONG T_Component(Regs *r, ULONG sp)
+{
+    int pop;
+    switch ((UWORD)r->d[0]) {
+    case 3: pop = 4; break;                          /* CountComponents(looking) */
+    case 4: pop = 8; break;                          /* FindNextComponent(aComponent, looking) */
+    default:
+        Fatal("Component Manager (A82A) selector $%04lX not implemented", r->d[0] & 0xFFFF);
+        return sp;
+    }
+    WL(sp + pop, 0);                                 /* 0 components / no component */
     return sp + pop;
 }
 /* AAA3 with d0 = $000E004D: called once by Warcraft's full-screen setup after QuickTime was found,
@@ -1033,6 +1149,7 @@ void MiscInstallTraps(void)
 {
     SetTB(0xAAAA, T_Movies);
     SetTB(0xAAA3, T_AAA3);
+    SetTB(0xA82A, T_Component);
     SetOS(0xA08B, T_CommToolbox);
     SetTB(0xA9EE, T_Pack7);
     SetTB(0xA830, T_Pack14);
@@ -1056,8 +1173,13 @@ void MiscInstallTraps(void)
     SetTB(0xA9C6, T_Secs2Date);
     SetTB(0xA9C7, T_Date2Secs);
     SetOS(0xA0AD, T_Gestalt);
+    SetOS(0xA05E, T_NMInstall);
+    SetOS(0xA05F, T_NMInstall);
     SetOS(0xA05C, T_MemoryDispatch);
     SetOS(0xA032, T_FlushEvents);
+    SetOS(0xA02F, T_PostEvent);
+    SetTB(0xA9FF, T_Debugger);
+    SetTB(0xABFF, T_Debugger);
     SetOS(0xA030, T_GetOSEvent);        /* OSEventAvail */
     SetOS(0xA031, T_GetOSEvent);
     SetTB(0xA9F5, T_GetAppParms);
@@ -1076,7 +1198,7 @@ void MiscInstallTraps(void)
     SetTB(0xA852, T_HideCursor);
     SetTB(0xA853, T_ShowCursor);
     SetTB(0xA855, T_ShieldCursor);
-    SetTB(0xA856, T_Pop0);              /* ObscureCursor */
+    SetTB(0xA856, T_ObscureCursor);
     SetTB(0xA8B5, T_ScriptUtil);
     SetTB(0xA9E0, T_Munger);
     SetTB(0xA9ED, T_Pack6);

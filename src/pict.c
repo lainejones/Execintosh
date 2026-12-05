@@ -9,6 +9,7 @@
 void QDCopyBits(ULONG srcbm, ULONG dstbm, ULONG srcr, ULONG dstr, int mode, ULONG mask);
 int QDPortColor(UWORD r, UWORD g, UWORD b);
 ULONG QDThePort(void);
+extern ULONG Call68kStack(ULONG addr, ULONG args, ULONG nbytes);
 
 static UWORD G16(const UBYTE *p) { return (p[0] << 8) | p[1]; }
 static ULONG G32(const UBYTE *p) { return ((ULONG)p[0] << 24) | ((ULONG)p[1] << 16) | (p[2] << 8) | p[3]; }
@@ -58,11 +59,20 @@ static ULONG Bits(const UBYTE *p, ULONG avail, const WORD *frame, ULONG dst, int
     rb &= 0x3FFF;
     bt = G16(p + 2); bl = G16(p + 4); bb = G16(p + 6); br = G16(p + 8);
     p += 10;
+    ULONG ctp = 0, ctmp, bproc = 0;
     for (n = 0; n < 256; n++) map[n] = n;
+    {   /* the port's own bitsProc (grafProcs, CQDProcs offset 32): it gets the picture's pixels as they
+         * are, with the picture's colour table. Civilization II installs one that copies them raw - its
+         * PICTs hold its own palette's indices; mapping them to the GWorld's table gave red/green noise */
+        extern ULONG TrapStub(UWORD);
+        ULONG port = QDThePort(), gp = port ? RL(port + 104) : 0;
+        if (gp && RL(gp + 32) && RL(gp + 32) != TrapStub(0xA8EB)) bproc = RL(gp + 32);
+    }
     if (pixmap) {
         int ctsize, i;
         depth = G16(p + 18);                /* pixelSize: after pmVersion,packType,packSize,hRes,vRes,pixelType */
         p += 36;
+        ctp = (ULONG)p;
         ctsize = G16(p + 6) + 1;
         if (depth != 8 && depth != 4 && depth != 2 && depth != 1) Log("DrawPicture: %d-bit pixmap skipped\n", depth);
         for (i = 0; i < ctsize && i < 256; i++) {
@@ -107,6 +117,31 @@ static ULONG Bits(const UBYTE *p, ULONG avail, const WORD *frame, ULONG dst, int
             buf = b8;
             rowlen = (w + 3) & ~3;
             depth = 8;
+        } else if (pixmap && depth == 8 && bproc) {
+            UBYTE pm[50];                       /* a PixMap of the raw pixels, the picture's colour table */
+            UWORD a[9];
+            memset(pm, 0, sizeof pm);
+            WL(pm, (ULONG)buf); WW(pm + 4, rowlen | 0x8000);
+            WW(pm + 6, bt); WW(pm + 8, bl); WW(pm + 10, bb); WW(pm + 12, br);
+            WW(pm + 32, 8); WW(pm + 34, 1); WW(pm + 36, 8);
+            /* pmTable: a real handle (Civilization II keeps a copy of it with HandToHand) */
+            {
+                ULONG cn = 8 + (ULONG)(G16((const UBYTE *)ctp + 6) + 1) * 8;
+                ctmp = MMNewHandle(cn, 0);
+                if (ctmp) memcpy((void *)RL(ctmp), (void *)ctp, cn);
+                WL(pm + 42, ctmp);
+            }
+            MapRect(frame, dst, dstr, dr);
+            /* StdBits(VAR srcBits; VAR srcRect, dstRect: Rect; mode: INTEGER; maskRgn): Pascal order,
+             * the last argument at the lowest address */
+            a[0] = 0; a[1] = 0; a[2] = mode & ~64;
+            a[3] = (ULONG)dr >> 16; a[4] = (ULONG)dr; a[5] = (ULONG)srcr >> 16; a[6] = (ULONG)srcr;
+            a[7] = (ULONG)pm >> 16; a[8] = (ULONG)pm;
+            { static int nl; if (!nl++) Log("DrawPicture: the port's own bitsProc $%08lX draws the pixels\n", bproc); }
+            Call68kStack(bproc, (ULONG)a, 18);
+            if (ctmp) MMDisposeHandle(ctmp);
+            FreeVec(buf);
+            return p - s;
         } else if (pixmap && depth == 8) {
             ULONG i, total = (ULONG)rowlen * h;
             for (i = 0; i < total; i++) buf[i] = map[buf[i]];

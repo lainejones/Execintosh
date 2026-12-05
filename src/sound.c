@@ -97,9 +97,9 @@ static void SoundOpen(void)
                               AHIDB_Name, (ULONG)name, AHIDB_BufferLen, sizeof name, TAG_DONE);
             if (bits >= 14 && pan && !hifi && dl && !strncmp(name, def, dl) && !strstr(name, "alibrat")) { id = m; break; }
         }
-        Actrl = AHI_AllocAudio(AHIA_AudioID, id, AHIA_MixFreq, 22050, AHIA_Channels, MAXCH, AHIA_Sounds, 2 * MAXCH, TAG_DONE);
+        Actrl = AHI_AllocAudio(AHIA_AudioID, id, AHIA_MixFreq, 22050, AHIA_Channels, MAXCH + 1, AHIA_Sounds, 2 * MAXCH + 1, TAG_DONE);
         if (!Actrl && id != AHI_DEFAULT_ID)
-            Actrl = AHI_AllocAudio(AHIA_AudioID, AHI_DEFAULT_ID, AHIA_MixFreq, AHI_DEFAULT_FREQ, AHIA_Channels, MAXCH, AHIA_Sounds, 2 * MAXCH, TAG_DONE);
+            Actrl = AHI_AllocAudio(AHIA_AudioID, AHI_DEFAULT_ID, AHIA_MixFreq, AHI_DEFAULT_FREQ, AHIA_Channels, MAXCH + 1, AHIA_Sounds, 2 * MAXCH + 1, TAG_DONE);
         if (!Actrl) { Log("sound: AHI_AllocAudio failed, sound is off\n"); return; }
         name[0] = 0;
         AHI_GetAudioAttrs(AHI_INVALID_ID, Actrl, AHIDB_Name, (ULONG)name, AHIDB_BufferLen, sizeof name, TAG_DONE);
@@ -650,6 +650,11 @@ static ULONG T_SoundDispatch(Regs *r, ULONG sp)
         if (st && n > 0) memset((void *)st, 0, n);
         if (c) SoundPoll();
         if (st && n >= 13 && Busy(c)) {
+            if ((LONG)(RL(LM_Ticks) - c->startTick) > 600) {
+                static int said;
+                if (said++ < 3) Log("SndChannelStatus: chan $%08lX busy for %ld ticks (playing %d, queue %d, end tick %ld, now %ld, file %d)\n",
+                                    c->chan, (LONG)(RL(LM_Ticks) - c->startTick), c->playing, (c->qt - c->qh + QLEN) % QLEN, c->endTick, RL(LM_Ticks), c->fileDone != 0);
+            }
             WL(st, c->startTick); WL(st + 8, RL(LM_Ticks));
             WB(st + 12, 1);                                             /* scChannelBusy */
             if (n >= 15 && c->paused) WB(st + 14, 1);                   /* scChannelPaused */
@@ -763,9 +768,83 @@ static ULONG T_SoundDispatch(Regs *r, ULONG sp)
     return sp + pop;
 }
 
+/* ---- the Mac Plus sound hardware: a program that fills the sound buffer at SoundBase itself (Lemmings'
+ * music driver, a VBL task) ----
+ * On the Mac the hardware plays one sample per scan line from the high byte of each of 370 words, 60
+ * times a second (22.2 kHz, offset binary); the program refills it every VBL. Here SoundBase is dummy
+ * memory (main.c). After each Mac tick's VBL tasks, SoundHWTick takes the samples the program wrote and
+ * appends them to a looping AHI sound on a channel of its own (channel MAXCH, sound slot 2*MAXCH), a few
+ * ticks ahead of where AHI plays. Which bytes the program fills is found out first: the buffer is
+ * filled with a marker and the changed even offsets of HWLEARN ticks give the range. */
+#define HWRING 16384                    /* samples in the looping AHI sound (0.74 s) */
+#define HWLEARN 20
+#define HWMARK 0x5A
+static UBYTE *HwRing;
+static int HwState;                     /* 0 = marker not yet set, 1 = learning, 2 = playing, 3 = off */
+static int HwLo = 0x7FFF, HwHi = -1, HwTicks, HwN;
+static ULONG HwWp, HwRate;
+static unsigned long long HwT0;
+void SoundHWTick(void)
+{
+    ULONG sb = RL(0x266);
+    int i;
+    if (!sb || HwState == 3) return;
+    if (HwState == 0) { memset((void *)sb, HWMARK, 0x400); HwState = 1; return; }
+    if (HwState == 1) {
+        int any = 0;
+        for (i = 0; i < 0x400; i += 2) if (RB(sb + i) != HWMARK) { any = 1; if (i < HwLo) HwLo = i; if (i > HwHi) HwHi = i; }
+        memset((void *)sb, HWMARK, 0x400);
+        if (!any) return;                                   /* the program does not use it (yet) */
+        if (++HwTicks < HWLEARN) return;
+        HwN = (HwHi - HwLo) / 2 + 1;
+        HwRate = HwN * 60;                                  /* Ticks here are 60 a second */
+        SoundOpen();
+        if (!AhiOK || HwN < 16 || !(HwRing = AllocVec(HWRING, MEMF_PUBLIC | MEMF_CLEAR))) { HwState = 3; return; }
+        {
+            struct AHISampleInfo si;
+            si.ahisi_Type = AHIST_M8S;
+            si.ahisi_Address = HwRing;
+            si.ahisi_Length = HWRING;
+            if (AHI_LoadSound(2 * MAXCH, AHIST_DYNAMICSAMPLE, &si, Actrl)) {
+                Log("sound: AHI_LoadSound (sound buffer) failed\n");
+                FreeVec(HwRing); HwRing = 0; HwState = 3; return;
+            }
+        }
+        AHI_SetFreq(MAXCH, HwRate, Actrl, AHISF_IMM);
+        AHI_SetVol(MAXCH, 0x10000, 0x8000, Actrl, AHISF_IMM);
+        AHI_SetSound(MAXCH, 2 * MAXCH, 0, 0, Actrl, AHISF_IMM);   /* loops */
+        HwT0 = ProfNow();
+        HwWp = 4 * HwN;
+        HwState = 2;
+        Log("sound: the program fills the Mac sound buffer itself (SoundBase+$%X..$%X, %d samples a tick): played at %lu Hz\n",
+            HwLo, HwHi, HwN, HwRate);
+        return;
+    }
+    {   /* playing: this tick's samples at the write position, kept 2..12 ticks ahead of AHI */
+        static ULONG ef;
+        ULONG pp, ahead, w;
+        if (!ef) ef = EClockFreq();
+        pp = (ULONG)(((ProfNow() - HwT0) * HwRate / ef) % HWRING);
+        ahead = (HwWp + HWRING - pp) % HWRING;
+        if (ahead < (ULONG)HwN || ahead > (ULONG)(12 * HwN)) HwWp = (pp + 4 * HwN) % HWRING;
+        w = HwWp;
+        if (RB(RL(0x1D4)) & 0x80) {                         /* VIA vBufB bit 7 set: sound off */
+            for (i = 0; i < HwN; i++) { HwRing[w] = 0; w = (w + 1) % HWRING; }
+        } else
+            for (i = 0; i < HwN; i++) { HwRing[w] = RB(sb + HwLo + 2 * i) ^ 0x80; w = (w + 1) % HWRING; }
+        HwWp = w;
+        for (i = 0; i < 6 * HwN; i++) { HwRing[w] = 0; w = (w + 1) % HWRING; }   /* silence after it, in case
+                                                               the ticks stop coming */
+    }
+}
+
 void SoundCleanup(void)
 {
     int i;
+    if (HwRing) {
+        if (AhiOK) { AHI_SetSound(MAXCH, AHI_NOSOUND, 0, 0, Actrl, AHISF_IMM); AHI_UnloadSound(2 * MAXCH, Actrl); }
+        FreeVec(HwRing); HwRing = 0;
+    }
     for (i = 0; i < MAXCH; i++) if (Ch[i].chan) { StopSound(&Ch[i]); Ch[i].chan = 0; }
     if (Actrl) { AHI_ControlAudio(Actrl, AHIC_Play, FALSE, TAG_DONE); AHI_FreeAudio(Actrl); }
     Actrl = 0;

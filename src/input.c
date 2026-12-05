@@ -73,6 +73,14 @@ static void Push(UWORD what, ULONG msg)
     QTail = n;
 }
 
+/* PostEvent: the program's own event into the queue; 1 (evtNotEnb) when SysEvtMask leaves it out */
+int InputPost(UWORD what, ULONG msg)
+{
+    if (what > 15 || !(RW(LM_SysEvtMask) & (1 << what))) return 1;
+    Push(what, msg);
+    return 0;
+}
+
 static void SetKey(int code, int down)
 {
     ULONG a = LM_KeyMap + (code >> 3);
@@ -85,15 +93,16 @@ static void SetMouse(WORD x, WORD y)
     WL(LM_Mouse, p); WL(LM_RawMouse, p); WL(LM_MTemp, p);
 }
 
-/* SCRIPT="secs:item,..." - scripted input for tests. Items: esc, return, space, tab,
- * shot (screenshot shotNNN), key=<Amiga rawkey hex>, cmd=<rawkey hex> (with Command), click=X/Y, rclick=X/Y, sclick=X/Y (with Shift), down=X/Y, move=X/Y, up=X/Y, drag=X/Y/X2/Y2 (press, move after 2/3 s,
+/* SCRIPT="secs:item,..." - scripted input for tests (secs may have a fraction: 32.5). Items: esc, return, space, tab,
+ * shot (screenshot shotNNN), key=<Amiga rawkey hex>, cmd=<rawkey hex> (with Command), skey=<hex> (with Shift), kdown=<hex> and
+ * kup=<hex> (a key held from one to the other), click=X/Y, rclick=X/Y, sclick=X/Y (with Shift), down=X/Y, move=X/Y, up=X/Y, drag=X/Y/X2/Y2 (press, move after 2/3 s,
  * release after 1 s; screen coordinates), sweep=X/Y/X2/Y2 (button up, the mouse glides from X/Y to X2/Y2 in 2 s,\n * one step per tick, as a hand would move it). "+secs:item" counts from when a two-player connection opens
  * (ScriptRebase, called by ctb.c). */
 #define SCR_REL 0x40000000UL
 #define MAXSCR 200
 static struct { ULONG at; UBYTE kind, rk; WORD x, y; } Scr[MAXSCR];
 static int NScr, PScr;
-enum { S_KEYDOWN, S_KEYUP, S_DOWN, S_UP, S_MOVE, S_CMDON, S_CMDOFF, S_TRACE, S_SWEEP, S_SHOT };
+enum { S_KEYDOWN, S_KEYUP, S_DOWN, S_UP, S_MOVE, S_CMDON, S_CMDOFF, S_TRACE, S_SWEEP, S_SHOT, S_SHIFTON, S_SHIFTOFF };
 static struct { WORD x, y, x2, y2; ULONG start; int on; } Sweep;   /* sweep: the mouse glides over 2 s */
 
 static void AddScr(ULONG at, int kind, int rk, int x, int y)
@@ -113,11 +122,13 @@ void InputScript(const char *s)
         if (*s == '+') { rel = SCR_REL; s++; }
         char word[16];
         int n = 0;
+        ULONG frac = 0, div = 1;
         while (*s >= '0' && *s <= '9') secs = secs * 10 + (*s++ - '0');
+        if (*s == '.') for (s++; *s >= '0' && *s <= '9'; s++) if (div < 1000) { frac = frac * 10 + (*s - '0'); div *= 10; }
         if (*s == ':') s++;
         while (*s && *s != ',' && *s != '=' && n < 15) word[n++] = *s++;
         word[n] = 0;
-        at = secs * 60 + rel;
+        at = secs * 60 + frac * 60 / div + rel;
         if (!stricmp(word, "esc")) rk = 0x45;
         else if (!stricmp(word, "return")) rk = 0x44;
         else if (!stricmp(word, "space")) rk = 0x40;
@@ -126,8 +137,15 @@ void InputScript(const char *s)
         else if (!stricmp(word, "shot")) AddScr(at, S_SHOT, 0, 0, 0);
         if (*s == '=') {
             s++;
-            if (!stricmp(word, "key") || !stricmp(word, "cmd")) {
+            if (!stricmp(word, "kdown") || !stricmp(word, "kup")) {
+                /* kdown=hex ... kup=hex: a key held as long as wanted (games that read GetKeys) */
+                int v = 0;
+                while ((*s >= '0' && *s <= '9') || (*s >= 'a' && *s <= 'f') || (*s >= 'A' && *s <= 'F'))
+                    v = v * 16 + (*s <= '9' ? *s - '0' : (*s | 32) - 'a' + 10), s++;
+                AddScr(at, (word[1] | 32) == 'd' ? S_KEYDOWN : S_KEYUP, v, 0, 0);
+            } else if (!stricmp(word, "key") || !stricmp(word, "cmd") || !stricmp(word, "skey")) {
                 if (word[0] == 'c' || word[0] == 'C') { AddScr(at, S_CMDON, 0, 0, 0); AddScr(at + 7, S_CMDOFF, 0, 0, 0); }
+                if (word[0] == 's' || word[0] == 'S') { AddScr(at, S_SHIFTON, 0, 0, 0); AddScr(at + 7, S_SHIFTOFF, 0, 0, 0); }
                 rk = 0;
                 while ((*s >= '0' && *s <= '9') || (*s >= 'a' && *s <= 'f') || (*s >= 'A' && *s <= 'F'))
                     rk = rk * 16 + (*s <= '9' ? *s - '0' : (*s | 32) - 'a' + 10), s++;
@@ -172,8 +190,18 @@ void ScriptRebase(void)
     for (i = PScr + 1; i < NScr; i++)           /* keep sorted */
         for (j = i; j > PScr && Scr[j - 1].at > Scr[j].at; j--) { typeof(Scr[0]) t = Scr[j]; Scr[j] = Scr[j - 1]; Scr[j - 1] = t; }
 }
+/* a key held by the script repeats like a held real key: autoKey events after KeyThresh ($18E), then
+ * every KeyRepThresh ($190) ticks (Dark Castle walks on autoKey events, one keyDown moved nothing) */
+static int HeldRK = -1;
+static ULONG HeldNext;
 static void RunScript(void)
 {
+    if (HeldRK >= 0 && (LONG)(RL(LM_Ticks) - HeldNext) >= 0) {
+        int mc = HeldRK < 0x68 ? MacCode[HeldRK] : 0xFF;
+        UWORD rep = RW(0x190);
+        if (mc != 0xFF) Push(5, ((ULONG)mc << 8) | (HeldRK < 0x60 ? (UBYTE)((Mods & shiftKey) ? Shifted[HeldRK] : Plain[HeldRK]) : 0));
+        HeldNext = RL(LM_Ticks) + (rep ? rep : 4);
+    }
     if (Sweep.on) {
         LONG k = RL(LM_Ticks) - Sweep.start;
         if (k >= 120) { k = 120; Sweep.on = 0; }
@@ -186,8 +214,10 @@ static void RunScript(void)
             mc = rk < 0x68 ? MacCode[rk] : 0xFF;
             if (mc != 0xFF) {
                 SetKey(mc, k == S_KEYDOWN);
-                Push(k == S_KEYDOWN ? 3 : 4, ((ULONG)mc << 8) | (rk < 0x60 ? (UBYTE)Plain[rk] : 0));
+                Push(k == S_KEYDOWN ? 3 : 4, ((ULONG)mc << 8) | (rk < 0x60 ? (UBYTE)((Mods & shiftKey) ? Shifted[rk] : Plain[rk]) : 0));
             }
+            if (k == S_KEYDOWN) { UWORD th = RW(0x18E); HeldRK = rk; HeldNext = RL(LM_Ticks) + (th ? th : 24); }
+            else if (rk == HeldRK) HeldRK = -1;
             Log("script: key $%02X %s\n", rk, k == S_KEYDOWN ? "down" : "up");
             break;
         case S_DOWN:
@@ -202,6 +232,8 @@ static void RunScript(void)
         case S_TRACE: { extern void TraceStart(void); TraceStart(); } break;
         case S_SHOT: { extern void ScriptShot(void); ScriptShot(); } break;
         case S_CMDOFF: Mods = 0; SetKey(0x37, 0); break;
+        case S_SHIFTON: Mods = shiftKey; SetKey(0x38, 1); break;
+        case S_SHIFTOFF: Mods = 0; SetKey(0x38, 0); break;
         case S_SWEEP:
             if (!rk) { Sweep.x = Scr[PScr].x; Sweep.y = Scr[PScr].y; }
             else { Sweep.x2 = Scr[PScr].x; Sweep.y2 = Scr[PScr].y; Sweep.start = RL(LM_Ticks); Sweep.on = 1; Log("script: sweep %d,%d to %d,%d\n", Sweep.x, Sweep.y, Sweep.x2, Sweep.y2); }
@@ -408,8 +440,7 @@ int InputOpen(struct Screen *scr)
                          WA_IDCMP, IDCMP_MOUSEBUTTONS | IDCMP_MOUSEMOVE | IDCMP_RAWKEY, TAG_DONE);
     WB(LM_MBState, 0x80);
     SetMouse(320, 240);
-    { void CursorInit(void); CursorInit(); }       /* the Amiga pointer blank from the start */
-    return Win != 0;
+    { void CursorInit(void); CursorInit(); }       /* the Amiga pointer blank from the start */    return Win != 0;
 }
 
 /* the Mac cursor is the Amiga pointer: HideCursor/ShowCursor keep the Mac's level count, and below
@@ -417,7 +448,20 @@ int InputOpen(struct Screen *scr)
 static int CurLevel, CurBlank, CurForced;
 static UWORD *BlankPtr;
 /* Execintosh draws the Mac cursor itself (display.c); the Amiga pointer stays blank */
-int CursorVisible(void) { return CurLevel >= 0 || CurForced; }
+/* ObscureCursor: hidden until the mouse next moves (the level is not changed). Doom calls it every
+ * frame; as a no-op, its 3D view showed the arrow (VRAM mode keeps a drawn cursor on the screen) */
+static int CurObscured;
+static ULONG ObsWhere;
+void CursorObscure(void) { CurObscured = 1; ObsWhere = RL(LM_Mouse); }
+int CursorVisible(void)
+{
+    if (CurForced) return 1;
+    if (CurObscured) {
+        if (RL(LM_Mouse) == ObsWhere) return 0;
+        CurObscured = 0;
+    }
+    return CurLevel >= 0;
+}
 static void CursorApply(void)
 {
     int blank = 1;
