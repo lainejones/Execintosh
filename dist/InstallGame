@@ -6,6 +6,7 @@
 ;
 ;   CD Work:Execintosh
 ;   Execute InstallGame <image> <games drawer>                 lists what is on the image
+;   (<image> can also be the CD drive with the game's Mac CD in it: CD0:)
 ;   Execute InstallGame <image> <games drawer> FOLDER "<Mac folder>" APP "<application>" [CD]
 ;   Execute InstallGame <Mac folder on the Amiga> <games drawer> APP "<application>" [CDIMAGE <image>]
 ;
@@ -24,15 +25,11 @@ If NOT EXISTS MacBrowse
   Echo "InstallGame: run it in the Execintosh drawer (MacBrowse is not here)"
   Skip END
 EndIf
-If NOT EXISTS "{IMAGE}"
-  Echo "InstallGame: there is no {IMAGE}"
-  Skip END
-EndIf
 If EXISTS "{TO}/InstallGame.tmp"
   Echo "InstallGame: {TO}/InstallGame.tmp is left from an earlier try - delete it first"
   Skip END
 EndIf
-; a drawer: Execintosh prints its own name; an image file: WARN
+; a drawer: Execintosh prints its own name; an image file or a drive (CD0:): WARN
 Execintosh "{IMAGE}" DRAWERNAME >T:InstallGame.dir
 If NOT WARN
   Set igame `Type T:InstallGame.dir`
@@ -72,7 +69,12 @@ If NOT WARN
     Set igcd {CDIMAGE}
   EndIf
 Else
-  ; --- a CD or disk image
+  ; --- a CD or disk image, or a drive with the Mac CD in it (CD0:)
+  MacBrowse "{IMAGE}" INFO >NIL:
+  If WARN
+    Echo "InstallGame: {IMAGE} is not a Mac disk image, a drive with a Mac disk in it or a drawer"
+    Skip END
+  EndIf
   If "{FOLDER}" EQ ""
     MacBrowse "{IMAGE}" INFO
     MacBrowse "{IMAGE}" LIST

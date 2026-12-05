@@ -66,6 +66,7 @@ Double-click Execintosh in the Execintosh drawer. The window "Execintosh - Mac g
 your games:
 
 * Play, or a double-click on a game, starts it.
+* Add from CD... adds a game from its Mac CD in the Amiga's CD drive.
 * Add from image... adds a game from an image of its Mac CD or disk.
 * Add from folder... adds a game whose Mac folder is already on the Amiga.
 * Games shows the drawer your games go to; Change... picks another one. The first time
@@ -84,13 +85,15 @@ over, the ._ files must come with them; without them a program cannot start.
 
 Pick the way that fits what you have:
 
+* A Mac game CD and a CD drive on the Amiga. Put the CD in the drive and use Add from
+  CD... (below). MacBrowse reads the Mac CD straight from the drive (CD0: or whatever your
+  drive is called), whatever the Amiga's CD filesystem makes of it. This is the easiest way.
 * An image of the Mac CD or disk (.iso, .cdr, .toast, .img, .hfv, .cue/.bin,
   DiskCopy 4.2), made from an HFS disk. Copy the image file to the Amiga and use Add from
-  image... (below). Nothing else is needed: MacBrowse reads the image on the Amiga. This is the
-  easiest way.
-* A Mac game CD. Make an image of it on any computer (on Windows with a tool that writes
-  .iso or .bin/.cue, on Linux with dd or cdrdao), copy the image over and use Add from
-  image....
+  image... (below). Nothing else is needed: MacBrowse reads the image on the Amiga.
+* A Mac game CD but no CD drive on the Amiga. Make an image of it on any computer (on
+  Windows with a tool that writes .iso or .bin/.cue, on Linux with dd or cdrdao), copy
+  the image over and use Add from image....
 * An archive from the internet (.sit, .sitx, .sea, .hqx, .bin, .cpt). Unpack it on
   a PC with The Unarchiver's command line tool, which keeps the resource forks as ._ files:
 
@@ -100,10 +103,11 @@ Pick the way that fits what you have:
   folder it makes, ._ files and all, to the Amiga (network share, CF card, USB stick) and use
   Add from folder.... Some files are made of a resource fork only; for those you get just
   ._name, which is fine.
-* A disk image made on Mac OS X (HFS+, often a .dmg, or a .img whose resource fork holds a
-  compressed DiskCopy 6 image). MacBrowse cannot read HFS+. On a Mac, mount the image and copy the
-  game's folder to a FAT-formatted card or stick, or to an SMB share: macOS writes the ._ files by
-  itself. Then use Add from folder... on the Amiga.
+* A disk image made on Mac OS X (HFS+) or a compressed Disk Copy 6 .img: MacBrowse reads
+  these too, so use Add from image.... A compressed .img needs its resource fork beside it,
+  as ._name (keep it when you copy the image over) or name.rsrc. A .dmg (UDIF) is not read:
+  on a Mac, mount it and copy the game's folder to a FAT-formatted card or stick, or to an SMB
+  share (macOS writes the ._ files by itself), then use Add from folder....
 * Files on a real Mac. Copy them the same way, to a FAT card or stick or an SMB share, and use
   Add from folder....
 
@@ -114,6 +118,20 @@ Adding a game
 
 You need the game in one of two forms: an image of its Mac CD or disk (see "Images MacBrowse
 can read" below), or its Mac folder already copied to the Amiga, with its ._ files.
+
+Step by step: from the Mac CD in the CD drive
+
+1. Put the game's Mac CD in the Amiga's CD drive. (Workbench may show it as an unreadable disk, or
+   by its Mac name; either is fine.)
+2. Double-click Execintosh in the Execintosh drawer and click Add from CD.... With more
+   than one CD drive, a list asks which one.
+3. A list shows the folders on the CD. From here on it is the same as from an image (steps 5 to 9
+   below). If the game needs its CD while it plays, answer Yes: the game then reads it from the
+   drive, so leave the CD in when you play.
+
+Execintosh finds the CD drives by their 2048-byte blocks (CD0: and the like). They need an
+exec device that can read the drive (scsi.device on the A1200, A600 and A4000 IDE port, or your
+controller's device), as for any CD.
 
 Step by step: from a CD or disk image
 
@@ -184,6 +202,8 @@ From an image:
 
    Execute InstallGame Work:Images/SimCity.cdr Work:Games FOLDER "SimCity 2000#?" APP "SimCity 2000#?Edition" CD
 
+   Instead of an image you can give the CD drive with the Mac CD in it, for example CD0:.
+
    * Work:Games: the drawer for your games. It is made if it is not there.
    * FOLDER: the Mac folder to copy, as the list showed it (":" for the whole disk).
    * APP: the program inside that folder that starts the game.
@@ -200,13 +220,14 @@ its CD, add CDIMAGE Work:Images/game.cdr (an image, or a drawer with the CD's fi
 Images MacBrowse can read
 
 MacBrowse, MacMount and MacHFS-Handler come with Execintosh (from the MacBrowse project, GPL-3.0,
-https://github.com/lainejones/MacBrowse). They read Mac disk images without a Mac:
+https://github.com/lainejones/MacBrowse). They read Mac disk images, and Mac disks in a drive
+(CD0:, or an exec device and unit such as scsi.device/2), without a Mac:
 
 * .iso, .cdr, .toast, .img, .hfv and DiskCopy 4.2 images (HFS)
+* HFS+ volumes (made on Mac OS X), read-only, also inside an HFS wrapper
+* compressed Disk Copy 6 images (.img with its ._ file)
 * CD images with raw 2352-byte sectors: give the .cue (or the .bin)
 * Images with an Apple partition map. Use PARTS to list the partitions and PART n to choose one.
-
-HFS+ is not supported. Most 68k-era game CDs are HFS.
 
 By hand
 
@@ -234,6 +255,7 @@ Execintosh [DIR] [APP=name] [CD=...] [HEAP=kbytes] [CUE=file.cue] [WINDOW] [SIZE
   * CD=Work:Images/game.cdr mounts the image read-only for as long as the game runs (the name
     comes from the image). This needs MacMount and MacHFS-Handler next to Execintosh, or in C:
     and L:.
+  * CD=CD0: does the same with the Mac CD in the CD drive.
   * A .cue also gives the CD's track list to games that check their CD's tracks.
 * HEAP: the Mac heap in KB. 16384 is right for these games.
 * CUE: the CD's track list from a .cue, when CD is a drawer.
@@ -322,8 +344,8 @@ Known limits
 * No QuickTime: movies are skipped, and music played through QuickTime (Marathon, DOOM) is silent.
 * No printing.
 * Without WINDOW, only one screen mode (640x480, 256 colours).
-* HFS+ images cannot be read on the Amiga (copy the files over instead, see "Getting the Mac files
-  onto the Amiga").
+* .dmg (UDIF) images cannot be read on the Amiga (copy the files over instead, see "Getting the
+  Mac files onto the Amiga").
 * PowerPC-only programs cannot run; only 68K code.
 * Text uses a Mac bitmap font when there is one at the asked size (the game's own, then
   FONTS:Mac); otherwise, and for TrueType-only fonts such as Charcoal, an Amiga font of a similar

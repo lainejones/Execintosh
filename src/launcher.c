@@ -6,6 +6,9 @@
 #include <exec/exec.h>
 #include <dos/dos.h>
 #include <dos/dostags.h>
+#include <dos/filehandler.h>
+#include <graphics/text.h>
+#include <proto/graphics.h>
 #include <intuition/intuition.h>
 #include <intuition/gadgetclass.h>
 #include <libraries/gadtools.h>
@@ -40,7 +43,8 @@ static struct Gadget *GList, *LvG, *PlayG, *DirG;
 static APTR VI;
 static struct Screen *Scr;
 
-enum { G_LIST = 1, G_PLAY, G_ADDIMG, G_ADDDIR, G_DIR, G_CHDIR, G_OK, G_CANCEL };
+static int TwoRows;                     /* the four buttons in two rows (a narrow screen) */
+enum { G_LIST = 1, G_PLAY, G_ADDIMG, G_ADDDIR, G_DIR, G_CHDIR, G_OK, G_CANCEL, G_ADDCD };
 
 static void ListInit(struct List *l)                /* (NewList is in amiga.lib) */
 {
@@ -299,16 +303,16 @@ static int ParseList(const char *file, Item *it, int folders, const char *type)
 
 static Item Its[MAXIT];
 
-static void AddFromImage(void)
+/* add a game from img: an image file, or a drive with the Mac CD in it ("CD0:") */
+static void AddFrom(const char *img, const char *what)
 {
-    static char img[300], cmd[1000], folder[108], app[108];
+    static char cmd[1000], folder[108], app[108];
     int n, i, cd;
-    if (!FileReq("Choose the game's Mac CD or disk image", 0, img, sizeof img)) return;
     sprintf(cmd, "MacBrowse \"%s\" LIST >T:ExecintoshAdd.txt", img);
     RunWait(cmd, "NIL:");
     n = ParseList("T:ExecintoshAdd.txt", Its, 1, 0);
     if (n < MAXIT) { strcpy(Its[n].name, "(the whole disk)"); n++; }
-    if ((i = ChooseFrom("Choose the game's folder on the image", Its, n)) < 0) return;
+    if ((i = ChooseFrom(what, Its, n)) < 0) return;
     if (i == n - 1 && !strcmp(Its[i].name, "(the whole disk)")) strcpy(folder, ":");
     else strcpy(folder, Its[i].name);
     if (strcmp(folder, ":")) sprintf(cmd, "MacBrowse \"%s\" LIST \"%s\" >T:ExecintoshAdd.txt", img, folder);
@@ -324,6 +328,43 @@ static void AddFromImage(void)
     sprintf(cmd, "Execute InstallGame \"%s\" \"%s\" FOLDER \"%s\" APP \"%s\"%s", img, GamesDir, folder, app, cd == 1 ? " CD" : "");
     RunWait(cmd, "CON:20/30/600/160/Adding a game/AUTO/CLOSE/WAIT");
     ScanGames();
+}
+static void AddFromImage(void)
+{
+    static char img[300];
+    if (FileReq("Choose the game's Mac CD or disk image", 0, img, sizeof img))
+        AddFrom(img, "Choose the game's folder on the image");
+}
+
+/* Add from CD: the CD drives are the mounted devices with 2048-byte blocks (CD0: and the like).
+ * MacBrowse reads the Mac CD in one straight from the drive, whatever its filesystem makes of it. */
+static void AddFromCD(void)
+{
+    static Item drv[8];
+    static char d[48], cmd[200];
+    struct DosList *dl;
+    int n = 0, i;
+    dl = LockDosList(LDF_DEVICES | LDF_READ);
+    while (n < 8 && (dl = NextDosEntry(dl, LDF_DEVICES))) {
+        struct FileSysStartupMsg *fs = (struct FileSysStartupMsg *)BADDR(dl->dol_misc.dol_handler.dol_Startup);
+        struct DosEnvec *de;
+        UBYTE *nm = BADDR(dl->dol_Name);
+        if ((ULONG)fs < 1024 || !TypeOfMem(fs) || !(de = BADDR(fs->fssm_Environ)) || !TypeOfMem(de)) continue;
+        if (de->de_TableSize < DE_SIZEBLOCK || de->de_SizeBlock != 512 || !nm || nm[0] > 30) continue;   /* 512 longwords: 2048 bytes */
+        memcpy(drv[n].name, nm + 1, nm[0]); strcpy(drv[n].name + nm[0], ":");
+        n++;
+    }
+    UnLockDosList(LDF_DEVICES | LDF_READ);
+    if (!n) { Ask("OK", "There is no CD drive (CD0: or the like) mounted.%s", ""); return; }
+    i = n == 1 ? 0 : ChooseFrom("Choose the CD drive", drv, n);
+    if (i < 0) return;
+    strcpy(d, drv[i].name);
+    for (;;) {
+        sprintf(cmd, "MacBrowse \"%s\" INFO >NIL:", d);
+        if (RunWait(cmd, "NIL:") == 0) break;
+        if (Ask("Retry|Cancel", "There is no Mac CD in %s.\nPut the game's Mac CD in and click Retry.", d) != 1) return;
+    }
+    AddFrom(d, "Choose the game's folder on the CD");
 }
 
 static void AddFromFolder(void)
@@ -414,7 +455,21 @@ int Launcher(void)
     VI = GetVisualInfo(Scr, TAG_DONE);
     fh = Scr->Font->ta_YSize;
     lh = fh * 12 + 4;
-    bw = (ww - 16 - 2 * 8) / 3;
+    {   /* four buttons in a row, each as wide as the longest label needs; two rows of two when four
+         * do not fit on the screen (a 640-pixel Workbench with an 8-pixel font) */
+        static const char *lb[] = { "Play", "Add from CD...", "Add from image...", "Add from folder..." };
+        int k, m = 0, maxw = Scr->Width - Scr->WBorLeft - Scr->WBorRight - 20;
+        for (k = 0; k < 4; k++) { int t = TextLength(&Scr->RastPort, (STRPTR)lb[k], strlen(lb[k])); if (t > m) m = t; }
+        bw = m + 16;
+        if (4 * bw + 16 + 3 * 8 <= maxw) {
+            if (4 * bw + 16 + 3 * 8 > ww) ww = 4 * bw + 16 + 3 * 8;
+            bw = (ww - 16 - 3 * 8) / 4;
+        } else {
+            TwoRows = 1;
+            if (2 * bw + 16 + 8 > ww) ww = 2 * bw + 16 + 8;
+            bw = (ww - 16 - 8) / 2;
+        }
+    }
     ScanGames();
     g = CreateContext(&GList);
     memset(&ng, 0, sizeof ng);
@@ -427,7 +482,11 @@ int Launcher(void)
     ng.ng_TopEdge = y; ng.ng_Width = bw; ng.ng_Height = fh + 6; ng.ng_Flags = PLACETEXT_IN;
     ng.ng_GadgetText = (UBYTE *)"Play"; ng.ng_GadgetID = G_PLAY;
     g = PlayG = CreateGadget(BUTTON_KIND, g, &ng, GA_Disabled, TRUE, TAG_DONE);
-    ng.ng_LeftEdge += bw + 8; ng.ng_GadgetText = (UBYTE *)"Add from image..."; ng.ng_GadgetID = G_ADDIMG;
+    ng.ng_LeftEdge += bw + 8; ng.ng_GadgetText = (UBYTE *)"Add from CD..."; ng.ng_GadgetID = G_ADDCD;
+    g = CreateGadget(BUTTON_KIND, g, &ng, TAG_DONE);
+    if (TwoRows) { y += fh + 6 + 4; ng.ng_TopEdge = y; ng.ng_LeftEdge = Scr->WBorLeft + 8; }
+    else ng.ng_LeftEdge += bw + 8;
+    ng.ng_GadgetText = (UBYTE *)"Add from image..."; ng.ng_GadgetID = G_ADDIMG;
     g = CreateGadget(BUTTON_KIND, g, &ng, TAG_DONE);
     ng.ng_LeftEdge += bw + 8; ng.ng_GadgetText = (UBYTE *)"Add from folder..."; ng.ng_GadgetID = G_ADDDIR;
     g = CreateGadget(BUTTON_KIND, g, &ng, TAG_DONE);
@@ -463,6 +522,7 @@ int Launcher(void)
                     break;
                 case G_PLAY: Play(sel); break;
                 case G_ADDIMG: if (Have("MacBrowse") && Have("InstallGame")) AddFromImage(); sel = -1; break;
+                case G_ADDCD: if (Have("MacBrowse") && Have("InstallGame")) AddFromCD(); sel = -1; break;
                 case G_ADDDIR: if (Have("InstallGame")) AddFromFolder(); sel = -1; break;
                 case G_CHDIR: {
                     char d[256];

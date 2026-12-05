@@ -13,6 +13,22 @@ The scan found 1217 68k applications, 91 fat ones and 73 PowerPC-only ones. The 
 `ref/mac-collection-cpu.tsv`, with one line per application: folder, file, application, class
 and the number of CODE resources.
 
+## Status in 0.9 (2026-12-05)
+
+Run with Execintosh by now, from this collection or its sources:
+
+| Game | State |
+|---|---|
+| Civilization, Colonization, Railroad Tycoon | run to their maps; Civilization to the city screen |
+| Civilization II (68K build on its CD) | a new game to the map and the first city |
+| Lemmings 1.4.2 | plays, with music |
+| Marathon 1.2, Marathon 2, Marathon Infinity | play (Marathon 2 with music) |
+| The Ultimate DOOM | plays, sound effects (no music: QuickTime) |
+| Dark Castle 3.0.2, Maelstrom 1.0 | play, with sound |
+
+Next candidates, nearest first: Beyond Dark Castle (Dark Castle's engine), Pirates!, Prince of
+Persia, The Secret of Monkey Island, Comanche (fat, its image reads since MacBrowse 1.4).
+
 "Fits" says how close a game is to what already runs. Warcraft I and II, The Settlers II and
 SimCity 2000 are 2D games on QuickDraw and the Window/Dialog/Sound Managers, with some direct
 screen drawing. The more a game looks like them, the less is missing.
@@ -68,7 +84,9 @@ These are the hardest: they push pixels directly every frame and some need sound
   MechWarrior 2 (the shell is PowerPC), Quake.
 * **Unreal, Unreal Tournament and Titanic:** nothing that runs was found. Unreal is PowerPC era
   anyway.
-* **System Shock, Comanche and Terminal Velocity:** these are `.img` images that MacBrowse cannot
-  read (probably compressed Disk Copy 6 images). Their CPU is unknown.
+* **System Shock and Terminal Velocity:** Disk Copy 6 `.img` images whose chunks use a
+  compression MacBrowse does not decode yet (chunk type `$F0`; MacBrowse 1.4 reads the ADC ones).
+  Their CPU is unknown. (Comanche, the third such image, is ADC: it reads since 1.4 and is fat,
+  9 CODE resources.)
 * **Settlers II and Titanic `.toast`:** not HFS. The Settlers II that runs comes from another
   image.

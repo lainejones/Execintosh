@@ -4,6 +4,9 @@
  * (type/creator) is remembered in memory for files the program creates, and known for War Data. */
 #include <exec/exec.h>
 #include <dos/dos.h>
+#include <dos/dosextens.h>
+#include <dos/filehandler.h>
+#include <devices/scsidisk.h>
 #include <proto/exec.h>
 #include <proto/dos.h>
 #include <string.h>
@@ -34,6 +37,8 @@ static LONG CDRoot = -1;
 static int CDMounted;
 #define CDDEV "XCD0:"
 void FileSetCue(const char *path);
+static void FileTocFromDrive(const char *drive);
+static int TocFirst, TocLast;                  /* (the CD's track list: below) */
 /* CD= can name a CD image file (.cdr, .iso, .toast, .img, .bin/.cue - Mac HFS): it is mounted read-only
  * with MacBrowse's MacMount (PROGDIR:MacMount and PROGDIR:MacHFS-Handler when they are there, else
  * from the path and L:) as XCD0:, and unmounted when Execintosh ends */
@@ -47,6 +52,23 @@ static int IsFile(const char *path)
     UnLock(l);
     return f;
 }
+/* "CD0:": a mounted device and nothing after the colon - the CD drive with the game's Mac CD in it,
+ * read by MacMount like an image (MacBrowse 1.4 reads the drive's sectors). Not locked: a Mac CD in
+ * a drive whose filesystem cannot read it would bring up "Not a DOS disk". */
+static int IsDrive(const char *s)
+{
+    size_t n = strlen(s);
+    char dn[40];
+    struct DosList *dl;
+    int r;
+    if (n < 2 || n > sizeof dn || s[n - 1] != ':' || strchr(s, ':') != s + n - 1 || strchr(s, '/')) return 0;
+    memcpy(dn, s, n - 1); dn[n - 1] = 0;
+    dl = LockDosList(LDF_DEVICES | LDF_READ);
+    r = FindDosEntry(dl, (STRPTR)dn, LDF_DEVICES) != 0;
+    UnLockDosList(LDF_DEVICES | LDF_READ);
+    return r;
+}
+int FileIsDrive(const char *s) { return IsDrive(s); }
 static char MountCmd[300];                         /* MacMount with its full path (PROGDIR: is ours alone, not the Shell's) */
 static int MountCD(const char *img)
 {
@@ -76,11 +98,12 @@ void FileSetCD(const char *spec)
     const char *where = eq ? eq + 1 : spec;
     if (eq && (eq == spec || eq - spec > 63)) eq = 0, where = spec;
     if (!*where) { Log("CD=%s: give it as \"Volume name=drawer\" or as a CD image file\n", spec); return; }
-    if (IsFile(where)) {                                /* a CD image */
+    if (IsDrive(where) || IsFile(where)) {              /* a CD image, or the CD drive */
         size_t n = strlen(where);
         if (!MountCD(where)) return;
         strcpy(CDDir, CDDEV);
         if (n > 4 && !stricmp(where + n - 4, ".cue")) FileSetCue(where);    /* its tracks too */
+        else if (IsDrive(where) && !TocLast) FileTocFromDrive(where);       /* or the drive's own */
     } else strncpy(CDDir, where, sizeof CDDir - 1);
     if (eq) { memcpy(CDName, spec, eq - spec); CDName[eq - spec] = 0; }
     else {                                              /* the volume's own name */
@@ -163,6 +186,64 @@ void FileSetCue(const char *path)
     }
     if (!TocLeadOut && TocLast) TocLeadOut = (Toc[TocLast] & 0xFFFFFF) + 60 * 75;    /* a guess: one minute */
     Log("CUE %s: tracks %d-%d, lead-out at frame %lu\n", path, TocFirst, TocLast, TocLeadOut);
+}
+/* the track list from the drive itself (CD=CD0: and no CUE=): SCSI READ TOC through the drive's
+ * exec device (from its mount entry), in MSF form - absolute disc frames, as Toc[] keeps them.
+ * Settlers II quits at start when its .AppleCD check finds no tracks. */
+static void FileTocFromDrive(const char *drive)
+{
+    static char dev[64];
+    static UBYTE buf[804], sense[20];
+    static UBYTE cdb[10] = { 0x43, 0x02, 0, 0, 0, 0, 0, 804 >> 8, 804 & 255, 0 };
+    struct SCSICmd sc;
+    struct MsgPort *mp;
+    struct IOStdReq *io;
+    struct DosList *dl;
+    ULONG unit = 0, flags = 0;
+    size_t n = strlen(drive);
+    int i, len;
+    char dn[40];
+    if (n < 2 || n > sizeof dn) return;
+    memcpy(dn, drive, n - 1); dn[n - 1] = 0;
+    dev[0] = 0;
+    dl = LockDosList(LDF_DEVICES | LDF_READ);
+    if ((dl = FindDosEntry(dl, (STRPTR)dn, LDF_DEVICES))) {
+        struct FileSysStartupMsg *fs = (struct FileSysStartupMsg *)BADDR(dl->dol_misc.dol_handler.dol_Startup);
+        if ((ULONG)fs > 1024 && TypeOfMem(fs)) {
+            const UBYTE *b = BADDR(fs->fssm_Device);
+            if (b && b[0] < sizeof dev) { memcpy(dev, b + 1, b[0]); dev[b[0]] = 0; }
+            unit = fs->fssm_Unit; flags = fs->fssm_Flags;
+        }
+    }
+    UnLockDosList(LDF_DEVICES | LDF_READ);
+    if (!dev[0]) return;
+    if (!(mp = CreateMsgPort())) return;
+    if (!(io = (struct IOStdReq *)CreateIORequest(mp, sizeof *io))) { DeleteMsgPort(mp); return; }
+    if (!OpenDevice((STRPTR)dev, unit, (struct IORequest *)io, flags)) {
+        memset(&sc, 0, sizeof sc);
+        sc.scsi_Data = (UWORD *)buf; sc.scsi_Length = sizeof buf;
+        sc.scsi_Command = cdb; sc.scsi_CmdLength = 10;
+        sc.scsi_Flags = SCSIF_READ | SCSIF_AUTOSENSE; sc.scsi_SenseData = sense; sc.scsi_SenseLength = sizeof sense;
+        io->io_Command = HD_SCSICMD; io->io_Data = &sc; io->io_Length = sizeof sc;
+        if (!DoIO((struct IORequest *)io) && !sc.scsi_Status && sc.scsi_Actual >= 12) {
+            len = (buf[0] << 8 | buf[1]) + 2;
+            if (len > (int)sc.scsi_Actual) len = sc.scsi_Actual;
+            for (i = 4; i + 8 <= len; i += 8) {
+                const UBYTE *d = buf + i;
+                ULONG f = ((ULONG)d[5] * 60 + d[6]) * 75 + d[7];
+                if (d[2] == 0xAA) TocLeadOut = f;
+                else if (d[2] >= 1 && d[2] <= 99) {
+                    Toc[d[2]] = (ULONG)(d[1] & 15) << 24 | f;
+                    if (!TocFirst || d[2] < TocFirst) TocFirst = d[2];
+                    if (d[2] > TocLast) TocLast = d[2];
+                }
+            }
+            Log("CD %s: tracks %d-%d from the drive (%s unit %lu), lead-out at frame %lu\n", drive, TocFirst, TocLast, dev, unit, TocLeadOut);
+        } else Log("CD %s: the drive gave no track list (%s unit %lu)\n", drive, dev, unit);
+        CloseDevice((struct IORequest *)io);
+    }
+    DeleteIORequest((struct IORequest *)io);
+    DeleteMsgPort(mp);
 }
 static UBYTE ToBCD(int v) { return (UBYTE)((v / 10) << 4 | v % 10); }
 static int FromBCD(UBYTE b) { return (b >> 4) * 10 + (b & 15); }

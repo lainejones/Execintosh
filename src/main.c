@@ -29,7 +29,7 @@
 #include "mac.h"
 
 extern struct ExecBase *SysBase;
-static const char Version[] __attribute__((used)) = "$VER: Execintosh 0.8 (5.12.2026)";
+static const char Version[] __attribute__((used)) = "$VER: Execintosh 0.9 (5.12.2026)";
 
 ULONG MacA5, MacStackLo, MacStackHi;
 ULONG PollLo, PollHi;           /* the running stack, for the VBlank poll (entry.s, thread.c) */
@@ -395,7 +395,9 @@ int main(void)
         return 0;
     }
     if (args[16] && !FromWB) {                      /* DRAWERNAME: print DIR's own name if it is a drawer, else WARN (for InstallGame) */
-        BPTR l = args[0] ? Lock((STRPTR)args[0], ACCESS_READ) : 0;
+        /* a drive ("CD0:", the Mac CD in the CD drive) is never locked: it is read as a Mac disk */
+        extern int FileIsDrive(const char *);
+        BPTR l = args[0] && !FileIsDrive((char *)args[0]) ? Lock((STRPTR)args[0], ACCESS_READ) : 0;
         struct FileInfoBlock *fib = AllocDosObject(DOS_FIB, 0);
         int e = 5;
         if (l && fib && Examine(l, fib) && fib->fib_DirEntryType > 0 && fib->fib_FileName[0]) {
@@ -441,6 +443,7 @@ int main(void)
             }
         }
     }
+    if (args[5] && !args[15] && !LogFH) LogFH = Open((STRPTR)args[5], MODE_NEWFILE);   /* (now: CD= logs what it mounts) */
     if (args[13] && *(char *)args[13] && !args[15]) { extern void FileSetCD(const char *); FileSetCD((char *)args[13]); }  /* CD="Volume=drawer" */
     if (args[14] && *(char *)args[14] && !args[15]) { extern void FileSetCue(const char *); FileSetCue((char *)args[14]); }  /* CUE=file.cue: the CD's track list */
     {   /* the program's files must be there: say which ones are missing and where they go
@@ -479,6 +482,7 @@ int main(void)
                         "the resource fork comes along as ._%s.", AppName, AppDir, miss, AppName);
             Say(m);
             FreeArgs(rda); FreeDosObject(DOS_RDARGS, rda);   /* (our own RDArgs: FreeArgs leaves it) */
+            FileCleanup();                          /* (a CD= image or drive is mounted already) */
             return 20;
         }
     }
@@ -491,7 +495,7 @@ int main(void)
     if (args[2]) SetVar("ExecintoshTrace", "1", 1, GVF_LOCAL_ONLY);
     if (args[3]) ExitTicks = *(LONG *)args[3] * 60;
     if (args[4]) AutoStub = 0;
-    if (args[5]) LogFH = Open((STRPTR)args[5], MODE_NEWFILE);
+    if (args[5] && !LogFH) LogFH = Open((STRPTR)args[5], MODE_NEWFILE);
     if (args[6]) InputScript((char *)args[6]);
     if (args[7]) ShotEvery = *(LONG *)args[7];
     if (args[8]) TraceAt = *(LONG *)args[8] * 60;
@@ -515,8 +519,8 @@ int main(void)
     }
     FreeArgs(rda); FreeDosObject(DOS_RDARGS, rda);   /* (our own RDArgs: FreeArgs leaves it) */
 
-    if (!CheckMachine()) return 20;
-    if (OpenDevice("timer.device", UNIT_ECLOCK, (struct IORequest *)&TimeReq, 0)) return 20;
+    if (!CheckMachine()) { FileCleanup(); return 20; }
+    if (OpenDevice("timer.device", UNIT_ECLOCK, (struct IORequest *)&TimeReq, 0)) { FileCleanup(); return 20; }
     TimerBase = TimeReq.tr_node.io_Device;
     EFreq = ReadEClock(&Start);
     Prof[PR_START] = ProfNow();
@@ -611,6 +615,7 @@ out_low:
     Enable();
     FreeMem(SavedLow, LM_END);
 out:
+    FileCleanup();                          /* (again after out_heap: it does nothing the second time) */
     CloseDevice((struct IORequest *)&TimeReq);
     if (LogFH) Close(LogFH);
     return rc;
