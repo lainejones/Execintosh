@@ -46,7 +46,9 @@ Saving and loading, game by game: [docs/save-load.md](docs/save-load.md).
   AmigaOS).
 * Optional: your own Mac's System file in `FONTS:Mac`, for the Mac's Chicago, Geneva and Monaco
   (see Mac fonts below).
-* For two-player games: a TCP/IP stack (bsdsocket.library).
+* For two-player games: a TCP/IP stack (bsdsocket.library). We suggest PrismNet, the stack
+  two-player Warcraft was tested with on real Amigas; other stacks with a bsdsocket.library
+  should work as well.
 * The game itself, from its Mac CD or disk, as a disk image or as files.
 
 ## Installing Execintosh
