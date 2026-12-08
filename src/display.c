@@ -47,6 +47,7 @@ static int UseC2P;              /* the screen is a standard 8-plane bitmap: Exec
  * drawn with save-under into the screen itself. The bitmap stays locked so it cannot be paged out of
  * video memory; every few seconds its address is checked all the same, and a move is logged. */
 int WantVram;
+ULONG WantModeID;           /* MODEID=: the screen mode to use (0: choose) */
 static APTR VLock;
 static UBYTE *Vram;
 UBYTE *DisplayVram(void) { return Vram; }
@@ -248,8 +249,24 @@ int DisplayOpen(void)
         Top = 0; UseC2P = 0;
         return 1;
     }
-    mode = BestModeID(BIDTAG_NominalWidth, SCRW, BIDTAG_NominalHeight, SCRH, BIDTAG_Depth, 8, TAG_DONE);
+    /* The screen mode: MODEID= when given; else a graphics card's 640x480x8 mode when cybergraphics.library
+     * is there (PrismRTG, Picasso96, CyberGraphX); else what the mode database offers. BestModeID alone
+     * picked an AGA mode on an A1200 with both AGA and a Radeon (reported on EAB): the game then ran
+     * through our planar conversion, much slower than on the card. */
+    mode = WantModeID ? WantModeID : INVALID_ID;
+    if (mode == INVALID_ID && (CyberGfxBase || (CyberGfxBase = OpenLibrary("cybergraphics.library", 40)))) {
+        mode = BestCModeIDTags(CYBRBIDTG_NominalWidth, SCRW, CYBRBIDTG_NominalHeight, SCRH, CYBRBIDTG_Depth, 8, TAG_DONE);
+        if (mode != INVALID_ID && !IsCyberModeID(mode)) mode = INVALID_ID;
+    }
+    if (mode == INVALID_ID) mode = BestModeID(BIDTAG_NominalWidth, SCRW, BIDTAG_NominalHeight, SCRH, BIDTAG_Depth, 8, TAG_DONE);
     if (mode == INVALID_ID) mode = HIRESLACE_KEY;
+    {
+        struct NameInfo ni;
+        DisplayInfoHandle dh = FindDisplayInfo(mode);
+        if (dh && GetDisplayInfoData(dh, (UBYTE *)&ni, sizeof ni, DTAG_NAME, mode) > 0)
+            Log("display: screen mode $%08lX \"%s\"%s\n", mode, ni.Name, WantModeID ? " (MODEID)" : "");
+        else Log("display: screen mode $%08lX%s\n", mode, WantModeID ? " (MODEID)" : "");
+    }
     Scr = OpenScreenTags(0, SA_Width, SCRW, SA_Height, SCRH, SA_Depth, 8, SA_DisplayID, mode,
                          SA_Quiet, TRUE, SA_ShowTitle, FALSE, SA_Type, CUSTOMSCREEN, SA_Title, (ULONG)"Execintosh",
                          TAG_DONE);

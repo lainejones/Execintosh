@@ -26,6 +26,7 @@
 #include <workbench/icon.h>
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include "mac.h"
 
 extern struct ExecBase *SysBase;
@@ -335,7 +336,7 @@ static int SetIcon(const char *cd, LONG *heap)
 }
 int main(void)
 {
-    static LONG args[22];
+    static LONG args[24];
     struct RDArgs *rda;
     ULONG heap = 16 * 1024, above, below, jtsize, jtoff, code0;
     MacHandle h0;
@@ -349,7 +350,7 @@ int main(void)
         int n;
         static char tt[512];
         if (_WBenchMsg) {               /* Workbench: Execintosh's own tool types make the argument line */
-            static const char *keys[] = { "DIR", "HEAP", "PEER", "NETPORT", "LOG", "TIME", "SCRIPT", "SHOTS", "TRACEAT", "APP", "CD", "CUE", "SIZE", 0 };
+            static const char *keys[] = { "DIR", "HEAP", "PEER", "NETPORT", "LOG", "TIME", "SCRIPT", "SHOTS", "TRACEAT", "APP", "CD", "CUE", "SIZE", "MODEID", 0 };
             static const char *sw[] = { "TRACE", "STRICT", "PROF", "WINDOW", "VRAM", 0 };
             struct Library *IconBase = OpenLibrary("icon.library", 36);
             struct WBArg *wa = _WBenchMsg->sm_ArgList;
@@ -383,7 +384,7 @@ int main(void)
         src->RDA_Source.CS_Buffer = line;
         src->RDA_Source.CS_Length = n;
         src->RDA_Source.CS_CurChr = 0;
-        rda = ReadArgs("DIR,HEAP/K/N,TRACE/S,TIME/K/N,STRICT/S,LOG/K,SCRIPT/K,SHOTS/K/N,TRACEAT/K/N,PROF/S,PEER/K,NETPORT/K/N,APP/K,CD/K,CUE/K,SETICON/S,DRAWERNAME/S,LAUNCHER/S,GAMENAME/S,WINDOW/S,SIZE/K,VRAM/S", args, src);
+        rda = ReadArgs("DIR,HEAP/K/N,TRACE/S,TIME/K/N,STRICT/S,LOG/K,SCRIPT/K,SHOTS/K/N,TRACEAT/K/N,PROF/S,PEER/K,NETPORT/K/N,APP/K,CD/K,CUE/K,SETICON/S,DRAWERNAME/S,LAUNCHER/S,GAMENAME/S,WINDOW/S,SIZE/K,VRAM/S,MODEID/K", args, src);
         if (!rda) {
             char m[200];
             Fault(IoErr(), (STRPTR)"Execintosh", (STRPTR)m, sizeof m);
@@ -515,7 +516,13 @@ int main(void)
          * lives in the RDArgs buffer, and read after it, SIZE=MAX was lost now and then - a 640x480 window.) */
         extern int WindowMode, WantW, WantH;
         WindowMode = args[19] != 0;
-        { extern int WantVram; WantVram = args[21] != 0; }   /* VRAM: the Mac screen in the card's video memory (display.c) */
+        { extern int WantVram; WantVram = args[21] != 0; }
+        if (args[22]) {                     /* MODEID: a screen mode (hex, as ScreenMode prefs or a mode list shows it) */
+            extern ULONG WantModeID;
+            const char *m = (const char *)args[22];
+            if (*m == '$') m++;
+            WantModeID = strtoul(m, 0, 16);
+        }   /* VRAM: the Mac screen in the card's video memory (display.c) */
         if (args[20]) {
             const char *z = (const char *)args[20];
             int w = 0, h = 0;

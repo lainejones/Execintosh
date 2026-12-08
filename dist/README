@@ -270,7 +270,7 @@ icon in a drawer and set the icon up with SETICON (below).
 
 Starting Execintosh
 
-Execintosh [DIR] [APP=name] [CD=...] [HEAP=kbytes] [CUE=file.cue] [WINDOW] [SIZE=WxH|MAX] [VRAM] [PEER=host[:port]] [NETPORT=n] [LOG=file] [SETICON] [DRAWERNAME] [GAMENAME] [LAUNCHER]
+Execintosh [DIR] [APP=name] [CD=...] [HEAP=kbytes] [CUE=file.cue] [WINDOW] [SIZE=WxH|MAX] [VRAM] [MODEID=hex] [PEER=host[:port]] [NETPORT=n] [LOG=file] [SETICON] [DRAWERNAME] [GAMENAME] [LAUNCHER]
 
 * DIR: the drawer with the game. The default is the drawer Execintosh is in.
 * APP: the application's file name, which may be an AmigaDOS pattern. The default is
@@ -301,6 +301,10 @@ Execintosh [DIR] [APP=name] [CD=...] [HEAP=kbytes] [CUE=file.cue] [WINDOW] [SIZE
   much of the screen every frame with long writes: Marathon runs about 30% faster with it on a ZZ9000.
   Programs that draw in small pieces or read the screen back can get slower, because the card's
   memory is slow to reach from the CPU. Without a graphics card, or with WINDOW, it is ignored.
+* MODEID: the screen mode for the Mac screen, as a hexadecimal mode ID (for example
+  MODEID=7A000001; ScreenMode prefs and most mode lists show it). Without it, Execintosh takes
+  the graphics card's 640x480 8-bit mode when there is a card (cybergraphics.library: PrismRTG,
+  Picasso96, CyberGraphX), and otherwise an AGA mode. The log (LOG) names the mode it chose.
 * PEER and NETPORT: two players over TCP/IP (Warcraft, Warcraft II).
 * LOG: write a log there. This is useful for a bug report.
 * SETICON: do not start the game; write APP, CD, HEAP and (when the game is not in
