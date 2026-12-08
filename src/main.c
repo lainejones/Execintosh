@@ -219,6 +219,15 @@ static void SetupLowMem(void)
          * is 0 (a Mac with the volume turned down); a Mac with the volume up has 7 */
         WB(0x260, 7);
     }
+    {   /* Address 0: on a Mac it holds a junk pointer, so a NIL handle dereferenced by mistake reads and
+         * writes somewhere harmless. Here it held 0, and such a handle led to the Amiga's own exception
+         * vectors: Pirates! Gold fades its first screen through a colour table it only makes later
+         * (a NIL handle) and cleared $8-$800, the line-A vector included; the next trap reset the
+         * Amiga. It points at a zeroed scratch block while a program runs (put back at exit). */
+        static UBYTE nilsink[0x10000];
+        ULONG p = (ULONG)nilsink;
+        CopyMem(&p, (APTR)0, 4);            /* (CopyMem: a plain store to address 0 is undefined C) */
+    }
     WL(LM_MinStack, 0x2000);
     WL(LM_DefltStack, StackSize);
     WW(LM_CurJTOffset, 32);
@@ -612,6 +621,7 @@ out_heap:
 out_low:
     Disable();
     CopyMem(SavedLow + 0x100, (APTR)0x100, LM_END - 0x100);
+    CopyMem(SavedLow, (APTR)0, 4);          /* address 0 (the NIL handle sink) */
     Enable();
     FreeMem(SavedLow, LM_END);
 out:

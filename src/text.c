@@ -327,6 +327,9 @@ static void MRender(const UWORD *f, const UBYTE *s, int n, UBYTE face, UBYTE *pl
         UWORD ow = MOw(f)[g];
         int l0, l1, gx;
         if (ow == 0xFFFF) continue;
+        /* A space the font marks as missing advances by the missing glyph's width but leaves no ink:
+         * so the Mac shows Pirates! Gold's 24-point font, whose missing glyph is a solid bar */
+        if ((s[i] == ' ' || s[i] == 0xCA) && g != s[i] - FW(f, 1)) { x += (ow & 0xFF) + ((face & 1) ? 1 : 0); continue; }
         l0 = MLoc(f)[g]; l1 = MLoc(f)[g + 1];
         gx = x + kmax + (ow >> 8);
         for (pass = 0; pass <= ((face & 1) ? 1 : 0); pass++)
