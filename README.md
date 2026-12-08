@@ -18,6 +18,7 @@ but expect missing pieces.
 | Sid Meier's Civilization (1.1) | runs to the map and the city screen |
 | Sid Meier's Civilization II (the CD's 68K build) | runs through a new game to the map and founding the first city |
 | Railroad Tycoon | runs to its game map; laying track works |
+| Sid Meier's Pirates! Gold | a new career: era, nationality, the sword duel, the first town and its tavern (sailing not tried yet) |
 | Lemmings (1.4.2) | plays, with music |
 | Marathon (1.2) | plays, with sound effects (no music) |
 | Marathon 2: Durandal | plays, with music and sound |

@@ -13,7 +13,7 @@ The scan found 1217 68k applications, 91 fat ones and 73 PowerPC-only ones. The 
 `ref/mac-collection-cpu.tsv`, with one line per application: folder, file, application, class
 and the number of CODE resources.
 
-## Status in 0.9 (2026-12-05)
+## Status in 0.9.1 (2026-12-07)
 
 Run with Execintosh by now, from this collection or its sources:
 
@@ -25,8 +25,9 @@ Run with Execintosh by now, from this collection or its sources:
 | Marathon 1.2, Marathon 2, Marathon Infinity | play (Marathon 2 with music) |
 | The Ultimate DOOM | plays, sound effects (no music: QuickTime) |
 | Dark Castle 3.0.2, Maelstrom 1.0 | play, with sound |
+| Pirates! Gold (not in this collection: six installer floppies, installed on an emulated Mac first) | a new career to the first town and its tavern |
 
-Next candidates, nearest first: Beyond Dark Castle (Dark Castle's engine), Pirates!, Prince of
+Next candidates, nearest first: Beyond Dark Castle (Dark Castle's engine), Pirates! (the original), Prince of
 Persia, The Secret of Monkey Island, Comanche (fat, its image reads since MacBrowse 1.4).
 
 "Fits" says how close a game is to what already runs. Warcraft I and II, The Settlers II and
