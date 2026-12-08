@@ -36,7 +36,8 @@ Saving and loading, game by game: [docs/save-load.md](docs/save-load.md).
 
 * AmigaOS 3.1 or newer (tested mostly on 3.2) with a 68020 or better. A 68030 or 68060 is
   recommended.
-* An 8-bit 640x480 screen: RTG (Picasso96/CyberGraphX) or AGA. On AGA, Execintosh does its own
+* An 8-bit 640x480 screen: RTG or AGA. For RTG we suggest PrismRTG, the RTG system Execintosh is
+  tested with on real Amigas; Picasso96 and CyberGraphX work too. On AGA, Execintosh does its own
   chunky-to-planar conversion. Or, with `WINDOW`, a window on the Workbench screen (see Starting
   Execintosh).
 * About 20 MB of Fast RAM free: 16 MB for the Mac heap (`HEAP=16384`), the rest for
@@ -74,6 +75,9 @@ needs workbench.library 44 (OS 3.5 or newer); on OS 3.1 the game is started from
 instead.
 
 ## Getting the Mac files onto the Amiga
+
+A walkthrough with pictures, from a CD image to the game running, is in
+[docs/getting-games.md](https://github.com/lainejones/Execintosh/blob/main/docs/getting-games.md).
 
 A Mac file has two parts: the data fork and the resource fork, where a Mac program keeps its code,
 pictures and sounds. AmigaOS files have only one part, so the resource fork travels in a second file
@@ -294,7 +298,7 @@ Execintosh [DIR] [APP=name] [CD=...] [HEAP=kbytes] [CUE=file.cue] [WINDOW] [SIZE
 * `WINDOW`: show the Mac screen in a window on the Workbench screen instead of on a screen of its
   own. The Mac menu bar becomes the window's menus (the right mouse button), and the window's close
   gadget is Command-Q for the program, which may ask about unsaved work. On a Workbench screen deeper
-  than 8 bits this needs cybergraphics.library (Picasso96 or CyberGraphX); on 8 bits or fewer each
+  than 8 bits this needs cybergraphics.library (PrismRTG, Picasso96 or CyberGraphX); on 8 bits or fewer each
   Mac colour is drawn with the nearest pen the screen has, so a Workbench with few colours gives a
   rough picture. If the window does not fit, the program gets a screen of its own.
 * `SIZE`: with `WINDOW`, the size of the Mac screen in the window. The default is 640x480;
@@ -302,7 +306,7 @@ Execintosh [DIR] [APP=name] [CD=...] [HEAP=kbytes] [CUE=file.cue] [WINDOW] [SIZE
   The width is rounded down to a multiple of 32 and the height to a multiple of 8, between
   640x480 and 1280x1024. Programs that use their windows (Word, Photoshop) gain from a bigger
   screen; most games want 640x480.
-* `VRAM`: on a graphics card (Picasso96 or CyberGraphX, 8-bit chunky screen), the Mac screen is the
+* `VRAM`: on a graphics card (PrismRTG, Picasso96 or CyberGraphX, 8-bit chunky screen), the Mac screen is the
   card's own video memory, so the program draws straight onto the card. This suits games that redraw
   much of the screen every frame with long writes: Marathon runs about 30% faster with it on a ZZ9000.
   Programs that draw in small pieces or read the screen back can get slower, because the card's

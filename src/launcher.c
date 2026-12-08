@@ -419,7 +419,32 @@ static int Have(const char *name)
     return 0;
 }
 
+static int LauncherRun(void);
+
+/* The game list runs on a stack of its own when it was started with a small one: from the
+ * Shell ("Execintosh LAUNCHER", Run) it gets the Shell's stack, 4 KB by default, and the
+ * GadTools/ASL/graphics calls under it overflowed that into other programs' memory
+ * (Workbench then freed a bad address). Only statics are used across the swap. */
+#define LAUNCHER_STACK 32768
 int Launcher(void)
+{
+    static struct StackSwapStruct sss;
+    static APTR stk;
+    static int rc;
+    struct Task *t = FindTask(NULL);
+    if ((ULONG)t->tc_SPUpper - (ULONG)t->tc_SPLower >= LAUNCHER_STACK) return LauncherRun();
+    if (!(stk = AllocVec(LAUNCHER_STACK, MEMF_ANY))) return LauncherRun();
+    sss.stk_Lower = stk;
+    sss.stk_Upper = (ULONG)stk + LAUNCHER_STACK;
+    sss.stk_Pointer = (APTR)sss.stk_Upper;
+    StackSwap(&sss);
+    rc = LauncherRun();
+    StackSwap(&sss);
+    FreeVec(stk);
+    return rc;
+}
+
+static int LauncherRun(void)
 {
     struct NewGadget ng;
     struct Gadget *g;
