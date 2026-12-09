@@ -575,6 +575,17 @@ static ULONG T_UnloadSeg(Regs *r, ULONG sp)
     return sp + 4;                                      /* keep everything loaded */
 }
 
+/* LaunchApplication (A0 = launch parameter block): no second program can be started beside the one
+ * running, so it fails with memFullErr and the caller carries on without it. Microsoft Excel 5.0
+ * starts "Microsoft OLE Extension" this way when the file is in its folder; with the trap missing the
+ * call went through the program's own segment-loader patch into nowhere and the Amiga reset */
+static ULONG T_LaunchApplication(Regs *r, ULONG sp)
+{
+    Log("LaunchApplication: not possible here, memFullErr\n");
+    r->d[0] = (ULONG)(LONG)-108;
+    return sp;
+}
+
 static ULONG T_ExitToShell(Regs *r, ULONG sp)
 {
     Log("ExitToShell from %s\n", WhereIs(r->pc));
@@ -588,6 +599,7 @@ void SegInstallTraps(void)
     SetTB(OSPATCHRET, T_OSPatchRet);
     SetTB(0xA9F1, T_UnloadSeg);
     SetTB(0xA9F4, T_ExitToShell);
+    SetTB(0xA9F2, T_LaunchApplication);
     SetTB(0xA89F, Unimplemented);
     SetTB(0xA9F8, MethodDispatch);
     SetOS(0xA046, GetTrapAddress);

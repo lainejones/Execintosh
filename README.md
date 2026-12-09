@@ -40,9 +40,8 @@ but expect missing pieces.
 Saving and loading, game by game: [docs/save-load.md](docs/save-load.md).
 
 Microsoft Excel 5.0 looks for its helper files next to the program: copy the contents of its
-`extensions for system folder` and `VBA Ext 68k` folders into the Excel folder itself, but leave out
-`Microsoft OLE Extension`: Excel tries to load it and starts over. It warns once at start-up that
-object linking and embedding is not available; press Return.
+`extensions for system folder` and `VBA Ext 68k` folders into the Excel folder itself. It warns once
+at start-up that object linking and embedding is not available; press Return.
 
 ## What you need
 
