@@ -752,6 +752,17 @@ static ULONG T_SoundDispatch(Regs *r, ULONG sp)
         return sp + pop;
     }
     }
+    if (d0 == 0x060C0018) {
+        /* UnsignedFixedMulDiv(value, multiplier, divisor): UnsignedFixed (Sound Manager 3.1; X-Wing
+         * scales sample rates with it) */
+        ULONG dv = RL(sp), mu = RL(sp + 4), va = RL(sp + 8), res = 0xFFFFFFFF;
+        if (dv) {
+            unsigned long long q = (unsigned long long)va * mu / dv;
+            if (q <= 0xFFFFFFFFULL) res = (ULONG)q;
+        }
+        WL(sp + 12, res);
+        return sp + 12;
+    }
     if ((d0 & 0xFFFF) == 0x0014) {
         /* the Sound Input Manager (SPBGetIndexedDevice, SPBOpenDevice, SndRecord, ...): no input
          * device. Answering noErr made Warcraft II list devices 1, 2, 3 ... for ever. */

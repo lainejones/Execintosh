@@ -636,8 +636,12 @@ void MemInstallTraps(void)
 int MemInit(ULONG size)
 {
     ULONG b;
-    HeapAlloc = size;
-    HeapLo = (ULONG)AllocMem(size, MEMF_ANY | MEMF_CLEAR);
+    /* 64 KB more than the heap, past its end: ApplLimit goes there, above HeapEnd, as on a Mac whose
+     * application heap can still grow. Microsoft Excel 4.0's loader sets its limit, then requires
+     * ApplLimit > HeapEnd and said "not enough memory" with the two equal (MaxApplZone is a no-op
+     * here, so the room is never used) */
+    HeapAlloc = size + 0x10000;
+    HeapLo = (ULONG)AllocMem(HeapAlloc, MEMF_ANY | MEMF_CLEAR);
     if (!HeapLo) return 0;
     HeapHi = HeapLo + size;
     WL(HeapLo, HeapHi);                 /* bkLim */
@@ -654,7 +658,7 @@ int MemInit(ULONG size)
     WL(LM_SysZone, HeapLo);
     WL(LM_TheZone, HeapLo);
     WL(LM_HeapEnd, HeapHi);
-    WL(LM_ApplLimit, HeapHi);
+    WL(LM_ApplLimit, HeapHi + 0x10000 - 16);
     MoreMasters();
     return 1;
 }

@@ -86,6 +86,7 @@ static ULONG Bits(const UBYTE *p, ULONG avail, const WORD *frame, ULONG dst, int
         const UBYTE *srcr = p, *dstr = p + 8;
         int mode = G16(p + 16);
         p += 18;
+        const UBYTE *rgnp = rgn ? p : 0;         /* BitsRgn/PackBitsRgn: the mask region, in the picture's coordinates */
         if (rgn) p += G16(p);
         h = bb - bt;
         rowlen = pixmap ? rb : rb;
@@ -155,7 +156,14 @@ static ULONG Bits(const UBYTE *p, ULONG avail, const WORD *frame, ULONG dst, int
             WW(bm + 32, depth); WW(bm + 34, 1); WW(bm + 36, depth);
             MapRect(frame, dst, dstr, dr);
             pm = QDThePort();
-            if (pm) QDCopyBits((ULONG)bm, pm + 2, (ULONG)srcr, (ULONG)dr, mode & ~64, 0);
+            if (pm) {
+                /* only the pixels inside the mask region are the picture's: Microsoft Excel 4.0's toolbar
+                 * glyphs (PICT 301) have noise around them, and the buttons came out as noise */
+                extern ULONG QDRgnFromData(const UBYTE *data, ULONG size, int dv, int dh);
+                ULONG mk = rgnp && G16(rgnp) >= 10 ? QDRgnFromData(rgnp, G16(rgnp), SW((ULONG)dr) - (WORD)G16(dstr), SW((ULONG)dr + 2) - (WORD)G16(dstr + 2)) : 0;
+                QDCopyBits((ULONG)bm, pm + 2, (ULONG)srcr, (ULONG)dr, mode & ~64, mk);
+                if (mk) MMDisposeHandle(mk);
+            }
         }
         FreeVec(buf);
     }

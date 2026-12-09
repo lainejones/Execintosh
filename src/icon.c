@@ -68,7 +68,29 @@ static ULONG T_IconDispatch(Regs *r, ULONG sp)
         else QDRgnSet(rgn, t + y0, l + x0, t + y1 + 1, l + x1 + 1);
         break;
     }
-    default: { static int said; if (!said++) Log("IconDispatch $%04X not done (noErr)\n", sel); }
+    /* icon suites: a small handle with 'ISUI' and the resource ID; plotted from the resources like
+     * PlotIconID (ClarisWorks 2.1's tool panel: GetIconSuite + PlotIconSuite, nothing drawn before) */
+    case 0x01: {                                    /* GetIconSuite(VAR suite, resID, selector) */
+        ULONG h = MMNewHandle(8, 1);
+        if (h) { WL(RL(h), 0x49535549); WW(RL(h) + 4, SW(sp + 4)); }
+        WL(RL(sp + 6), h);
+        if (!h) err = -108;
+        break;
+    }
+    case 0x03: {                                    /* PlotIconSuite(rect, align, transform, suite) */
+        ULONG rc = RL(sp + 8), s = RL(sp);
+        const UBYTE *p8, *i1, *m;
+        int t = SW(rc), l = SW(rc + 2), w = SW(rc + 6) - l, h = SW(rc + 4) - t, n;
+        if (!s || !RL(s) || RL(RL(s)) != 0x49535549) { err = -50; break; }
+        n = IconFor(SW(RL(s) + 4), w < h ? w : h, &p8, &i1, &m);
+        if (!n) { err = -192; break; }
+        QDPlotIcon(QDThePort(), t + (h - n) / 2, l + (w - n) / 2, p8, i1, n / 8, m, n / 8, n, n);
+        break;
+    }
+    case 0x02:                                      /* DisposeIconSuite(suite, disposeData) */
+        if (RL(sp + 2) && RL(RL(sp + 2)) == 0x49535549) MMDisposeHandle(RL(sp + 2));
+        break;
+    default: { static int said; if (said++ < 20) Log("IconDispatch $%04X not done (noErr)\n", sel); }
     }
     WW(sp + nb, err);
     return sp + nb;

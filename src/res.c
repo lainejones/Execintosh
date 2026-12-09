@@ -172,6 +172,21 @@ int ResOpenFork(const char *path, const char *macname)
             if (f->buf && Read(fh, f->buf, n) == n) f->bufsize = n;
         }
         Close(fh);
+        /* "<name>.rsrc" that is itself an AppleDouble file (what unar -k visible writes): keep entry 2,
+         * the resource fork */
+        if (f->bufsize >= 26 && BE32(f->buf) == 0x00051607) {
+            UBYTE *b = f->buf;
+            ULONG ne = (b[24] << 8) | b[25], k, off = 0, len = 0;
+            for (k = 0; k < ne && 26 + k * 12 + 12 <= f->bufsize; k++)
+                if (BE32(b + 26 + k * 12) == 2) { off = BE32(b + 26 + k * 12 + 4); len = BE32(b + 26 + k * 12 + 8); }
+            f->bufsize = 0;
+            if (len && off + len <= (ULONG)n && (f->buf = AllocVec(len, MEMF_ANY))) {
+                memcpy(f->buf, b + off, len);
+                f->bufsize = len;
+                Log("OpenResFile %s: resource fork from AppleDouble %s\n", macname, path);
+            } else f->buf = 0;
+            FreeVec(b);
+        }
     }
     if (!f->bufsize || !ParseFork(f)) {
         if (f->buf) FreeVec(f->buf);
@@ -225,6 +240,8 @@ static int LoadRef(RRef *r, RFile *f)
 {
     if (r->h && RL(r->h)) return 1;
     if (r->off == ~0UL) return r->h != 0;
+    if (r->type == 0x57444546 || r->type == 0x4D424446 || r->type == 0x43444546 || r->type == 0x4D444546)
+        Log("LoadRef '%c%c%c%c' %d: %s\n", (int)(r->type >> 24), (int)(r->type >> 16 & 255), (int)(r->type >> 8 & 255), (int)(r->type & 255), r->id, r->h ? "reloaded into its emptied handle" : "new handle");
     if (!r->h) {
         r->h = MMNewHandle(r->len, 0);
         if (!r->h) return 0;
@@ -324,6 +341,86 @@ static RRef *ByHandle(MacHandle h, RFile **ff)
     return 0;
 }
 
+/* the System-file stand-ins below (handles, type, ID), so SizeResource and GetResInfo know them */
+static struct { MacHandle h; ULONG type; WORD id; } StandIn[24];
+static int NStandIn;
+static void AddStandIn(MacHandle h, ULONG type, WORD id)
+{
+    if (h && NStandIn < 24) { StandIn[NStandIn].h = h; StandIn[NStandIn].type = type; StandIn[NStandIn].id = id; NStandIn++; }
+}
+static int FindStandIn(MacHandle h)
+{
+    int i;
+    for (i = 0; i < NStandIn; i++) if (StandIn[i].h == h) return i;
+    return -1;
+}
+
+/* 'FOND' of a family Execintosh offers in its Font menu, as the System file has them: the one from
+ * FONTS:Mac if there is one, else a minimal record (header + one association entry). Only for the
+ * program's GetResource: ClarisImpact 2.0 checks the FOND of each font in its menu and lists every
+ * font without one as bad at start. Execintosh's own font lookup (ProgFont) does not see these. */
+static MacHandle SysFOND(WORD id)
+{
+    static const WORD fams[] = { 0, 2, 3, 4, 20, 21, 22 };
+    static MacHandle fond[7];
+    int k;
+    for (k = 0; k < 7 && fams[k] != id; k++) ;
+    if (k < 7) {
+        if (!fond[k]) {
+            ULONG len = 0;
+            const UBYTE *sys = TextSysFOND(id, &len);
+            if (sys && len >= 54 && (fond[k] = MMNewHandle(len, 1))) memcpy((void *)RL(fond[k]), sys, len);
+            else if ((fond[k] = MMNewHandle(60, 1))) {
+                ULONG p = RL(fond[k]);
+                memset((void *)p, 0, 60);
+                WW(p, id == 4 || id == 22 ? 0x8000 : 0);    /* ffFlags: Monaco and Courier fixed width */
+                WW(p + 2, id);                              /* ffFamID */
+                WW(p + 4, 0); WW(p + 6, 255);               /* first and last char */
+                WW(p + 50, 2);                              /* ffVersion */
+                WW(p + 52, 0);                              /* one association entry: */
+                WW(p + 54, 12); WW(p + 56, 0); WW(p + 58, (WORD)(id * 128 + 12));   /* 12 point, plain */
+            }
+        }
+        if (fond[k] && FindStandIn(fond[k]) < 0) AddStandIn(fond[k], 0x464F4E44, id);
+        if (fond[k]) { SetResErr(noErr); return fond[k]; }
+    }
+    SetResErr(resNotFound);
+    return 0;
+}
+/* the 'NFNT'/'FONT' a SysFOND names: from FONTS:Mac, or for the stand-in FONDs (ID family * 128 + 12)
+ * a small valid bitmap font with only the space. ClarisImpact checks that each FOND's fonts exist;
+ * Execintosh draws text with its own fonts either way */
+static MacHandle SysFontRes(ULONG type, WORD id)
+{
+    static struct { ULONG type; WORD id; MacHandle h; } c[16];
+    static int nc;
+    static const WORD fams[] = { 0, 2, 3, 4, 20, 21, 22 };
+    ULONG len = 0;
+    const UBYTE *x = TextSysFontRes(type, id, &len);
+    MacHandle h = 0;
+    int i;
+    for (i = 0; i < nc; i++) if (c[i].type == type && c[i].id == id) { SetResErr(noErr); return c[i].h; }
+    if (nc == 16) return 0;
+    if (x && len && (h = MMNewHandle(len, 1))) memcpy((void *)RL(h), x, len);
+    else {
+        for (i = 0; i < 7 && (WORD)(fams[i] * 128 + 12) != id; i++) ;
+        if (i == 7 || !(h = MMNewHandle(62, 1))) return 0;
+        {   ULONG p = RL(h);
+            memset((void *)p, 0, 62);
+            WW(p, 0x9000); WW(p + 2, 32); WW(p + 4, 32);     /* fontType, firstChar, lastChar: the space */
+            WW(p + 6, 4); WW(p + 10, (UWORD)-3);              /* widMax, nDescent */
+            WW(p + 12, 1); WW(p + 14, 12);                   /* fRectWidth, fRectHeight */
+            WW(p + 16, 20);                                  /* owTLoc: words from here to the ow table */
+            WW(p + 18, 9); WW(p + 20, 3); WW(p + 24, 1);     /* ascent, descent, rowWords (12 rows of image) */
+            WW(p + 56, 4); WW(p + 58, 4); WW(p + 60, 0xFFFF); /* offset/width: space, missing char, end */
+        }
+    }
+    c[nc].type = type; c[nc].id = id; c[nc].h = h; nc++;
+    AddStandIn(h, type, id);
+    SetResErr(noErr);
+    return h;
+}
+
 static MacHandle Get(ResType type, WORD id, const UBYTE *name, int one)
 {
     RFile *f;
@@ -380,6 +477,17 @@ static ULONG T_GetResource(Regs *r, ULONG sp)
 {
     MacHandle h = Get(RL(sp + 2), SW(sp), 0, 0);
     if (!h && RL(sp + 2) == 0x43444546 && SW(sp) == 0) h = StdCDEFHandle();   /* 'CDEF' 0: the built-in standard controls */
+    if (!h && RL(sp + 2) == 0x57444546 && (SW(sp) == 0 || SW(sp) == 1)) { extern ULONG StdWDEFHandle(void); h = StdWDEFHandle(); SetResErr(noErr); }
+    if (!h && RL(sp + 2) == 0x43444546 && SW(sp) == 1) { extern ULONG StdSBarHandle(void); h = StdSBarHandle(); SetResErr(noErr); }
+    if (!h && RL(sp + 2) == 0x4D444546 && SW(sp) == 0) { extern ULONG StdMDEFHandle(void); h = StdMDEFHandle(); SetResErr(h ? noErr : resNotFound); }   /* 'MDEF' 0 */
+    if (!h && SW(sp) == 0 && (RL(sp + 2) == 0x77637462 || RL(sp + 2) == 0x63637462)) {   /* 'wctb' 0, 'cctb' 0: the system's defaults */
+        extern ULONG WinDefWCTab(void), WinDefCCTab(void);
+        h = RL(sp + 2) == 0x77637462 ? WinDefWCTab() : WinDefCCTab();
+        if (h && FindStandIn(h) < 0) AddStandIn(h, RL(sp + 2), 0);
+        SetResErr(h ? noErr : resNotFound);
+    }   /* 'WDEF' 0/1: the system's, callable (Microsoft Excel 4.0 gets it and calls it itself) */
+    if (!h && RL(sp + 2) == 0x464F4E44) h = SysFOND(SW(sp));               /* 'FOND' of a font in the Font menu */
+    if (!h && (RL(sp + 2) == 0x4E464E54 || RL(sp + 2) == 0x464F4E54)) h = SysFontRes(RL(sp + 2), SW(sp));   /* its 'NFNT'/'FONT' */
     if (h && RL(h) && RL(sp + 2) == 0x434F4445 && SW(sp) > 0)    /* CODE: for the logs */
         SegRegister(SW(sp), RL(h) + 4, MMGetHandleSize(h) - 4);
     if (TraceOn) Log("  GetResource '%s' %d -> %08lX\n", TypeStr(RL(sp + 2)), SW(sp), h);
@@ -390,6 +498,15 @@ static ULONG T_Get1Resource(Regs *r, ULONG sp)
 {
     MacHandle h = Get(RL(sp + 2), SW(sp), 0, 1);
     if (!h && RL(sp + 2) == 0x43444546 && SW(sp) == 0) h = StdCDEFHandle();   /* 'CDEF' 0 (see GetResource) */
+    if (!h && RL(sp + 2) == 0x57444546 && (SW(sp) == 0 || SW(sp) == 1)) { extern ULONG StdWDEFHandle(void); h = StdWDEFHandle(); SetResErr(noErr); }
+    if (!h && RL(sp + 2) == 0x43444546 && SW(sp) == 1) { extern ULONG StdSBarHandle(void); h = StdSBarHandle(); SetResErr(noErr); }
+    if (!h && RL(sp + 2) == 0x4D444546 && SW(sp) == 0) { extern ULONG StdMDEFHandle(void); h = StdMDEFHandle(); SetResErr(h ? noErr : resNotFound); }   /* 'MDEF' 0 */
+    if (!h && SW(sp) == 0 && (RL(sp + 2) == 0x77637462 || RL(sp + 2) == 0x63637462)) {   /* 'wctb' 0, 'cctb' 0: the system's defaults */
+        extern ULONG WinDefWCTab(void), WinDefCCTab(void);
+        h = RL(sp + 2) == 0x77637462 ? WinDefWCTab() : WinDefCCTab();
+        if (h && FindStandIn(h) < 0) AddStandIn(h, RL(sp + 2), 0);
+        SetResErr(h ? noErr : resNotFound);
+    }
     WL(sp + 6, h);
     return sp + 6;
 }
@@ -432,7 +549,10 @@ static ULONG T_DetachResource(Regs *r, ULONG sp)
 {
     RFile *f;
     RRef *rr = ByHandle(RL(sp), &f);
-    if (!rr) { SetResErr(resNotFound); return sp + 4; }
+    if (!rr) {
+        Log("DetachResource $%08lX: not a resource (-192)%s\n", RL(sp), FindStandIn(RL(sp)) >= 0 ? " - a system stand-in" : "");
+        SetResErr(resNotFound); return sp + 4;
+    }
     MMSetFlags(rr->h, 0, MPF_RSRC);
     rr->h = 0;
     SetResErr(noErr);
@@ -459,9 +579,11 @@ static ULONG T_CurResFile(Regs *r, ULONG sp)
     WW(sp, NumFiles ? Files[Cur].refnum : 0);
     return sp;
 }
+static int SysCur;                          /* UseResFile(0): the System file is the current one */
 static ULONG T_UseResFile(Regs *r, ULONG sp)
 {
     int i = FileIndex(SW(sp));
+    SysCur = SW(sp) == 0;
     if (SW(sp) == 0) i = 0;                 /* the System file: use the bottom of the chain */
     if (i < 0) SetResErr(resFNotFound);
     else { Cur = i; WW(LM_CurMap, Files[i].refnum); SetResErr(noErr); }
@@ -473,6 +595,7 @@ static ULONG T_SizeResource(Regs *r, ULONG sp)
 {
     RFile *f;
     RRef *rr = ByHandle(RL(sp), &f);
+    if (!rr && FindStandIn(RL(sp)) >= 0) { WL(sp + 4, MMGetHandleSize(RL(sp))); SetResErr(noErr); return sp + 4; }
     WL(sp + 4, rr ? (rr->off == ~0UL ? MMGetHandleSize(rr->h) : rr->len) : (ULONG)-1);
     SetResErr(rr ? noErr : resNotFound);
     return sp + 4;
@@ -481,6 +604,14 @@ static ULONG T_GetResInfo(Regs *r, ULONG sp)
 {
     RFile *f;
     RRef *rr = ByHandle(RL(sp + 12), &f);
+    int si = rr ? -1 : FindStandIn(RL(sp + 12));
+    if (si >= 0) {                              /* a System-file stand-in: no name */
+        if (RL(sp)) WB(RL(sp), 0);
+        if (RL(sp + 4)) WL(RL(sp + 4), StandIn[si].type);
+        if (RL(sp + 8)) WW(RL(sp + 8), StandIn[si].id);
+        SetResErr(noErr);
+        return sp + 16;
+    }
     if (!rr) { SetResErr(resNotFound); return sp + 16; }
     if (RL(sp)) memcpy((void *)RL(sp), rr->name, rr->name[0] + 1);
     if (RL(sp + 4)) WL(RL(sp + 4), rr->type);
@@ -525,6 +656,9 @@ static MacHandle GetInd(ResType t, int idx, int one)
             if (Files[i].refs[j].type == t && ++n == idx) {
                 RRef *rr = &Files[i].refs[j];
                 if (RB(LM_ResLoad)) LoadRef(rr, &Files[i]);
+                else if (!rr->h) rr->h = MMNewEmptyHandle();   /* ResLoad off: an empty handle, as GetResource
+                                                                 * gives (ClarisWorks 2.1 sizes its CODE through
+                                                                 * them; nil made it "modified by a virus") */
                 SetResErr(noErr);
                 return rr->h;
             }
@@ -533,8 +667,43 @@ static MacHandle GetInd(ResType t, int idx, int one)
     SetResErr(resNotFound);
     return 0;
 }
-static ULONG T_GetIndResource(Regs *r, ULONG sp) { WL(sp + 6, GetInd(RL(sp + 2), SW(sp), 0)); return sp + 6; }
-static ULONG T_Get1IndResource(Regs *r, ULONG sp) { WL(sp + 6, GetInd(RL(sp + 2), SW(sp), 1)); return sp + 6; }
+/* GetIndResource also finds the System file's resources, after the program's own. The system's definition
+ * procedures exist here as stand-ins: Microsoft Excel 4.0 takes GetIndResource('MDEF', 1) as the menu
+ * definition its own MDEF passes every message to (nil: a call through address 0 at the first
+ * mouse-down in the menu bar). */
+static ULONG T_GetIndResource(Regs *r, ULONG sp)
+{
+    extern int TraceOn;
+    ULONG type = RL(sp + 2), h = GetInd(type, SW(sp), 0);
+    if (!h && SW(sp) >= 1 && !GetInd(type, 1, 0) ? SW(sp) == 1 : 0) {
+        extern ULONG StdMDEFHandle(void), StdWDEFHandle(void), StdSBarHandle(void);
+        if (type == 0x4D444546) h = StdMDEFHandle();            /* 'MDEF' */
+        else if (type == 0x57444546) h = StdWDEFHandle();       /* 'WDEF' */
+        else if (type == 0x43444546) h = StdSBarHandle();       /* 'CDEF' */
+        if (h) SetResErr(noErr);
+    }
+    if (TraceOn) Log("  GetIndResource '%c%c%c%c' %d -> %08lX\n", (int)(type >> 24), (int)(type >> 16 & 255), (int)(type >> 8 & 255), (int)(type & 255), SW(sp), h);
+    WL(sp + 6, h);
+    return sp + 6;
+}
+/* Get1IndResource with the System file current (UseResFile(0)): the system's definition procedures, as
+ * above. Microsoft Excel 5.0 gets the system MDEF and MBDF this way; given the program's own 'MDEF'
+ * (a JMP it never fills in) its menu definition jumped to address 0 at the first click in the menu bar */
+static ULONG T_Get1IndResource(Regs *r, ULONG sp)
+{
+    ULONG type = RL(sp + 2), h = 0;
+    if (SysCur && SW(sp) == 1) {
+        extern ULONG StdMDEFHandle(void), StdWDEFHandle(void), StdCDEFHandle(void), StdMBDFHandle(void);
+        if (type == 0x4D444546) h = StdMDEFHandle();            /* 'MDEF' */
+        else if (type == 0x4D424446) h = StdMBDFHandle();       /* 'MBDF' */
+        else if (type == 0x57444546) h = StdWDEFHandle();       /* 'WDEF' */
+        else if (type == 0x43444546) h = StdCDEFHandle();       /* 'CDEF' */
+        if (h) SetResErr(noErr);
+    }
+    if (!h) h = GetInd(type, SW(sp), 1);
+    WL(sp + 6, h);
+    return sp + 6;
+}
 
 static ULONG T_OpenResFile(Regs *r, ULONG sp)
 {
@@ -543,8 +712,9 @@ static ULONG T_OpenResFile(Regs *r, ULONG sp)
     int n = pn[0] < 63 ? pn[0] : 63, ref;
     memcpy(name, pn + 1, n);
     name[n] = 0;
-    strcpy(path, AppDir);
-    AddPart(path, name, sizeof path - 6);
+    if (memchr(pn + 1, ':', pn[0]))             /* a Mac path (X-Wing: ":X-Wing Data:X-Wing Patches") */
+        FileMacPath((ULONG)pn, path, sizeof path - 6, name);
+    else { strcpy(path, AppDir); AddPart(path, name, sizeof path - 6); }
     strcat(path, ".rsrc");
     ref = ResOpenFork(path, name);
     WW(sp + 4, ref ? ref : -1);

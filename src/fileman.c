@@ -306,6 +306,16 @@ static LONG DirID(const char *rel)
 /* FindFolder's Desktop Folder: a dirID of its own that leads to the program directory. With ROOTID
  * Photoshop 4.0 took the program directory for the Desktop ("Select "Desktop"") */
 #define DESKID 0x7FFF0002L
+/* and its Preferences folder the same way: "Preferences" in the root, which leads to the program
+ * directory too. As the root itself, Microsoft Excel 4.0 built the path "Volume::Excel Settings (4)"
+ * from it (it climbs from the folder to the root and never expects to start there) and said
+ * "Filename is not valid" at every quit */
+#define PREFID 0x7FFF0003L
+#define PREFNAME "Preferences"
+/* (Microsoft Excel 5.0 does the same with its temporary files: "Volume::B7B10000") */
+#define TEMPID 0x7FFF0004L
+#define TEMPNAME "Temporary Items"
+#define IsSysDir(id) ((ULONG)(id) == (ULONG)DESKID || (ULONG)(id) == (ULONG)PREFID || (ULONG)(id) == (ULONG)TEMPID)
 /* Working directories: a WD refnum stands for one directory (OpenWD, and the default directory as
  * GetVol reports it). WDBASE - dirID, so -0x4002 .. -0x40A1. The default directory is set by
  * (H)SetVol: Civilization II sets it to its Support folder and opens INTER.DAT with vRef 0, dirID 0. */
@@ -315,7 +325,7 @@ static LONG DirID(const char *rel)
 static LONG DefDir = ROOTID;
 static LONG DirFor(WORD vref, LONG dirid)
 {
-    if (dirid == DESKID) return ROOTID;
+    if (IsSysDir(dirid)) return ROOTID;
     if (vref == CDVREF && CDRoot > 0 && (dirid == 0 || dirid == ROOTID || dirid == 1)) return CDRoot;
     if (dirid) return dirid;
     if (IsWD(vref)) return WDBASE - vref;
@@ -351,6 +361,19 @@ static int MacToAmiga(ULONG pname, LONG dirid, char *out, int outsize, char *lea
         if (IsCDName(mac, i)) { rel[0] = CDMARK; rel[1] = 0; }
     }
     if (mac[i] == ':') i++;
+    if (i && !rel[0]) {                                 /* "Volume:Preferences:..." (see PREFID), unless there is such a drawer */
+        static const char *const sys[2] = { PREFNAME, TEMPNAME };
+        int k;
+        for (k = 0; k < 2; k++) {
+            int sl = strlen(sys[k]);
+            char t[300]; BPTR l;
+            if (strnicmp(mac + i, sys[k], sl) || (mac[i + sl] != ':' && mac[i + sl])) continue;
+            strncpy(t, AppDir, sizeof t - 20); t[sizeof t - 20] = 0; AddPart(t, (STRPTR)sys[k], sizeof t);
+            if ((l = Lock((STRPTR)t, ACCESS_READ))) UnLock(l);
+            else { i += sl; if (mac[i] == ':') i++; }
+            break;
+        }
+    }
     rr = rel;
     if (rel[0] == CDMARK) { base = CDDir; rr = rel + 1; }
     out[0] = 0;
@@ -406,14 +429,23 @@ static void SaveFInfo(const char *path, ULONG type, ULONG creator)
 /* the Finder info entry (ID 9: type, creator ...) of an AppleDouble header file "._NAME", as
  * MacBrowse writes them with MODE DOUBLE (InstallGame): SimCity 2000's cities had no type without it,
  * and its Open box turned every one of them down */
+static int LoadAppleDoubleFile(const char *ad, ULONG *type, ULONG *creator);
+/* ... or of "NAME.rsrc", when the resource fork was unpacked as an AppleDouble file: Prince of Persia
+ * takes only data files of type 'PPgf', and fell back from its colour pictures to the 1-bit ones */
 static int LoadAppleDouble(const char *path, ULONG *type, ULONG *creator)
 {
     char ad[310];
+    strncpy(ad, path, 300); ad[300] = 0;
+    { char *leaf = (char *)FilePart((STRPTR)ad); memmove(leaf + 2, leaf, strlen(leaf) + 1); leaf[0] = '.'; leaf[1] = '_'; }
+    if (LoadAppleDoubleFile(ad, type, creator)) return 1;
+    strncpy(ad, path, 300); ad[300] = 0; strcat(ad, ".rsrc");
+    return LoadAppleDoubleFile(ad, type, creator);
+}
+static int LoadAppleDoubleFile(const char *ad, ULONG *type, ULONG *creator)
+{
     UBYTE h[26 + 12 * 8], fi[8];
     BPTR f;
     int ok = 0, i, n;
-    strncpy(ad, path, 300); ad[300] = 0;
-    { char *leaf = (char *)FilePart((STRPTR)ad); memmove(leaf + 2, leaf, strlen(leaf) + 1); leaf[0] = '.'; leaf[1] = '_'; }
     if (!(f = Open((STRPTR)ad, MODE_OLDFILE))) return 0;
     if (Read(f, h, sizeof h) >= 26 && (h[0] << 24 | h[1] << 16 | h[2] << 8 | h[3]) == 0x00051607) {
         n = h[24] << 8 | h[25];
@@ -618,7 +650,16 @@ static WORD OpenFork(const char *path, const char *leaf, LONG dirid, int perm, i
 #define PB_POSOFF 46
 #define PB_DIRID 48
 
-static void Done(Regs *r, WORD e) { WW(r->a[0] + PB_RESULT, e); RES(r, e); }
+static void Done(Regs *r, WORD e)
+{
+    extern int TraceOn;
+    if (TraceOn) {                                      /* TRACE: every parameter-block call's result */
+        ULONG pb = r->a[0];
+        UBYTE *n = (UBYTE *)RL(pb + PB_NAME);
+        Log("  PB done: err %d vref %d idx %d dirID %ld name \"%.*s\"\n", e, SW(pb + PB_VREF), SW(pb + 28), RL(pb + PB_DIRID), n && (ULONG)n > 0x1000 ? n[0] : 0, n && (ULONG)n > 0x1000 ? (char *)n + 1 : "");
+    }
+    WW(r->a[0] + PB_RESULT, e); RES(r, e);
+}
 static LONG PBDir(ULONG pb, UWORD t) { return DirFor(SW(pb + PB_VREF), (t & 0x200) ? (LONG)RL(pb + PB_DIRID) : 0); }
 
 static void T_Open(Regs *r, UWORD t)
@@ -629,6 +670,16 @@ static void T_Open(Regs *r, UWORD t)
     LONG d = PBDir(pb, t);
     MacToAmiga(RL(pb + PB_NAME), d, path, sizeof path, leaf);
     if (RB(RL(pb + PB_NAME) + 1) == '.') {                      /* a driver: ".Sound", ".AppleCD" ... */
+        UBYTE *dn = (UBYTE *)RL(pb + PB_NAME);
+        /* the CD's driver, when there is a CD: its control and status calls go to the .AppleCD
+         * stand-in (T_Control/T_Status). X-Wing opens it by name and says "Couldn't find the
+         * X-Wing CD" when that fails */
+        if (CDDir[0] && dn[0] == 8 && !strnicmp((char *)dn + 1, ".AppleCD", 8)) {
+            WW(pb + PB_REF, CDDRVREF);
+            Log("PBOpen driver .AppleCD -> refnum %d\n", CDDRVREF);
+            Done(r, noErr);
+            return;
+        }
         Log("PBOpen driver %.*s: not available\n", RB(RL(pb + PB_NAME)), (char *)RL(pb + PB_NAME) + 1);
         Done(r, (WORD)-28);                                     /* notOpenErr */
         return;
@@ -804,6 +855,7 @@ static void T_SetVol(Regs *r, UWORD t)
     if (d >= ROOTID && d < NumDirs) DefDir = d;
     Done(r, noErr);
 }
+static ULONG MacDate(const struct DateStamp *ds);
 static void T_GetVInfo(Regs *r, UWORD t)
 {
     ULONG pb = r->a[0];
@@ -811,7 +863,8 @@ static void T_GetVInfo(Regs *r, UWORD t)
     int cd = 0;
     if (idx > (CDDir[0] ? 2 : 1)) { Done(r, nsvErr); return; }     /* one volume, two with CD= */
     if (idx == 2) cd = 1;
-    else if (idx == 0 && SW(pb + PB_VREF) == CDVREF && CDDir[0]) cd = 1;
+    else if (idx == 0 && (SW(pb + PB_VREF) == CDVREF || SW(pb + PB_VREF) == CDDRIVE) && CDDir[0])
+        cd = 1;                                 /* a drive number works as a vRefNum (X-Wing asks by drive) */
     else if (idx < 0 && RL(pb + PB_NAME) && RB(RL(pb + PB_NAME))) {     /* by name */
         UBYTE *n = (UBYTE *)RL(pb + PB_NAME);
         int k = n[0], v = 0;
@@ -834,7 +887,31 @@ static void T_GetVInfo(Regs *r, UWORD t)
         PutVolName(pb);
         WW(pb + PB_VREF, VREF);
     }
-    WL(pb + 30, 0); WL(pb + 34, 0);             /* dates */
+    {   /* dates: the volume's creation date (MacHFS-Handler gives a mounted Mac CD its HFS drCrDate)
+         * and the root's modification date. X-Wing compares its CD's dates and said "the application
+         * program has somehow become corrupt" with 0 */
+        ULONG cr = 0, md = 0;
+        BPTR l = Lock((STRPTR)(cd ? CDDir : AppDir), SHARED_LOCK);
+        if (l) {
+            struct InfoData *id = AllocVec(sizeof *id, MEMF_ANY);
+            struct FileInfoBlock *fib = AllocDosObject(DOS_FIB, 0);
+            BPTR root = ParentDir(l), up;
+            while (root && (up = ParentDir(root))) { UnLock(root); root = up; }
+            if (!root) root = DupLock(l);
+            if (id && Info(root, id) && id->id_VolumeNode) {
+                struct DeviceList *dl = (struct DeviceList *)BADDR(id->id_VolumeNode);
+                cr = MacDate(&dl->dl_VolumeDate);
+            }
+            if (fib && Examine(root, fib)) md = MacDate(&fib->fib_Date);
+            if (!cr) cr = md;
+            if (!md) md = cr;
+            if (fib) FreeDosObject(DOS_FIB, fib);
+            if (id) FreeVec(id);
+            UnLock(root);
+            UnLock(l);
+        }
+        WL(pb + 30, cr); WL(pb + 34, md);
+    }
     WW(pb + 38, cd ? 0x0080 : 0);               /* attributes: a CD is locked by hardware (bit 7; Warcraft II 1.23 checks it) */
     WW(pb + 40, 8);                             /* files in root */
     WW(pb + 42, 0);
@@ -1066,6 +1143,23 @@ static void T_HFSDispatch(Regs *r, UWORD t)
     }
     case 0x01: {                                        /* OpenWD(ioVRefNum, ioWDDirID [, name]) -> WD refnum */
         LONG d = DirFor(SW(pb + PB_VREF), RL(pb + PB_DIRID));
+        UBYTE *wn = (UBYTE *)RL(pb + PB_NAME);
+        if ((ULONG)wn > 0x1000 && wn[0] && !(wn[0] == 1 && wn[1] == ':')) {
+            /* a directory by name or path. A folder that is not there is an error: told it had opened
+             * "Excel Startup Folder (5)", Microsoft Excel 5.0 opened every file of the program
+             * directory as a document at start-up */
+            char path[300], rel[256];
+            BPTR l;
+            struct FileInfoBlock *fib;
+            int isdir = 0;
+            MacToAmiga((ULONG)wn, d, path, sizeof path, 0);
+            if ((l = Lock((STRPTR)path, ACCESS_READ))) {
+                if ((fib = AllocDosObject(DOS_FIB, 0))) { isdir = Examine(l, fib) && fib->fib_DirEntryType > 0; FreeDosObject(DOS_FIB, fib); }
+                UnLock(l);
+            }
+            if (!isdir) { Log("OpenWD \"%.*s\": no such folder\n", wn[0], (char *)wn + 1); Done(r, -120); break; }   /* dirNFErr */
+            if (RelOf(path, rel, sizeof rel)) { LONG nd = rel[0] ? DirID(rel) : ROOTID; if (nd >= ROOTID) d = nd; }
+        }
         WW(pb + PB_VREF, d > ROOTID && d < NumDirs ? WDOf(d) : VREF);
         Done(r, noErr);
         break;
@@ -1109,13 +1203,15 @@ static void T_HFSDispatch(Regs *r, UWORD t)
                 if (pr[0] == CDMARK && !pr[1]) par = CDRoot > 0 ? CDRoot : ROOTID;
                 if (par < 0) par = ROOTID;
             }
-            WB(pb + 30, 0x10); if (RL(pb + PB_DIRID) != (ULONG)DESKID) WL(pb + PB_DIRID, id);
+            WB(pb + 30, 0x10); if (!IsSysDir(RL(pb + PB_DIRID))) WL(pb + PB_DIRID, id); else par = ROOTID;
             WL(pb + 100, par);                           /* ioDrParID */
             if (RL(pb + PB_NAME)) {                      /* and its name, as the Mac gives it (Photoshop 4.0 titles
                                                           * its "Select ..." button from it; it said "Desktop") */
                 const char *nm = id > ROOTID && id < NumDirs ? (const char *)FilePart((STRPTR)DirPath[id]) : "";
                 UBYTE *o = (UBYTE *)RL(pb + PB_NAME);
                 if (RL(pb + PB_DIRID) == (ULONG)DESKID) memcpy(o, "\016Desktop Folder", 15);
+                else if (RL(pb + PB_DIRID) == (ULONG)PREFID) { o[0] = sizeof PREFNAME - 1; memcpy(o + 1, PREFNAME, o[0]); }
+                else if (RL(pb + PB_DIRID) == (ULONG)TEMPID) { o[0] = sizeof TEMPNAME - 1; memcpy(o + 1, TEMPNAME, o[0]); }
                 else if (nm[0] && nm[0] != CDMARK) { o[0] = strlen(nm) > 31 ? 31 : strlen(nm); memcpy(o + 1, nm, o[0]); }
                 else memcpy(o, VOLNAME, VOLNAME[0] + 1);
             }
@@ -1159,7 +1255,39 @@ static void T_HFSDispatch(Regs *r, UWORD t)
     }
     case 0x0A: Done(r, noErr); break;                   /* SetCatInfo */
     case 0x1A: T_Open(r, 0xA200); break;                /* OpenDF */
+    case 0x10: case 0x11: Done(r, noErr); break;        /* LockRng, UnlockRng: one program, nobody to lock out (Excel 4.0 locks a range before it saves) */
+    case 0x18: {                                        /* PBCatSearch: no matches (the search is done) */
+        static int n;
+        ULONG i1 = RL(pb + 40), i2 = RL(pb + 44);   /* ioSearchInfo1/2 (ioMatchPtr 24, counts 28/32, bits 36) */
+        if (n++ < 4) {
+            ULONG ft = i1 ? RL(i1 + 32) : 0, fc = i1 ? RL(i1 + 36) : 0, mt = i2 ? RL(i2 + 32) : 0;
+            UBYTE *nm = i1 ? (UBYTE *)RL(i1 + 18) : 0;
+            Log("PBCatSearch bits $%08lX type '%.4s' creator '%.4s' (mask $%08lX) name \"%.*s\": no matches\n",
+                RL(pb + 36), (char *)&ft, (char *)&fc, mt, nm ? nm[0] : 0, nm ? (char *)nm + 1 : "");
+        }
+        WL(pb + 32, 0);                                 /* ioActMatchCount */
+        Done(r, -39);                                   /* eofErr: the whole catalog was searched */
+        break;
+    }
     case 0x05: CatMove(r); break;                       /* PBCatMove */
+    case 0x06: {                                        /* PBDirCreate(name, vRefNum, dirID) -> ioDirID: ClarisImpact's
+                                                         * preferences folder */
+        ULONG pb = r->a[0];
+        char path[300], leaf[64];
+        const char *rel;
+        BPTR l;
+        WORD e = noErr;
+        MacToAmiga(RL(pb + PB_NAME), PBDir(pb, 0xA200), path, sizeof path, leaf);
+        if ((l = Lock((STRPTR)path, ACCESS_READ))) e = dupFNErr;
+        else if (!(l = CreateDir((STRPTR)path))) e = ioErr;
+        if (l) UnLock(l);
+        rel = path + strlen(AppDir);
+        while (*rel == '/') rel++;
+        if (e != ioErr) WL(pb + 48, DirID(rel));
+        Log("PBDirCreate \"%s\" -> dir %ld (err %d)\n", rel, e == ioErr ? 0 : DirID(rel), e);
+        Done(r, e);
+        break;
+    }
     case 0x38: T_Open(r, 0xA200); break;                /* PBHOpenDeny: deny modes are not enforced (Photoshop 4.0) */
     case 0x39: T_Open(r, 0xA20A); break;                /* PBHOpenRFDeny */
     case 0x1B: {                                        /* MakeFSSpec (PB form) */
@@ -1332,6 +1460,31 @@ static ULONG T_HighLevelFS(Regs *r, ULONG sp)
         WW(LM_ResErr, ref ? noErr : fnfErr);
         return sp + 6;
     }
+    case 0x9: {                                         /* FSpRename(spec, newName) */
+        char to[300];
+        UBYTE *nn = (UBYTE *)RL(sp);
+        SpecPath(RL(sp + 4), path, leaf);
+        strcpy(to, path);
+        *(char *)FilePart((STRPTR)to) = 0;
+        { int k = strlen(to); memcpy(to + k, nn + 1, nn[0]); to[k + nn[0]] = 0; }
+        WW(sp + 8, MoveFile3(path, to));
+        return sp + 8;
+    }
+    case 0xF: {                                         /* FSpExchangeFiles(source, dest): the contents
+                                                         * swap, by three renames (Microsoft Excel 5.0's
+                                                         * Registration Database) */
+        char other[300], tmp[310], l2[64];
+        WORD e;
+        SpecPath(RL(sp + 4), path, leaf);
+        SpecPath(RL(sp), other, l2);
+        sprintf(tmp, "%s.xchg", path);
+        e = MoveFile3(path, tmp);
+        if (!e) e = MoveFile3(other, path);
+        if (!e) e = MoveFile3(tmp, other);
+        Log("FSpExchangeFiles \"%s\" <-> \"%s\" (err %d)\n", leaf, l2, e);
+        WW(sp + 8, e);
+        return sp + 8;
+    }
     }
     Fatal("HighLevelFSDispatch selector %ld not implemented", r->d[0] & 0xF);
     return sp;
@@ -1360,6 +1513,12 @@ static ULONG T_HCreateResFile(Regs *r, ULONG sp)
 }
 
 /* HOpenResFile(vRef, dirID, name, perm): refnum */
+/* a Mac pathname with colons (":X-Wing Data:X-Wing Patches") as an Amiga path, for OpenResFile */
+void FileMacPath(ULONG pname, char *out, int outsize, char *leaf)
+{
+    MacToAmiga(pname, 0, out, outsize, leaf);
+}
+
 static ULONG T_HOpenResFile(Regs *r, ULONG sp)
 {
     char path[300], leaf[64];
@@ -1394,7 +1553,7 @@ static ULONG T_AliasDispatch(Regs *r, ULONG sp)
         ULONG ty = RL(sp + 10);
         Log("FindFolder '%c%c%c%c' -> the program directory\n", (int)(ty >> 24), (int)(ty >> 16 & 255), (int)(ty >> 8 & 255), (int)(ty & 255));
         WW(RL(sp + 4), VREF);
-        WL(RL(sp), ty == 0x6465736BUL ? DESKID : ROOTID);   /* 'desk': its own dirID (DirFor) */
+        WL(RL(sp), ty == 0x6465736BUL ? DESKID : ty == 0x70726566UL ? PREFID : ty == 0x74656D70UL ? TEMPID : ROOTID);   /* 'desk', 'pref': their own dirIDs (DirFor) */
         WW(sp + 16, noErr);
         return sp + 16;
     }
@@ -1496,6 +1655,13 @@ void FileInstallTraps(void)
 {
     DirPath[ROOTID][0] = 0;
     if (CDDir[0]) { char m[2] = { CDMARK, 0 }; CDRoot = DirID(m); }
+    if (!CDDir[0]) {
+        /* an empty unit table when there is no CD: Microsoft Excel 5.0 goes through it at start-up
+         * looking for a mail driver; with UTableBase 0 and no entries its loop ran down from
+         * address -4 through all of memory */
+        ULONG ut = MMNewPtr(64 * 4, 1);
+        if (ut) { WL(0x11C, ut); WW(0x1D2, 64); }
+    }
     if (CDDir[0]) {
         /* a unit table (UTableBase $11C, UnitNtryCnt $1D2) whose entry for the CD volume's driver
          * refnum holds a DCE pointing at a driver header named ".AppleCD". Warcraft II 1.23 finds
@@ -1510,6 +1676,34 @@ void FileInstallTraps(void)
             WW(RL(dceh) + 24, CDDRVREF);                /* dCtlRefNum */
             WL(ut + 4 * (UWORD)~CDDRVREF, dceh);
             WL(0x11C, ut); WW(0x1D2, NUNITS);
+        }
+        {   /* the drive queue (DrvQHdr $308: qFlags, qHead, qTail) with the CD's drive: a DrvQEl
+             * (4 flag bytes before it; qLink, qType 1, dQDrive, dQRefNum, dQFSID, dQDrvSz, dQDrvSz2).
+             * X-Wing opens .AppleCD and then looks in the drive queue for a drive of that driver;
+             * with an empty queue it said "Couldn't find the X-Wing CD". */
+            ULONG dq = MMNewPtr(4 + 16, 1);
+            if (dq) {
+                ULONG el = dq + 4;
+                WL(dq, 0x00080000);                     /* flags: a non-ejectable disk in place */
+                WL(el, 0); WW(el + 4, 1); WW(el + 6, CDDRIVE); WW(el + 8, CDDRVREF); WW(el + 10, 0);
+                WW(el + 12, 0xFFFF); WW(el + 14, 0x000F);   /* size in blocks (low, high word): ~1 GB */
+                WW(0x308, 0); WL(0x30A, el); WL(0x30E, el);
+            }
+        }
+        {   /* the volume queue (VCBQHdr $356: qFlags, qHead, qTail) with a VCB for the CD: qLink,
+             * qType, vcbFlags, vcbSigWord 'BD', ..., vcbAtrb (locked), vcbVN at 44, vcbDrvNum 72,
+             * vcbDRefNum 74, vcbFSID 76, vcbVRefNum 78. Programs that found the CD's drive in the
+             * drive queue look here for the volume on it. */
+            ULONG v = MMNewPtr(178, 1);
+            if (v) {
+                memset((void *)v, 0, 178);
+                WW(v + 8, 0x4244); WW(v + 18, 0x0080);
+                WW(v + 26, 65535); WL(v + 28, 4096);
+                {   int n = strlen(CDName); if (n > 27) n = 27;
+                    WB(v + 44, n); memcpy((void *)(v + 45), CDName, n); }
+                WW(v + 72, CDDRIVE); WW(v + 74, CDDRVREF); WW(v + 78, CDVREF);
+                WW(0x356, 0); WL(0x358, v); WL(0x35C, v);
+            }
         }
     }
     SetOS(0xA000, T_Open);

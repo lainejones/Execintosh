@@ -223,8 +223,9 @@ static void PortClip(ULONG port, R4 *c)
 {
     R4 v, k;
     Bits b;
-    RdRect(port + 16, c);
-    RgnBox(RL(port + 24), &v); RSect(c, &v);
+    /* not portRect: QuickDraw clips to visRgn, clipRgn and the bits' bounds only. Microsoft Excel 4.0
+     * leaves the portRect of its offscreen port empty - its toolbar buttons stayed undrawn (noise) */
+    RgnBox(RL(port + 24), c);
     RgnBox(RL(port + 28), &k); RSect(c, &k);
     BitsOf(port + 2, &b);
     v.t = b.top; v.l = b.left; v.b = b.bottom; v.r = b.right;
@@ -711,6 +712,10 @@ static void QDCopyBits2(ULONG srcbm, ULONG dstbm, ULONG srcr, ULONG dstr, int mo
         sprintf(m, "copybits %d-bit base $%08lX rb %ld (%ld,%ld)-(%ld,%ld) -> %d-bit rb %ld %s (%ld,%ld)-(%ld,%ld) mode %d%s", s.depth, (ULONG)s.base, (long)s.rb,
             (long)sr.l, (long)sr.t, (long)sr.r, (long)sr.b, d.depth, (long)d.rb, d.base == Screen ? "screen" : "off",
             (long)dr.l, (long)dr.t, (long)dr.r, (long)dr.b, mode, mask ? " mask" : ""); CurTrapLog(m); } }
+    { extern int TraceOn; static int nd; if (TraceOn && nd < 6 && d.base == Screen && s.base != Screen && s.depth == 8 && s.rb <= 40) { nd++;
+        Log("  src bits $%08lX: rowBytes $%04X pmVersion %d packType %d pixelType %d pixelSize %d cmpCount %d cmpSize %d pmTable $%08lX; data %08lX %08lX %08lX %08lX\n", srcbm, RW(srcbm + 4), RW(srcbm + 14), RW(srcbm + 16), RW(srcbm + 30), RW(srcbm + 32), RW(srcbm + 34), RW(srcbm + 36), RL(srcbm + 42),
+            RL((ULONG)s.base), RL((ULONG)s.base + 4), RL((ULONG)s.base + 8), RL((ULONG)s.base + 12));
+        if ((RW(srcbm + 4) & 0x8000) && RL(srcbm + 42) && RL(RL(srcbm + 42))) { ULONG ct = RL(RL(srcbm + 42)); Log("  its table: seed $%08lX flags $%04X size %d; %04X:%04X %04X %04X, %04X:%04X %04X %04X\n", RL(ct), RW(ct + 4), SW(ct + 6), RW(ct + 8), RW(ct + 10), RW(ct + 12), RW(ct + 14), RW(ct + 16), RW(ct + 18), RW(ct + 20), RW(ct + 22)); } } }
     if (CopyBitsDebug > 0) {
         CopyBitsDebug--;
         Log("CopyBits d(%d,%d,%d,%d) s(%d,%d,%d,%d) %d-bit->%d-bit dstbase %s mode %d mask %s -> clip (%d,%d,%d,%d)\n",
@@ -1180,6 +1185,7 @@ static ULONG T_ClipRect(Regs *r, ULONG sp)
 {
     ULONG p = ThePort(), a = RL(sp);
     RgnSet(RL(p + 28), SW(a), SW(a + 2), SW(a + 4), SW(a + 6));
+    { extern int TraceOn; if (TraceOn) Log("  ClipRect port $%08lX (%d,%d)-(%d,%d)\n", p, SW(a + 2), SW(a), SW(a + 6), SW(a + 4)); }
     return sp + 4;
 }
 static void CopyRgnH(ULONG s, ULONG d)
@@ -1191,7 +1197,12 @@ static void CopyRgnH(ULONG s, ULONG d)
     if (MMSetHandleSize(d, n)) return;
     memcpy((void *)RL(d), (void *)RL(s), n);
 }
-static ULONG T_SetClip(Regs *r, ULONG sp) { CopyRgnH(RL(sp), RL(ThePort() + 28)); return sp + 4; }
+static ULONG T_SetClip(Regs *r, ULONG sp)
+{
+    CopyRgnH(RL(sp), RL(ThePort() + 28));
+    { extern int TraceOn; if (TraceOn) { R4 x; RgnBox(RL(sp), &x); Log("  SetClip port $%08lX from $%08lX (%d,%d)-(%d,%d)\n", ThePort(), RL(sp), x.l, x.t, x.r, x.b); } }
+    return sp + 4;
+}
 static ULONG T_GetClip(Regs *r, ULONG sp) { CopyRgnH(RL(ThePort() + 28), RL(sp)); return sp + 4; }
 
 static ULONG T_PenSize(Regs *r, ULONG sp) { ULONG p = ThePort(); WW(p + 52, SW(sp)); WW(p + 54, SW(sp + 2)); return sp + 4; }
@@ -1785,7 +1796,9 @@ static ULONG T_FillPoly(Regs *r, ULONG sp) { PolyDraw(RL(sp + 4), 3, RL(sp)); re
 
 static ULONG T_CopyBits(Regs *r, ULONG sp)
 {
+    extern void WinSBarsAfterCopy(ULONG dstBits, ULONG dstRect);
     QDCopyBits(RL(sp + 18), RL(sp + 14), RL(sp + 10), RL(sp + 6), SW(sp + 4), RL(sp));
+    WinSBarsAfterCopy(RL(sp + 14), RL(sp + 6));
     return sp + 22;
 }
 /* StdBits(srcBits, srcRect, dstRect, mode, maskRgn): the CopyBits bottleneck, into the current port
@@ -1835,7 +1848,13 @@ static ULONG T_ScrollRect(Regs *r, ULONG sp)
 /* regions */
 static ULONG T_NewRgn(Regs *r, ULONG sp) { WL(sp, NewRgnH()); return sp; }
 static ULONG T_DisposeRgn(Regs *r, ULONG sp) { if (RL(sp)) MMDisposeHandle(RL(sp)); return sp + 4; }
-static ULONG T_CopyRgn(Regs *r, ULONG sp) { CopyRgnH(RL(sp + 4), RL(sp)); return sp + 8; }
+static ULONG T_CopyRgn(Regs *r, ULONG sp)
+{
+    extern int TraceOn;
+    CopyRgnH(RL(sp + 4), RL(sp));
+    if (TraceOn) { R4 d; RgnBox(RL(sp), &d); Log("  CopyRgn $%08lX -> $%08lX (%d,%d)-(%d,%d)\n", RL(sp + 4), RL(sp), d.l, d.t, d.r, d.b); }
+    return sp + 8;
+}
 static ULONG T_SetEmptyRgn(Regs *r, ULONG sp) { RgnSet(RL(sp), 0, 0, 0, 0); return sp + 4; }
 static ULONG T_SetRectRgn(Regs *r, ULONG sp) { RgnSet(RL(sp + 8), SW(sp + 4), SW(sp + 6), SW(sp), SW(sp + 2)); return sp + 12; }
 static ULONG T_RectRgn(Regs *r, ULONG sp)
@@ -1851,8 +1870,16 @@ static ULONG T_OffsetRgn(Regs *r, ULONG sp)
 {
     ULONG h = RL(sp + 4);
     if (RgnIsRect(h)) {
-        R4 x; RgnBox(h, &x);
-        if (!REmpty(&x)) RgnSet(h, x.t + SW(sp), x.l + SW(sp + 2), x.b + SW(sp), x.r + SW(sp + 2));
+        /* the box words plus the offset, 16-bit, as on the Mac: a wide-open region moved by SetOrigin's
+         * amount wraps and is moved back again. ClarisImpact offsets its window's wide-open clipRgn by
+         * -19 and +19; kept as "empty" after the first, the clip stayed empty and no click in the
+         * drawing area counted. Only the empty region (all zero) stays as it is. */
+        ULONG p = RL(h);
+        WORD dv = SW(sp), dh = SW(sp + 2);
+        if (p && (RW(p + 2) | RW(p + 4) | RW(p + 6) | RW(p + 8))) {
+            WW(p + 2, (UWORD)(SW(p + 2) + dv)); WW(p + 4, (UWORD)(SW(p + 4) + dh));
+            WW(p + 6, (UWORD)(SW(p + 6) + dv)); WW(p + 8, (UWORD)(SW(p + 8) + dh));
+        }
     } else {
         RgnB a;
         RgnDecode(h, &a);
@@ -1888,16 +1915,30 @@ static void RgnOpTrap(ULONG sp, int op)
     RgnEncode(&d, hd);
     RgnFree(&a); RgnFree(&b); RgnFree(&d);
 }
+/* TRACE: a region operation's operands and result (boxes) */
+static void TraceRgn3(const char *op, ULONG sp, int pre)
+{
+    extern int TraceOn;
+    static R4 a, b;
+    R4 d;
+    if (!TraceOn) return;
+    if (pre) { RgnBox(RL(sp + 8), &a); RgnBox(RL(sp + 4), &b); return; }
+    RgnBox(RL(sp), &d);
+    Log("  %s $%08lX (%d,%d)-(%d,%d), $%08lX (%d,%d)-(%d,%d) -> $%08lX (%d,%d)-(%d,%d) [clip $%08lX]\n", op, RL(sp + 8), a.l, a.t, a.r, a.b,
+        RL(sp + 4), b.l, b.t, b.r, b.b, RL(sp), d.l, d.t, d.r, d.b, ThePort() ? RL(ThePort() + 28) : 0);
+}
 static ULONG T_SectRgn(Regs *r, ULONG sp)
 {
+    TraceRgn3("SectRgn", sp, 1);
     if (RgnIsRect(RL(sp + 8)) && RgnIsRect(RL(sp + 4))) {
         R4 a, b; RgnBox(RL(sp + 8), &a); RgnBox(RL(sp + 4), &b); RSect(&a, &b);
         RgnSet(RL(sp), a.t, a.l, a.b, a.r);
     } else RgnOpTrap(sp, RGN_SECT);
+    TraceRgn3("SectRgn", sp, 0);
     return sp + 12;
 }
-static ULONG T_UnionRgn(Regs *r, ULONG sp) { RgnOpTrap(sp, RGN_UNION); return sp + 12; }
-static ULONG T_DiffRgn(Regs *r, ULONG sp) { RgnOpTrap(sp, RGN_DIFF); return sp + 12; }
+static ULONG T_UnionRgn(Regs *r, ULONG sp) { TraceRgn3("UnionRgn", sp, 1); RgnOpTrap(sp, RGN_UNION); TraceRgn3("UnionRgn", sp, 0); return sp + 12; }
+static ULONG T_DiffRgn(Regs *r, ULONG sp) { TraceRgn3("DiffRgn", sp, 1); RgnOpTrap(sp, RGN_DIFF); TraceRgn3("DiffRgn", sp, 0); return sp + 12; }
 static ULONG T_XorRgn(Regs *r, ULONG sp) { RgnOpTrap(sp, RGN_XOR); return sp + 12; }
 static ULONG T_PtInRgn(Regs *r, ULONG sp)
 {
@@ -1912,6 +1953,7 @@ static ULONG T_PtInRgn(Regs *r, ULONG sp)
         BOOLRES(sp + 8, RgnContains(&a, v, hh));
         RgnFree(&a);
     }
+    { extern int TraceOn; if (TraceOn) { R4 x; RgnBox(h, &x); ULONG p = ThePort(), fw = RL(0x9D6); RgnBox(h, &x); Log("  PtInRgn (%d,%d) in $%08lX (%d,%d)-(%d,%d)%s -> %d [port $%08lX vis $%08lX clip $%08lX; front $%08lX struc $%08lX cont $%08lX upd $%08lX]\n", hh, v, h, x.l, x.t, x.r, x.b, RgnIsRect(h) ? "" : " (shaped)", RB(sp + 8), p, p ? RL(p + 24) : 0, p ? RL(p + 28) : 0, fw, fw ? RL(fw + 114) : 0, fw ? RL(fw + 118) : 0, fw ? RL(fw + 122) : 0); } }
     return sp + 8;
 }
 static ULONG T_RectInRgn(Regs *r, ULONG sp)
@@ -1992,6 +2034,31 @@ static ULONG T_BitMapToRegion(Regs *r, ULONG sp)
     return sp + 8;
 }
 
+/* CopyMask(srcBits, maskBits, dstBits, srcRect, maskRect, dstRect): srcCopy where the 1-bit mask is
+ * set. The mask's set pixels become a region moved to dstRect and CopyBits does the rest (no
+ * stretching of the mask). Microsoft Excel 5.0 builds its toolbar buttons with it: they were empty. */
+static ULONG T_CopyMask(Regs *r, ULONG sp)
+{
+    ULONG dr = RL(sp), mr = RL(sp + 4), rgn = 0;
+    Bits m;
+    RgnB g;
+    BitsOf(RL(sp + 16), &m);
+    if (m.depth == 1 && (rgn = MMNewHandle(10, 1))) {
+        RgnFromBits(&g, m.base, m.rb, m.top, m.left, m.bottom, m.right);
+        RgnOffset(&g, SW(dr) - SW(mr), SW(dr + 2) - SW(mr + 2));
+        RgnEncode(&g, rgn);
+        RgnFree(&g);
+    }
+    QDCopyBits(RL(sp + 20), RL(sp + 12), RL(sp + 8), dr, 0, rgn);
+    if (rgn) MMDisposeHandle(rgn);
+    return sp + 24;
+}
+
+/* PixMap32Bit(pmHandle): BOOLEAN - is the PixMap's base address a 32-bit one that needs SwapMMUMode?
+ * Never here. The trap being there is how a program finds 32-Bit QuickDraw: without it Prince of
+ * Persia took the machine for a black-and-white one and ran from its 1-bit pictures. */
+static ULONG T_PixMap32Bit(Regs *r, ULONG sp) { WW(sp + 4, 0); return sp + 4; }
+
 /* coordinates */
 static void Bounds(ULONG p, WORD *t, WORD *l)
 {
@@ -2051,8 +2118,22 @@ void QDRestoreColor(ULONG spec, int back)
     if (back) SetBk(p, RW(spec + 2), RW(spec + 4), RW(spec + 6));
     else SetFg(p, RW(spec + 2), RW(spec + 4), RW(spec + 6));
 }
-static ULONG T_RGBForeColor(Regs *r, ULONG sp) { ULONG c = RL(sp); SetFg(ThePort(), RW(c), RW(c + 2), RW(c + 4)); return sp + 4; }
-static ULONG T_RGBBackColor(Regs *r, ULONG sp) { ULONG c = RL(sp); SetBk(ThePort(), RW(c), RW(c + 2), RW(c + 4)); return sp + 4; }
+static ULONG T_RGBForeColor(Regs *r, ULONG sp)
+{
+    extern int TraceOn;
+    ULONG c = RL(sp);
+    SetFg(ThePort(), RW(c), RW(c + 2), RW(c + 4));
+    if (TraceOn) Log("  RGBForeColor %04X %04X %04X port $%08lX (%s) fgColor %ld\n", RW(c), RW(c + 2), RW(c + 4), ThePort(), IsCPort(ThePort()) ? "colour" : "old", RL(ThePort() + 80));
+    return sp + 4;
+}
+static ULONG T_RGBBackColor(Regs *r, ULONG sp)
+{
+    extern int TraceOn;
+    ULONG c = RL(sp);
+    SetBk(ThePort(), RW(c), RW(c + 2), RW(c + 4));
+    if (TraceOn) Log("  RGBBackColor %04X %04X %04X port $%08lX (%s) bkColor %ld\n", RW(c), RW(c + 2), RW(c + 4), ThePort(), IsCPort(ThePort()) ? "colour" : "old", RL(ThePort() + 84));
+    return sp + 4;
+}
 static ULONG T_GetForeColor(Regs *r, ULONG sp)
 {
     ULONG p = ThePort(), c = RL(sp);
@@ -2084,11 +2165,31 @@ static ULONG T_BackColor(Regs *r, ULONG sp)
     else WL(p + 84, RL(sp));
     return sp + 4;
 }
-static ULONG T_Color2Index(Regs *r, ULONG sp) { ULONG c = RL(sp); WL(sp + 4, Color2Idx(RW(c), RW(c + 2), RW(c + 4))); return sp + 4; }
+static ULONG T_Color2Index(Regs *r, ULONG sp)
+{
+    extern int TraceOn;
+    ULONG c = RL(sp);
+    WL(sp + 4, Color2Idx(RW(c), RW(c + 2), RW(c + 4)));
+    if (TraceOn) Log("  Color2Index %04X %04X %04X -> %ld\n", RW(c), RW(c + 2), RW(c + 4), RL(sp + 4));
+    return sp + 4;
+}
+/* InvertColor(VAR c): the complement, as the device's colour table has it. Microsoft Excel 4.0 builds
+ * its cell colours with it */
+static ULONG T_InvertColor(Regs *r, ULONG sp)
+{
+    extern int TraceOn;
+    ULONG c = RL(sp), e;
+    UWORD or_ = RW(c), og = RW(c + 2), ob = RW(c + 4);
+    e = DevCT() + 8 + (Color2Idx((UWORD)~or_, (UWORD)~og, (UWORD)~ob) & 0xFF) * 8;
+    WW(c, RW(e + 2)); WW(c + 2, RW(e + 4)); WW(c + 4, RW(e + 6));
+    if (TraceOn) Log("  InvertColor %04X %04X %04X -> %04X %04X %04X\n", or_, og, ob, RW(c), RW(c + 2), RW(c + 4));
+    return sp + 4;
+}
 static ULONG T_Index2Color(Regs *r, ULONG sp)
 {
     ULONG e = DevCT() + 8 + (RL(sp + 4) & 0xFF) * 8, c = RL(sp);
     WW(c, RW(e + 2)); WW(c + 2, RW(e + 4)); WW(c + 4, RW(e + 6));
+    { extern int TraceOn; if (TraceOn) Log("  Index2Color %ld -> %04X %04X %04X\n", RL(sp + 4), RW(c), RW(c + 2), RW(c + 4)); }
     return sp + 8;
 }
 static ULONG T_GetCTable(Regs *r, ULONG sp)
@@ -2254,14 +2355,23 @@ static void ITabUpdate(ULONG t, ULONG ct, int lo, int hi)
 static void ITabCheck(void)
 {
     ULONG gd, ith, t;
+    static ULONG lastfull, nfull;
     if (!ITabDirty || !MainGD || !(gd = RL(MainGD))) return;
-    ITabDirty = 0;
     ith = RL(gd + 6);
     if (!ITFull && ITHi >= ITLo && ITHi - ITLo < 16 && ITLo > 0 && ITHi < 255 && ith && (t = RL(ith))
         && MMGetHandleSize(ith) >= 6 + 4096)
         ITabUpdate(t, DevCT(), ITLo, ITHi);
-    else
+    else {
+        /* a full rebuild at most every 30 ticks: X-Wing sets all 256 colours and asks for the device
+         * every frame of its fades and in flight, and a rebuild per frame took seconds each (its flight
+         * never showed). The table stays marked dirty, so the next ask after the colours settle gets
+         * it right; only a program that reads gdITable itself in a fade sees it up to 30 ticks old. */
+        ULONG now = RL(0x16A);
+        if (nfull && now - lastfull < 30) return;
+        lastfull = now; nfull++;
         ITabBuild(ith, DevCT());
+    }
+    ITabDirty = 0;
     if (ith && (t = RL(ith))) WL(t, RL(DevCT()));      /* (the table's seed: the colours it was made for) */
     ITFull = 0; ITLo = 256; ITHi = -1;
 }
@@ -2765,8 +2875,22 @@ ULONG QDMainDevice(void) { return MainGD; }
 void QDSetPort(ULONG p) { SetThePort(p); }
 void QDFrameRectAt(ULONG a) { R4 x; RdRect(a, &x); FrameR(x); }
 void QDInitCPort(ULONG p) { InitColorPort(p); }
+void QDOpenOldPort(ULONG p) { ULONG save = ThePort(); WL(p + 24, 0); WL(p + 28, 0); InitOldPort(p); if (save) SetThePort(save); }   /* an old-style GrafPort on the screen (window.c: GetWMgrPort) */
 ULONG QDNewRgn(void) { return NewRgnH(); }
 void QDRgnSet(ULONG h, WORD t, WORD l, WORD b, WORD r) { RgnSet(h, t, l, b, r); }
+/* a region handle from region data as a picture holds it (size word first), moved by dv, dh (pict.c:
+ * the mask of a BitsRgn/PackBitsRgn) */
+ULONG QDRgnFromData(const UBYTE *data, ULONG size, int dv, int dh)
+{
+    ULONG h = size >= 10 ? MMNewHandle(size, 0) : 0;
+    if (!h) return 0;
+    memcpy((void *)RL(h), data, size);
+    if (dv || dh) {
+        if (RgnIsRect(h)) { R4 x; RgnBox(h, &x); RgnSet(h, x.t + dv, x.l + dh, x.b + dv, x.r + dh); }
+        else { RgnB a; RgnDecode(h, &a); RgnOffset(&a, dv, dh); RgnEncode(&a, h); RgnFree(&a); }
+    }
+    return h;
+}
 
 void QDInstallTraps(void)
 {
@@ -2846,6 +2970,8 @@ void QDInstallTraps(void)
     SetTB(0xA8EB, T_StdBits);
     SetTB(0xA8EF, T_ScrollRect);
     SetTB(0xA8D7, T_BitMapToRegion);
+    SetTB(0xA817, T_CopyMask);
+    SetTB(0xAB03, T_PixMap32Bit);
     SetTB(0xA8D8, T_NewRgn);
     SetTB(0xA8D9, T_DisposeRgn);
     SetTB(0xA8DC, T_CopyRgn);
@@ -2881,6 +3007,7 @@ void QDInstallTraps(void)
     SetTB(0xA863, T_BackColor);
     SetTB(0xAA33, T_Color2Index);
     SetTB(0xAA34, T_Index2Color);
+    SetTB(0xAA35, T_InvertColor);
     SetTB(0xAA18, T_GetCTable);
     SetTB(0xAA24, T_DisposeCTable);
     SetTB(0xAA28, T_GetCTSeed);

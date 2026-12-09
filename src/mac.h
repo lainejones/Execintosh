@@ -154,6 +154,9 @@ extern ULONG HeapLo, HeapHi;
 
 /* res.c */
 int ResOpenFork(const char *path, const char *macname);
+void FileMacPath(ULONG pname, char *out, int outsize, char *leaf);
+const UBYTE *TextSysFOND(WORD fam, ULONG *len);
+const UBYTE *TextSysFontRes(ULONG type, WORD id, ULONG *len);
 void ResInstallTraps(void);
 void ResCleanup(void);
 MacHandle ResGet(ResType type, WORD id, int one);

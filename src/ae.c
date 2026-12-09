@@ -15,17 +15,21 @@ extern ULONG Call68kStack(ULONG addr, ULONG args, ULONG nbytes);
 #define errAEDescNotFound (-1701)
 #define errAEEventNotHandled (-1708)
 
-static struct { ULONG cls, id, handler, refcon; } H[16];
+static struct { ULONG cls, id, handler, refcon; } H[256];   /* (Microsoft Excel 5.0 installs about 230) */
 static int NH;
 int AEPending = 1;              /* the 'oapp' event is still to be delivered */
 
 /* fill an EventRecord with the pending high-level event; returns 1 if there was one */
-int AENextEvent(ULONG e)
+static int AEFill(ULONG e, int peek)
 {
     int i, have = 0;
     if (!AEPending) return 0;
     for (i = 0; i < NH; i++) if (H[i].cls == kAEvt && H[i].id == kOApp) have = 1;
     if (!have) return 0;                    /* no handler (yet): nothing to deliver */
+    if (peek) {
+        WW(e, 23); WL(e + 2, kAEvt); WL(e + 6, RL(LM_Ticks)); WL(e + 10, kOApp); WW(e + 14, 0);
+        return 1;
+    }
     AEPending = 0;
     WW(e, 23);                              /* kHighLevelEvent */
     WL(e + 2, kAEvt);                       /* message = event class */
@@ -35,6 +39,10 @@ int AENextEvent(ULONG e)
     Log("AppleEvent: delivering 'aevt'/'oapp'\n");
     return 1;
 }
+int AENextEvent(ULONG e) { return AEFill(e, 0); }
+/* EventAvail: the pending 'oapp' is seen but stays (Microsoft Excel 5.0 waits for it with
+ * EventAvail(highLevelEventMask) before taking it) */
+int AEPeekEvent(ULONG e) { return AEFill(e, 1); }
 
 static ULONG Desc(ULONG type)
 {
@@ -52,8 +60,8 @@ static ULONG T_Pack8(Regs *r, ULONG sp)
         ULONG cls = RL(sp + 14), id = RL(sp + 10);
         int i;
         for (i = 0; i < NH; i++) if (H[i].cls == cls && H[i].id == id) break;
-        if (i == NH && NH < 16) NH++;
-        if (i < 16) { H[i].cls = cls; H[i].id = id; H[i].handler = RL(sp + 6); H[i].refcon = RL(sp + 2); }
+        if (i == NH && NH < 256) NH++;
+        if (i < 256) { H[i].cls = cls; H[i].id = id; H[i].handler = RL(sp + 6); H[i].refcon = RL(sp + 2); }
         Log("AEInstallEventHandler '%c%c%c%c'/'%c%c%c%c'\n", (int)(cls >> 24), (int)(cls >> 16 & 255), (int)(cls >> 8 & 255),
             (int)(cls & 255), (int)(id >> 24), (int)(id >> 16 & 255), (int)(id >> 8 & 255), (int)(id & 255));
         WW(sp + pop, noErr);

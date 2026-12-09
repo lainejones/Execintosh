@@ -351,6 +351,18 @@ static void T_CTB(Regs *r, UWORD t)
         r->d[0] = res;
         return;
     }
+    if ((sel >> 8) == 2 || (sel >> 8) == 3) {
+        /* Terminal Manager (2) and File Transfer Manager (3): no tools of those kinds here. Before this
+         * they went through the Connection Manager's switch by the low byte; ClarisWorks 2.1's
+         * communications window got -1 as its file transfer record and divided by zero */
+        switch (sel) {
+        case 0x031F: res = -1; break;                   /* (its tool by name): none */
+        case 0x0302: res = 0; break;                    /* (its New): no record */
+        default: res = 0;
+        }
+        r->d[0] = res;
+        return;
+    }
     switch (sel & 0xFF) {
     case 0x01: res = 0; break;                          /* InitCM */
     case 0x06:                                          /* CMGetToolName(procID, VAR name) */

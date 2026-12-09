@@ -121,6 +121,10 @@ static void T_LwrText(Regs *r, UWORD t)
  * dayOfWeek with 1 = Sunday) and DateToSeconds (A0 -> D0); Microsoft Word 5.1 */
 static int LeapY(int y) { return (y % 4 == 0 && y % 100 != 0) || y % 400 == 0; }
 static const UBYTE MonthLen[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+/* ReadDateTime(A0 = VAR seconds): the clock as the Time global has it; SetDateTime is not ours to do.
+ * Microsoft Excel 5.0 reads it for a workbook's Summary Info. */
+static void T_ReadDateTime(Regs *r, UWORD t) { if (r->a[0]) WL(r->a[0], RL(LM_Time)); r->d[0] = 0; }
+static void T_SetDateTime(Regs *r, UWORD t) { r->d[0] = 0; }
 static ULONG T_Secs2Date(Regs *r, ULONG sp)
 {
     ULONG s = r->d[0], days = s / 86400, rem = s % 86400, p = r->a[0];
@@ -271,8 +275,9 @@ static void T_Gestalt(Regs *r, UWORD t)
     case OST('k','b','d',' '): v = 2; break;
     case OST('o','s',' ',' '): v = 0x0F; break;
     case OST('h','d','w','r'): v = 0; break;
-    case OST('s','n','d',' '): v = 0x0803; break;            /* Sound Manager: stereo, mixing, several channels
-                                                                (no SndPlayDoubleBuffer, no input) */
+    case OST('s','n','d',' '): v = 0x1C03; break;            /* Sound Manager 3.0: stereo, mixing, SndPlayDoubleBuffer,
+                                                                several channels, 16-bit audio (no input). X-Wing says
+                                                                "Couldn't find Sound Manager 3.0" with only $803 */
     default: ok = 0;
     }
     Log("Gestalt '%c%c%c%c' -> %s $%lX\n", (int)(sel >> 24), (int)(sel >> 16 & 255), (int)(sel >> 8 & 255),
@@ -342,6 +347,14 @@ static void T_PostEvent(Regs *r, UWORD t)
     extern int InputPost(UWORD what, ULONG msg);
     RES(r, InputPost((UWORD)r->a[0], r->d[0]));
 }
+/* ReadXPRam (A0 = buffer, D0 = count << 16 | address): parameter RAM as after a reset, all zero.
+ * Microsoft Excel 5.0 reads it at start */
+static void T_ReadXPRam(Regs *r, UWORD t)
+{
+    ULONG n = r->d[0] >> 16, i;
+    for (i = 0; i < n && i < 256; i++) WB(r->a[0] + i, 0);
+    RES(r, noErr);
+}
 static void T_GetOSEvent(Regs *r, UWORD t)
 {
     if (InputEvent(r->a[0], r->d[0], (t & 0xFF) == 0x30)) { RES(r, 0); return; }   /* 0x30 = OSEventAvail */
@@ -364,13 +377,19 @@ static ULONG T_GetNextEvent(Regs *r, ULONG sp)
     /* the Mac's order: activate events, then the queue (mouse, keys), then update events - an update
      * the program does not clear (SimCity 2000's newspaper loop ignores the other windows' updates)
      * must not hide the mouse clicks behind it */
-    if (!peek && (AENextEvent(RL(sp)) || WinNextEvent(RL(sp), RW(sp + 4) & (1 << 8)))) { BOOLRES(sp + 6, 1); return sp + 6; }
+    /* the high-level event only for a mask that asks for it (bit 10): Microsoft Excel 5.0 lost its 'oapp' to a call without it and then waited for it with EventAvail */
+    if (!peek && (((RW(sp + 4) & 0x0400) && AENextEvent(RL(sp))) || WinNextEvent(RL(sp), RW(sp + 4) & (1 << 8)))) { BOOLRES(sp + 6, 1); return sp + 6; }
+    { extern int AEPeekEvent(ULONG e); if (peek && (RW(sp + 4) & 0x0400) && AEPeekEvent(RL(sp))) { BOOLRES(sp + 6, 1); return sp + 6; } }
     if (!InputEvent(RL(sp), RW(sp + 4), 1) && !peek && WinNextEvent(RL(sp), RW(sp + 4) & (1 << 6))) { BOOLRES(sp + 6, 1); return sp + 6; }
     if (InputEvent(RL(sp), RW(sp + 4), peek)) {
         extern int TraceOn;
         if (TraceOn) Log("  %s -> event %d at %d,%d (mask $%04X)\n", peek ? "EventAvail" : "GetNextEvent", RW(RL(sp)), SW(RL(sp) + 12), SW(RL(sp) + 10), RW(sp + 4));
         BOOLRES(sp + 6, 1); return sp + 6;
     }
+    /* EventAvail sees a pending update event too (it stays until BeginUpdate): Prince of Persia redraws
+     * its whole window only on EventAvail(updateMask) - without it a new scene showed just where
+     * something moved, over the old picture */
+    if (peek && WinNextEvent(RL(sp), RW(sp + 4) & (1 << 6))) { BOOLRES(sp + 6, 1); return sp + 6; }
     NullEvent(RL(sp)); BOOLRES(sp + 6, 0); return sp + 6;
 }
 static ULONG T_WaitNextEvent(Regs *r, ULONG sp)
@@ -389,8 +408,13 @@ static ULONG T_WaitNextEvent(Regs *r, ULONG sp)
         BOOLRES(sp + 14, ((res >> 24) & 0xFF) != 0);
         return sp + 14;
     }
-    if (AENextEvent(RL(sp + 8)) || WinNextEvent(RL(sp + 8), RW(sp + 12) & (1 << 8)) || InputEvent(RL(sp + 8), RW(sp + 12), 0)
-        || WinNextEvent(RL(sp + 8), RW(sp + 12) & (1 << 6))) { BOOLRES(sp + 14, 1); return sp + 14; }
+    if (((RW(sp + 12) & 0x0400) && AENextEvent(RL(sp + 8))) || WinNextEvent(RL(sp + 8), RW(sp + 12) & (1 << 8)) || InputEvent(RL(sp + 8), RW(sp + 12), 0)
+        || WinNextEvent(RL(sp + 8), RW(sp + 12) & (1 << 6))) {
+        extern int TraceOn;
+        if (TraceOn) Log("  WaitNextEvent -> event %d at %d,%d (mask $%04X)\n", RW(RL(sp + 8)), SW(RL(sp + 8) + 12), SW(RL(sp + 8) + 10), RW(sp + 12));
+        BOOLRES(sp + 14, 1); return sp + 14;
+    }
+    { extern int TraceOn; static int n; if (TraceOn && !(n++ & 63)) Log("  WaitNextEvent: null (mask $%04X, button %d)\n", RW(sp + 12), InputButton()); }
     NullEvent(RL(sp + 8)); BOOLRES(sp + 14, 0); return sp + 14;
 }
 static ULONG T_Button(Regs *r, ULONG sp) { BOOLRES(sp, InputButton()); return sp; }
@@ -611,7 +635,7 @@ static ULONG T_Pack6(Regs *r, ULONG sp)
     case 4: WW(sp, 0); return sp;               /* IUMetric: FALSE */
     case 6: WL(sp + 2, IntlRes(SW(sp))); return sp + 2;   /* IUGetIntl(theID): Handle */
     case 8: return sp + 10;                     /* IUSetIntl(refNum, theID, intlHandle): ignored */
-    case 10: case 12: {                         /* IUMag(ID)String(aPtr, bPtr, aLen, bLen): -1/0/1 */
+    case 10: case 12: case 18: {                /* (18: Microsoft Excel 5.0 calls it with IUMagString's arguments where 10 would do) */                         /* IUMag(ID)String(aPtr, bPtr, aLen, bLen): -1/0/1 */
         const UBYTE *a = (const UBYTE *)RL(sp + 8), *b = (const UBYTE *)RL(sp + 4);
         int la = RW(sp + 2), lb = RW(sp), i, res = 0;
         for (i = 0; i < la && i < lb && !res; i++) {
@@ -888,6 +912,7 @@ static ULONG T_PtInRect(Regs *r, ULONG sp)
     ULONG rc = RL(sp);
     WORD v = SW(sp + 4), h = SW(sp + 6);
     BOOLRES(sp + 8, v >= TOP(rc) && v < BOT(rc) && h >= LEFT(rc) && h < RIGHT(rc));
+    { extern int TraceOn; if (TraceOn) Log("  PtInRect (%d,%d) in (%d,%d)-(%d,%d) -> %d\n", h, v, LEFT(rc), TOP(rc), RIGHT(rc), BOT(rc), RB(sp + 8)); }
     return sp + 8;
 }
 static ULONG T_EqualPt(Regs *r, ULONG sp) { BOOLRES(sp + 8, RL(sp) == RL(sp + 4)); return sp + 8; }
@@ -985,6 +1010,7 @@ static ULONG T_OSDispatch(Regs *r, ULONG sp)
 {
     UWORD sel = RW(sp);
     ULONG a = sp + 2;
+    { extern int TraceOn; if (TraceOn) Log("  OSDispatch selector $%02X: %08lX %08lX %08lX\n", sel, RL(a), RL(a + 4), RL(a + 8)); }
     switch (sel) {
     case 0x37:                                          /* GetCurrentProcess(VAR psn) */
         WL(RL(a), 0); WL(RL(a) + 4, 2); WW(a + 4, 0); return a + 4;
@@ -1030,8 +1056,28 @@ static ULONG T_OSDispatch(Regs *r, ULONG sp)
         static int said; if (!said++) Log("OSDispatch $0002 (old MultiFinder call): result 0\n");
         WL(a, 0); return a;
     }
-    case 0x35: case 0x46:                               /* GetProcessSerialNumberFromPortName, GetPortNameFrom-
-                                                         * ProcessSerialNumber (2 pointers): no PPC ports (Word 5.1) */
+    case 0x46: {                                        /* GetPortNameFromProcessSerialNumber(VAR portName, psn):
+                                                         * the program's own port as the Process Manager names
+                                                         * it - the program's name, by creator and type 'ep01'.
+                                                         * Microsoft Excel 4.0 ignores an error here and copies
+                                                         * the name out of the record: left unfilled, a garbage
+                                                         * length byte took 254 bytes over its p-code stack frame
+                                                         * and Excel hung after its start-up window */
+        ULONG pn = RL(a + 4);
+        int n = RB(LM_CurApName);
+        if (n > 32) n = 32;
+        if (pn) {
+            memset((void *)pn, 0, 72);
+            WW(pn, 0);                                  /* nameScript: smRoman */
+            WB(pn + 2, n); memcpy((void *)(pn + 3), (void *)(LM_CurApName + 1), n);
+            WW(pn + 36, 1);                             /* portKindSelector: ppcByCreatorAndType */
+            WL(pn + 38, 0x3F3F3F3F); WL(pn + 42, 0x65703031);   /* '????', 'ep01' */
+        }
+        WW(a + 8, 0);
+        return a + 8;
+    }
+    case 0x35:                                          /* GetProcessSerialNumberFromPortName(portName, VAR psn):
+                                                         * no other program's ports (Word 5.1) */
         WW(a + 8, (UWORD)-903); return a + 8;           /* noPortErr */
     case 0x45:                                          /* GetSpecificHighLevelEvent(filter, data, VAR err): none */
         if (RL(a)) WW(RL(a), (UWORD)-1); WW(a + 12, 0); return a + 12;
@@ -1048,11 +1094,60 @@ static ULONG T_OSDispatch(Regs *r, ULONG sp)
     return sp;
 }
 
-/* Pack7: NumToString (0: d0 -> a0), StringToNum (1: a0 -> d0); selector word on the stack */
+/* SANE's string-to-decimal scan (PStr2Dec / CStr2Dec): from s[*idx] (0-based) skip blanks, read
+ * [sign] digits [. digits] [e [sign] digits] into the decimal record d (sgn byte, exp word, sig: length
+ * and up to 20 digits, leading zeros dropped, "0" for zero, "N0011" when there is no number). *idx
+ * goes past the number (unchanged without one); *valid: the scan reached the end of the string. */
+static void Str2Dec(const UBYTE *s, int len, int *idx, ULONG d, int *valid)
+{
+    int i = *idx, neg = 0, seen = 0, nd = 0, exp = 0;
+    char dig[20];
+    while (i < len && (s[i] == ' ' || s[i] == '\t')) i++;
+    if (i < len && (s[i] == '+' || s[i] == '-')) neg = s[i++] == '-';
+    for (; i < len && s[i] >= '0' && s[i] <= '9'; i++) {
+        seen = 1;
+        if (nd || s[i] != '0') { if (nd < 20) dig[nd++] = s[i]; else exp++; }
+    }
+    if (i < len && s[i] == '.') {
+        for (i++; i < len && s[i] >= '0' && s[i] <= '9'; i++) {
+            seen = 1;
+            if (nd || s[i] != '0') { if (nd < 20) { dig[nd++] = s[i]; exp--; } }
+            else exp--;
+        }
+    }
+    if (seen && i < len && (s[i] == 'e' || s[i] == 'E')) {
+        int j = i + 1, en = 0, ex = 0;
+        if (j < len && (s[j] == '+' || s[j] == '-')) en = s[j++] == '-';
+        if (j < len && s[j] >= '0' && s[j] <= '9') {
+            for (; j < len && s[j] >= '0' && s[j] <= '9'; j++) if (ex < 10000) ex = ex * 10 + (s[j] - '0');
+            exp += en ? -ex : ex;
+            i = j;
+        }
+    }
+    *valid = i >= len;
+    if (!seen) { WB(d, 0); WB(d + 1, 0); WW(d + 2, 0); WB(d + 4, 5); memcpy((void *)(d + 5), "N0011", 5); return; }
+    *idx = i;
+    if (!nd) { dig[nd++] = '0'; exp = 0; }
+    WB(d, neg); WB(d + 1, 0); WW(d + 2, (UWORD)exp); WB(d + 4, nd); memcpy((void *)(d + 5), dig, nd);
+}
+/* Pack7: NumToString (0: d0 -> a0), StringToNum (1: a0 -> d0), PStr2Dec (2), CStr2Dec (4); selector
+ * word on the stack */
 static ULONG T_Pack7(Regs *r, ULONG sp)
 {
     UWORD sel = RW(sp);
     UBYTE *s = (UBYTE *)r->a[0];
+    if (sel == 2 || sel == 4) {                     /* (s, VAR index, VAR d, VAR validPrefix): ClarisWorks' cells */
+        ULONG str = RL(sp + 14), ip = RL(sp + 10);
+        int idx, valid, len;
+        const UBYTE *p;
+        if (sel == 2) { p = (const UBYTE *)str + 1; len = RB(str); idx = SW(ip) - 1; }
+        else { p = (const UBYTE *)str; len = strlen((const char *)str); idx = SW(ip); }
+        if (idx < 0) idx = 0;
+        Str2Dec(p, len, &idx, RL(sp + 6), &valid);
+        WW(ip, (UWORD)(sel == 2 ? idx + 1 : idx));
+        WB(RL(sp + 2), valid ? 1 : 0);
+        return sp + 18;
+    }
     if (sel == 0) {
         char b[16];
         LONG v = r->d[0];
@@ -1076,7 +1171,9 @@ static ULONG T_Pack14(Regs *r, ULONG sp)
 {
     UWORD d0 = r->d[0];
     ULONG pop = (d0 >> 8) * 2;
-    if ((d0 & 0xFF) == 0x03) { WW(sp + pop, 0); return sp + pop; }      /* HMGetBalloons: false */
+    if ((d0 & 0xFF) == 0x03 || d0 == 0x0007) { WW(sp + pop, 0); return sp + pop; }  /* HMGetBalloons, HMIsBalloon: false */
+    if (d0 == 0x0B01) { WW(sp + pop, (UWORD)-857); return sp + pop; }  /* HMShowBalloon: hmBalloonAborted, none shown
+                                                                         * (ClarisImpact asks on a mouse-down in a document) */
     if (d0 == 0x0200) {                                 /* HMGetHelpMenuHandle(VAR menu): an empty menu */
         static ULONG help;
         if (!help && (help = MMNewHandle(16, 1))) { WW(RL(help), -16490); WL(RL(help) + 10, 0xFFFFFFFF); WB(RL(help) + 14, 0); }
@@ -1155,9 +1252,12 @@ void MiscInstallTraps(void)
     SetTB(0xA830, T_Pack14);
     SetTB(0xA88F, T_OSDispatch);
     SetOS(0xA055, T_StripAddress);
+    SetOS(0xA051, T_ReadXPRam);
     SetOS(0xA054, T_UprString);
     SetOS(0xA056, T_LwrText);
     SetOS(0xA03B, T_Delay);
+    SetOS(0xA039, T_ReadDateTime);
+    SetOS(0xA03A, T_SetDateTime);
     SetOS(0xA077, T_CountADBs);
     SetOS(0xA078, T_GetIndADB);
     SetOS(0xA079, T_ADBErr);            /* GetADBInfo */

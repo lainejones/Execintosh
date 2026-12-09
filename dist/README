@@ -20,8 +20,8 @@ Programs:
                                             runs through a new game to the map and founding the
                                             first city
   Railroad Tycoon                           runs to its game map; laying track works
-  Sid Meier's Pirates! Gold                 a new career: era, nationality, the sword duel, the
-                                            first town and its tavern (sailing not tried yet)
+  Sid Meier's Pirates! Gold                 a new career: era, nationality, the sword duel, towns
+                                            and taverns, sailing the Caribbean
   Lemmings (1.4.2)                          plays, with music
   Marathon (1.2)                            plays, with sound effects (no music)
   Marathon 2: Durandal                      plays, with music and sound
@@ -30,14 +30,27 @@ Programs:
   Dark Castle (3.0.2)                       plays, with sound
   Maelstrom (1.0)                           plays, with sound
   Ms. MacPerson                             plays
+  Prince of Persia                          plays, in colour and in black and white
+  Star Wars: X-Wing (CD)                    intro, concourse, flying in the Proving Ground
   Microsoft Word 5.1                        typing, formatting dialogs, tables, Find/Replace,
                                             Save/Open, Print Preview
+  Microsoft Excel 4.0                       worksheets, formulas, menus and dialogs, Save/Open
+  Microsoft Excel 5.0 (68k)                 workbooks with sheet tabs, toolbars, formulas, Format
+                                            Cells, Save (see below)
+  ClarisWorks 2.1                           word processing, spreadsheet, drawing, painting,
+                                            database
+  ClarisImpact 2.0                          starts, opens a drawing and draws
   Adobe Photoshop 4.0                       painting, selections, layers, filters with plug-ins,
                                             Save/Open in its own dialogs
   Adobe Photoshop 2.0.1 and 3.0.4           start, make and paint an image; 2.0.1 saves and
                                             reopens
 
 Saving and loading, game by game: docs/save-load.md.
+
+Microsoft Excel 5.0 looks for its helper files next to the program: copy the contents of its
+extensions for system folder and VBA Ext 68k folders into the Excel folder itself, but leave out
+Microsoft OLE Extension: Excel tries to load it and starts over. It warns once at start-up that
+object linking and embedding is not available; press Return.
 
 What you need
 

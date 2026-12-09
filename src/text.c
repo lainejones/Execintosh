@@ -157,6 +157,20 @@ static const UBYTE *XGet(ULONG type, WORD id, ULONG *len)
     for (i = 0; i < NXR; i++) if (XR[i].type == type && XR[i].id == id) { *len = XR[i].len; return XR[i].d; }
     return 0;
 }
+/* the FOND of a family from FONTS:Mac (family 0 is Chicago, FOND 16383 in Mac OS 8), or 0 (res.c) */
+const UBYTE *TextSysFOND(WORD fam, ULONG *len)
+{
+    const UBYTE *p;
+    if (!XLoaded) XLoad();
+    if ((p = XGet(0x464F4E44, fam, len))) return p;
+    return fam == 0 ? XGet(0x464F4E44, 16383, len) : 0;
+}
+/* an 'NFNT'/'FONT' from FONTS:Mac by ID, or 0 (res.c) */
+const UBYTE *TextSysFontRes(ULONG type, WORD id, ULONG *len)
+{
+    if (!XLoaded) XLoad();
+    return XGet(type, id, len);
+}
 /* a bitmap font in the program's resources; *len its size */
 static const UBYTE *ProgFont(WORD fam, WORD size, ULONG *len)
 {
@@ -310,10 +324,14 @@ static int MIdx(const UWORD *f, UBYTE c)
     if (c < first || c > last || MOw(f)[c - first] == 0xFFFF) return miss;
     return c - first;
 }
+/* NUL, tab and return are empty and zero wide in the Mac's own fonts; in a font without them they are
+ * not the missing-character box either (Microsoft Excel 4.0 draws its Paste Function rows with the
+ * string's closing NUL: a box after every name) */
+static int MNoGlyph(const UWORD *f, UBYTE c) { return (c == 0 || c == 9 || c == 13) && MIdx(f, c) == FW(f, 2) - FW(f, 1) + 1; }
 static int MWidth(const UWORD *f, const UBYTE *s, int n, UBYTE face)
 {
     int i, w = 0;
-    for (i = 0; i < n; i++) { UWORD ow = MOw(f)[MIdx(f, s[i])]; if (ow != 0xFFFF) w += ow & 0xFF; }
+    for (i = 0; i < n; i++) { UWORD ow = MOw(f)[MIdx(f, s[i])]; if (MNoGlyph(f, s[i])) continue; if (ow != 0xFFFF) w += ow & 0xFF; }
     return w + ((face & 1) ? n : 0);
 }
 /* set the strike bits of each glyph into a 1-bit plane, pen starting at x0 */
@@ -326,7 +344,7 @@ static void MRender(const UWORD *f, const UBYTE *s, int n, UBYTE face, UBYTE *pl
         int g = MIdx(f, s[i]);
         UWORD ow = MOw(f)[g];
         int l0, l1, gx;
-        if (ow == 0xFFFF) continue;
+        if (ow == 0xFFFF || MNoGlyph(f, s[i])) continue;
         /* A space the font marks as missing advances by the missing glyph's width but leaves no ink:
          * so the Mac shows Pirates! Gold's 24-point font, whose missing glyph is a solid bar */
         if ((s[i] == ' ' || s[i] == 0xCA) && g != s[i] - FW(f, 1)) { x += (ow & 0xFF) + ((face & 1) ? 1 : 0); continue; }
@@ -385,10 +403,42 @@ int Roman(const UBYTE *s, int n, UBYTE *out, int max)
     for (i = 0; i < n && o < max - 3; i++) {
         UBYTE c = s[i];
         if (c == 0xC9) { out[o++] = '.'; out[o++] = '.'; out[o++] = '.'; continue; }
+        if (c >= 0x11 && c <= 0x14) { out[o++] = 'M'; continue; }   /* command, check, diamond, apple:
+                                                         * room for the glyph SpecialGlyphs puts there */
         out[o++] = c < 0x80 ? c : RomanHi[c - 0x80];
     }
     return o;
 }
+/* the Mac's command key, check mark, diamond and apple ($11-$14), which the Latin-1 Amiga fonts lack:
+ * Roman put an 'M' in their place; here, after Text() drew the line into the 1-plane bitmap (baseline
+ * at base), each such cell is cleared and the glyph drawn on the baseline. ClarisWorks' Define Fields
+ * dialog showed boxes for its Command-key numbers. */
+static const UWORD GCmd[9] = { 0x6300, 0x9480, 0x9480, 0x7F00, 0x1400, 0x7F00, 0x9480, 0x9480, 0x6300 };
+static const UWORD GCheck[9] = { 0x0040, 0x0080, 0x0080, 0x0100, 0x8100, 0xC200, 0x6200, 0x3400, 0x1800 };
+static const UWORD GDiamond[9] = { 0x0800, 0x1C00, 0x3E00, 0x7F00, 0xFF80, 0x7F00, 0x3E00, 0x1C00, 0x0800 };
+static const UWORD GApple[11] = { 0x0200, 0x0400, 0x3B80, 0x7FC0, 0xFF00, 0xFF00, 0xFF00, 0xFF80, 0x7FC0, 0x7FC0, 0x3B80 };
+static void SpecialGlyphs(const UBYTE *s0, int n0, struct RastPort *rp, UBYTE *plane, int bpr, int rows, int base)
+{
+    UBYTE s[512];
+    int i, o = 0;
+    for (i = 0; i < n0 && o < (int)sizeof s - 3; i++) {
+        UBYTE c = s0[i];
+        if (c >= 0x11 && c <= 0x14) {
+            const UWORD *g = c == 0x11 ? GCmd : c == 0x12 ? GCheck : c == 0x13 ? GDiamond : GApple;
+            int gh = c == 0x14 ? 11 : 9, x0 = o ? TextLength(rp, (STRPTR)s, o) : 0, cw = TextLength(rp, (STRPTR)"M", 1);
+            int y0 = base - gh + 1, x, y;
+            for (y = 0; y < rows; y++) for (x = x0; x < x0 + cw; x++)
+                if (x >= 0 && x < bpr * 8) plane[y * bpr + (x >> 3)] &= ~(0x80 >> (x & 7));
+            for (y = 0; y < gh; y++) for (x = 0; x < 16; x++)
+                if ((g[y] & (0x8000 >> x)) && y0 + y >= 0 && y0 + y < rows && x0 + 1 + x < bpr * 8 && x < cw)
+                    plane[(y0 + y) * bpr + ((x0 + 1 + x) >> 3)] |= 0x80 >> ((x0 + 1 + x) & 7);
+            s[o++] = 'M';
+            continue;
+        }
+        o += Roman(&c, 1, s + o, sizeof s - o);
+    }
+}
+static int HasSpecial(const UBYTE *s, int n) { int i; for (i = 0; i < n; i++) if (s[i] >= 0x11 && s[i] <= 0x14) return 1; return 0; }
 
 int TextWidthOf(const UBYTE *s0, int n0)
 {
@@ -584,6 +634,7 @@ static int TextDraw1(const UBYTE *s0, int n0)
     Text(&RP, (STRPTR)s, n);
     WaitBlit();                                 /* the CPU reads the plane next */
     plane = BM->Planes[0];
+    if (HasSpecial(s0, n0)) SpecialGlyphs(s0, n0, &RP, plane, BM->BytesPerRow, tf->tf_YSize, tf->tf_Baseline);
     TPlot(port, SW(port + 48) - tf->tf_Baseline, SW(port + 50), plane, w, tf->tf_YSize, BM->BytesPerRow);
     x = TextLength(&RP, (STRPTR)s, n);         /* includes the bold smear */
     (void)y;
@@ -685,6 +736,7 @@ int TextRaw(const UBYTE *s0, int n0, int x, int y, int col, int size, int face)
     Move(&RP, 0, tf->tf_Baseline);
     Text(&RP, (STRPTR)s, n);
     WaitBlit();                                 /* the CPU reads the plane next */
+    if (HasSpecial(s0, n0)) SpecialGlyphs(s0, n0, &RP, BM->Planes[0], BM->BytesPerRow, h, tf->tf_Baseline);
     RawPlot(BM->Planes[0], BM->BytesPerRow, w, h, x, y, col);
     return TextLength(&RP, (STRPTR)s, n);
 }

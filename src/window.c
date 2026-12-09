@@ -103,7 +103,18 @@ static ULONG T_InitWindows(Regs *r, ULONG sp)
     WL(LM_WindowList, 0);
     return sp + 0;
 }
-static ULONG T_GetWMgrPort(Regs *r, ULONG sp) { WL(RL(sp), WMgrPort); return sp + 4; }
+/* GetWMgrPort: an old-style GrafPort, as on the Mac (GetCWMgrPort has the colour one). Microsoft Excel
+ * 4.0 takes portBits.bounds from it to place its windows; in the colour port those bytes are the
+ * grafVars handle, and its worksheet window got a bounds rectangle made of half a handle */
+static ULONG T_GetWMgrPort(Regs *r, ULONG sp)
+{
+    extern void QDOpenOldPort(ULONG p);
+    static ULONG old;
+    if (!old && (old = MMNewPtr(108, 1))) QDOpenOldPort(old);
+    WL(RL(sp), old ? old : WMgrPort);
+    return sp + 4;
+}
+static ULONG T_GetCWMgrPort(Regs *r, ULONG sp) { WL(RL(sp), WMgrPort); return sp + 4; }
 
 static void PString(ULONG dst, const UBYTE *s) { memcpy((void *)dst, s, s[0] + 1); }
 
@@ -573,7 +584,17 @@ static ULONG T_HideWindow(Regs *r, ULONG sp)
     if (front) { ULONG f = FrontVisW(); if (f) ActivatePending = f; HiliteFront(); }
     return sp + 4;
 }
-static ULONG T_ShowHide(Regs *r, ULONG sp) { if (RB(sp)) Shown(RL(sp + 2)); else Hidden(RL(sp + 2)); return sp + 6; }
+/* ShowHide(w, show): like the Mac, nothing for a window already shown or hidden, and no activate event
+ * for one it shows. ClarisImpact calls ShowHide(palette, true) on every activate event; each one made
+ * another activate, and mouse clicks never came through */
+static ULONG T_ShowHide(Regs *r, ULONG sp)
+{
+    ULONG w = RL(sp + 2);
+    if (!w || !RB(sp) == !RB(w + W_VIS)) return sp + 6;
+    if (RB(sp)) { ULONG ap = ActivatePending; Shown(w); ActivatePending = ap; }
+    else Hidden(w);
+    return sp + 6;
+}
 static void ToFront(ULONG w)
 {
     ULONG p = RL(LM_WindowList);
@@ -720,7 +741,16 @@ static void VisSync(ULONG w)
     empty = SW(v + 6) <= SW(v + 2) || SW(v + 8) <= SW(v + 4);
     if (RB(w + W_VIS) ? empty : !empty) RecalcVis();
 }
-static ULONG T_BeginUpdate(Regs *r, ULONG sp) { UpdWin = RL(sp); VisSync(UpdWin); return sp + 4; }
+/* BeginUpdate: like the Mac, the update region is empty from here on (the update is being done).
+ * ClarisWorks 2.1 copies its offscreen picture of the window through visRgn minus the update region:
+ * with the update region still full, nothing was copied (no tool panel, no grid) */
+static ULONG T_BeginUpdate(Regs *r, ULONG sp)
+{
+    UpdWin = RL(sp);
+    VisSync(UpdWin);
+    if (UpdWin && RL(UpdWin + W_UPD) && !DLGWIN(UpdWin)) QDRgnSet(RL(UpdWin + W_UPD), 0, 0, 0, 0);
+    return sp + 4;
+}
 static ULONG T_EndUpdate(Regs *r, ULONG sp)
 {
     ULONG w = RL(sp);
@@ -923,6 +953,36 @@ static void AddItem(ULONG mh, const UBYTE *s, int len)
     WL(m + end + 1 + len, 0);
     WB(m + end + 5 + len, 0);
 }
+static void InsertItemAt(ULONG mh, int after, const UBYTE *s, int len);
+/* AppendMenu/InsertMenuItem item text with the Mac's metacharacters: ^icon !mark <style /key, and '('
+ * for a disabled item; the rest is the text. ClarisWorks 2.1's View menu showed its "(-" separator as
+ * text. after < 0: at the end. */
+static void AddMeta(ULONG mh, int after, const UBYTE *s, int len)
+{
+    UBYTE txt[256], icon = 0, key = 0, mark = 0, style = 0;
+    int i, n = 0, dis = 0, idx;
+    for (i = 0; i < len; i++) {
+        UBYTE c = s[i];
+        if (i + 1 < len && (c == '^' || c == '!' || c == '<' || c == '/')) {
+            UBYTE v = s[++i];
+            if (c == '^') icon = v - '0';
+            else if (c == '!') mark = v;
+            else if (c == '/') key = v;
+            else style |= v == 'B' ? 1 : v == 'I' ? 2 : v == 'U' ? 4 : v == 'O' ? 8 : v == 'S' ? 16 : 0;
+        } else if (c == '(') dis = 1;
+        else txt[n++] = c;
+    }
+    if (!n) { txt[n++] = ' '; }
+    if (after < 0) { AddItem(mh, txt, n); idx = CountItems(mh); }
+    else { InsertItemAt(mh, after, txt, n); idx = after + 1; }
+    {   ULONG end, it = ItemAddr(mh, idx, &end), m = RL(mh);
+        if (it && it != ~0UL) {
+            UBYTE l = RB(it);
+            WB(it + 1 + l, icon); WB(it + 2 + l, key); WB(it + 3 + l, mark); WB(it + 4 + l, style);
+        }
+        if (dis && idx < 32) WL(m + 10, RL(m + 10) & ~(1UL << idx));
+    }
+}
 static ULONG T_AppendMenu(Regs *r, ULONG sp)
 {
     UBYTE *s = (UBYTE *)RL(sp);
@@ -930,7 +990,7 @@ static ULONG T_AppendMenu(Regs *r, ULONG sp)
     int i = 1, st = 1;
     for (; i <= s[0] + 1; i++)
         if (i > s[0] || s[i] == ';' || s[i] == '\r') {
-            if (i > st) AddItem(mh, s + st, i - st);
+            if (i > st) AddMeta(mh, -1, s + st, i - st);
             st = i + 1;
         }
     return sp + 8;
@@ -958,7 +1018,7 @@ static ULONG T_InsertMenuItem(Regs *r, ULONG sp)
     if (after < 0) after = 0;
     for (; i <= s[0] + 1; i++)
         if (i > s[0] || s[i] == ';' || s[i] == '\r') {
-            if (i > st) InsertItemAt(mh, after++, s + st, i - st);
+            if (i > st) AddMeta(mh, after++, s + st, i - st);
             st = i + 1;
         }
     return sp + 10;
@@ -1040,17 +1100,29 @@ static ULONG T_DisposeMenu(Regs *r, ULONG sp)
 }
 static ULONG T_ClearMenuBar(Regs *r, ULONG sp) { NumMenus = 0; BuildMenuList(); return sp; }
 static ULONG T_GetMenuHandle(Regs *r, ULONG sp) { int k = MenuIndex(SW(sp)); WL(sp + 2, k >= 0 ? Menus[k] : 0); return sp + 2; }
+/* GetNewMBar, GetMenuBar and SetMenuBar hand a menu list around in the Mac's own layout, as LM MenuList
+ * has it (BuildMenuList): lastMenu (offset of the last bar entry), lastRight, mbResID, 6-byte entries
+ * (handle, left edge); then lastHMenu, menuTitleSave and the submenu entries. Microsoft Excel 4.0 walks
+ * the list GetNewMBar returns itself: with a list of our own shape it took two half handles for a menu,
+ * failed to detach it and said "Not enough memory to run Microsoft Excel". */
 static ULONG T_GetNewMBar(Regs *r, ULONG sp)
 {
     ULONG h = ResGet(0x4D424152, SW(sp), 0), lh = 0;   /* 'MBAR' */
     if (h && RL(h)) {
-        int n = RW(RL(h)), i;
-        lh = MMNewHandle(2 + n * 4, 1);
-        WW(RL(lh), n);
-        for (i = 0; i < n; i++) {
-            ULONG m = ResGet(0x4D454E55, SW(RL(h) + 2 + i * 2), 0);
-            if (m) WL(RL(m) + 6, StubMDEF());
-            WL(RL(lh) + 2 + i * 4, m);
+        int n = RW(RL(h)), i, k = 0;
+        lh = MMNewHandle(6 + n * 6 + 6, 1);
+        if (lh) {
+            ULONG p = RL(lh);
+            for (i = 0; i < n; i++) {
+                ULONG m = ResGet(0x4D454E55, SW(RL(h) + 2 + i * 2), 0);
+                p = RL(lh);
+                if (!m) continue;
+                WL(RL(m) + 6, StubMDEF());
+                WL(p + 6 + k * 6, m); WW(p + 10 + k * 6, 10 + k * 60);
+                k++;
+            }
+            WW(p, k * 6); WW(p + 2, k * 60); WW(p + 4, SW(sp));
+            WW(p + 6 + k * 6, 0); WL(p + 8 + k * 6, 0);   /* no submenus */
         }
     }
     WL(sp + 2, lh);
@@ -1058,25 +1130,32 @@ static ULONG T_GetNewMBar(Regs *r, ULONG sp)
 }
 static ULONG T_SetMenuBar(Regs *r, ULONG sp)
 {
-    ULONG lh = RL(sp);
-    int n, i;
-    if (!lh || !RL(lh)) return sp + 4;
-    n = RW(RL(lh));
+    ULONG lh = RL(sp), p, sz;
+    int n, nh = 0, i;
+    if (!lh || !(p = RL(lh))) return sp + 4;
+    sz = MMGetHandleSize(lh);
+    n = RW(p) / 6;
+    if (6 + (ULONG)n * 6 > sz) n = (sz - 6) / 6;
+    if (6 + (ULONG)n * 6 + 2 <= sz) nh = RW(p + 6 + n * 6) / 6;
+    if (12 + (ULONG)(n + nh) * 6 > sz) nh = 0;
     NumMenus = 0;
-    for (i = 0; i < n && i < MAXMENUS; i++)
-        if (RL(RL(lh) + 2 + i * 4)) { MenuHier[NumMenus] = 0; Menus[NumMenus++] = RL(RL(lh) + 2 + i * 4); }
+    for (i = 0; i < n && NumMenus < MAXMENUS; i++)
+        if (RL(p + 6 + i * 6)) { MenuHier[NumMenus] = 0; Menus[NumMenus++] = RL(p + 6 + i * 6); }
+    for (i = 0; i < nh && NumMenus < MAXMENUS; i++)
+        if (RL(p + 12 + (n + i) * 6)) { MenuHier[NumMenus] = 1; Menus[NumMenus++] = RL(p + 12 + (n + i) * 6); }
     BuildMenuList();
     return sp + 4;
 }
 static ULONG T_GetMenuBar(Regs *r, ULONG sp)
 {
-    ULONG lh = MMNewHandle(2 + NumMenus * 4, 1);
-    int i;
-    if (lh) { WW(RL(lh), NumMenus); for (i = 0; i < NumMenus; i++) WL(RL(lh) + 2 + i * 4, Menus[i]); }
+    ULONG lh, src;
+    BuildMenuList();
+    src = RL(LM_MenuList);
+    lh = MMNewHandle(12 + NumMenus * 6, 1);
+    if (lh && src && RL(src)) memcpy((void *)RL(lh), (void *)RL(src), 12 + NumMenus * 6);
     WL(sp, lh);
     return sp;
-}
-/* ---- CalcVis: a window's visRgn = its port rectangle (global) inside GrayRgn, minus the
+}/* ---- CalcVis: a window's visRgn = its port rectangle (global) inside GrayRgn, minus the
  * visible windows in front of it, in local coordinates ---- */
 
 static void PortGlobal(ULONG w, WORD *t, WORD *l, WORD *b, WORD *rr)
@@ -1272,6 +1351,7 @@ static void Glyph(const UWORD *g, int rows, int x, int y, int c)
 #define MAXWP 96
 static struct { ULONG w; WORD proc; ULONG def; } WP[MAXWP];
 static int WPIdx(ULONG w) { int i; for (i = 0; i < MAXWP; i++) if (WP[i].w == w && w) return i; return -1; }
+ULONG StdWDEFHandle(void);
 static void SetWProc(ULONG w, WORD proc)
 {
     int i = WPIdx(w);
@@ -1281,8 +1361,10 @@ static void SetWProc(ULONG w, WORD proc)
     if ((proc >> 4) > 1) {
         WP[i].def = ResGet(0x57444546, proc >> 4, 0);      /* 'WDEF' */
         if (!WP[i].def) Log("WDEF %d missing: document frame instead\n", proc >> 4);
+        else Log("WDEF %d for window $%08lX: handle $%08lX at $%08lX, +8: $%08lX\n", proc >> 4, w, WP[i].def, RL(WP[i].def), RL(WP[i].def) ? RL(RL(WP[i].def) + 8) : 0);
     }
-    WL(w + 126, WP[i].def);                                 /* windowDefProc */
+    /* windowDefProc: the program's WDEF, or a callable stand-in for the system's (StdWDEFHandle) */
+    WL(w + 126, WP[i].def ? WP[i].def : StdWDEFHandle());
 }
 static int FrameKind(ULONG w)
 {
@@ -1328,6 +1410,7 @@ static LONG CallWDEF(ULONG w, int msg, LONG param)
      * grafVars there its windoid frames went far off the screen. */
     pm = RL(w + 2) ? RL(RL(w + 2)) : 0;
     if (pm) { memcpy(keep, (void *)(w + 8), 8); memcpy((void *)(w + 8), (void *)(pm + 6), 8); }
+    { extern int TraceOn; if (TraceOn) Log("  WDEF call: window $%08lX message %d param $%08lX\n", w, msg, param); }
     res = Call68kStack(RL(def), (ULONG)args, 16);
     if (pm) memcpy((void *)(w + 8), keep, 8);
     QDSetPort(save);
@@ -1554,12 +1637,13 @@ static void DrawCtl(ULONG h);
 static ULONG FrameSig(void)
 {
     static const UBYTE c[][3] = { {0,0,0}, {255,255,255}, {219,215,219}, {154,146,154}, {195,186,195}, {170,162,170},
-                                  {81,77,81}, {235,227,235}, {211,207,211}, {203,195,203}, {195,186,255}, {113,0,195} };
+                                  {81,77,81}, {235,227,235}, {211,207,211}, {203,195,203}, {195,186,255}, {113,0,195}, {136,136,136} };
     ULONG s = 0;
     int i;
     for (i = 0; i < (int)(sizeof c / sizeof c[0]); i++) s = s * 31 + RGB8(c[i][0], c[i][1], c[i][2]);
     return s;
 }
+static ULONG CtlOwnDef(ULONG c);
 static void FramesRecolour(void)
 {
     extern ULONG CTSeed;
@@ -1570,12 +1654,15 @@ static void FramesRecolour(void)
     s = FrameSig();
     if (s == sig) return;
     sig = s;
+    /* the desktop too: its grey is a colour index, which the program's new colours may have turned into
+     * something else (ClarisImpact: a yellow strip beside its window) */
+    DeskArea(0, 0, SCRW, SCRH, 0);
     for (w = RL(LM_WindowList); w; w = RL(w + W_NEXT))
         if (RB(w + W_VIS) && !DLGWIN(w)) {
             ULONG h;
             DrawFrame(w); DrawGrowBox(w);
             for (h = RL(w + W_CTLS); h && RL(h); h = RL(RL(h)))            /* (contrlNext at 0) */
-                if ((CProcID(h) >> 4) == 1 && !RL(RL(h) + 24)) DrawCtl(h);  /* our scroll bars */
+                if ((CProcID(h) >> 4) == 1 && !CtlOwnDef(RL(h))) DrawCtl(h);  /* our scroll bars */
         }
 }
 /* highlighting follows the front window, as ShowWindow/SelectWindow/HideWindow do on the Mac */
@@ -1683,10 +1770,12 @@ static void DrawItem(int item, int hi)
  * tracks it. Microsoft Word 5.1 does this for all its menus - the Command keys, the greyed-out items
  * and the styled ones exist only in its MDEF. Messages: 0 draw, 1 choose, 2 size.
  * MDEF(message, theMenu, VAR menuRect, hitPt, VAR whichItem) */
+static ULONG StdMDEFH;                      /* the system's MDEF as a handle (StdMDEFHandle) */
+extern ULONG TrapStub(UWORD);
 static int OwnMDEF(ULONG mh)
 {
     ULONG proc = (mh && RL(mh)) ? RL(RL(mh) + 6) : 0;
-    return proc && proc != StubMDEF() && !(proc & 1) && RL(proc) && !(RL(proc) & 1);
+    return proc && proc != StubMDEF() && proc != StdMDEFH && !(proc & 1) && RL(proc) && !(RL(proc) & 1);
 }
 static void CallMDEF(ULONG mh, int msg, int t, int l, int b, int r, int v, int h, WORD *which)
 {
@@ -1818,6 +1907,76 @@ static void Hover(PDT *p, int item)
     P = save;
 }
 static void CloseSub(void) { P = &PDs[1]; ClosePD(); P = &PDs[0]; }
+
+/* The system's menu definition, 'MDEF' 0, as a callable procedure (res.c gives its handle to GetResource).
+ * Microsoft Excel 4.0 puts its own MDEF into every menu (it shows the item's help in the status bar) and
+ * passes each message on to the system's; with no 'MDEF' 0 it called through a nil handle and the
+ * first mouse-down in the menu bar crashed.
+ * MDEF(message, theMenu, VAR menuRect, hitPt, VAR whichItem): 0 draw, 1 choose, 2 size */
+#define STDMDEF 0xAB86
+static int StdMenuWidth(ULONG mh, int n)
+{
+    int i, w = 60;
+    for (i = 1; i <= n; i++) {
+        ULONG p = ItemAddr(mh, i, 0);
+        int iw;
+        if (!p) break;
+        iw = MacTextWidth((UBYTE *)(p + 1), RB(p)) + 20 + (RB(p + 2 + RB(p)) > 0x20 ? 37 : 12);
+        if (iw > w) w = iw;
+    }
+    return w;
+}
+static ULONG T_StdMDEF(Regs *r, ULONG sp)
+{
+    ULONG which = RL(sp), rc = RL(sp + 8), mh = RL(sp + 12);
+    WORD v = SW(sp + 4), h = SW(sp + 6), msg = SW(sp + 16);
+    PDT pd, *save = P;
+    if (!mh || !RL(mh)) return sp + 18;
+    memset(&pd, 0, sizeof pd);
+    pd.mh = mh; pd.n = CountItems(mh); pd.idx = MAXMENUS;
+    if (msg == 2) {
+        WW(RL(mh) + 2, StdMenuWidth(mh, pd.n) - 2);
+        WW(RL(mh) + 4, pd.n * ITEMH);
+        return sp + 18;
+    }
+    if (!rc || !Screen) return sp + 18;
+    /* DrawItem fills from l + 1 to r - 1, the first item at t + 1 */
+    pd.t = SW(rc) - 1; pd.l = SW(rc + 2) - 1; pd.b = SW(rc + 4); pd.r = SW(rc + 6) + 1;
+    P = &pd;
+    if (msg == 0) {
+        int i;
+        for (i = 1; i <= pd.n; i++) if (ItemTop(i) + ITEMH <= SCRH) DrawItem(i, 0);
+    } else if (msg == 1 && which) {
+        int item = 0, old = SW(which);
+        if (h >= SW(rc + 2) && h < SW(rc + 6) && v >= SW(rc) && v < SW(rc + 4)) {
+            item = (v - SW(rc)) / ITEMH + 1;
+            if (item > pd.n) item = 0;
+        }
+        if (item) {
+            ULONG p = ItemAddr(mh, item, 0);
+            if (!p || !ItemOn(mh, item) || (RB(p) && RB(p + 1) == '-')) item = 0;
+        }
+        if (item != old) {
+            if (old > 0 && old <= pd.n) DrawItem(old, 0);
+            if (item) DrawItem(item, 1);
+            WW(which, item);
+        }
+    }
+    P = save;
+    return sp + 18;
+}
+ULONG StdMDEFHandle(void)
+{
+    if (!StdMDEFH) {
+        ULONG h = MMNewHandle(6, 0);
+        if (!h) return 0;
+        WW(RL(h), 0x4EF9); WL(RL(h) + 2, TrapStub(STDMDEF));   /* jmp (abs).l */
+        MMSetFlags(h, MPF_LOCK, 0);
+        CacheClearU();
+        StdMDEFH = h;
+    }
+    return StdMDEFH;
+}
 /* MenuSelect(startPt): track the mouse over the bar and the pull-downs until the button goes up;
  * a hierarchical item opens its submenu at the menu's right edge, level with the item */
 static ULONG T_MenuSelect(Regs *r, ULONG sp)
@@ -2124,7 +2283,19 @@ static int DSIdx(ULONG w) { int i; for (i = 0; i < MAXDLG; i++) if (DS[i].w == w
 static int IsDlg(ULONG w) { return w && SW(w + W_KIND) == 2; }
 static ULONG FrontVis(void) { ULONG w = RL(LM_WindowList); while (w && !RB(w + W_VIS)) w = RL(w + W_NEXT); return w; }
 /* local coordinates of window w to global (screen) and back */
-static void L2G(ULONG w, int *x, int *y) { ULONG pm = RL(RL(w + 2)); *x -= SW(pm + 8); *y -= SW(pm + 6); }
+/* (a port whose pixmap is not the screen - ClarisWorks draws its window into an offscreen pixmap with
+ * SetPortPix and calls Draw1Control there - has the offscreen's bounds: Execintosh draws its own controls
+ * on the screen, so the window's place on the screen is taken from its content region instead; the
+ * scroll bars were drawn a second time in the middle of the window) */
+static void L2G(ULONG w, int *x, int *y)
+{
+    ULONG pm = RL(RL(w + 2)), cr = RL(w + W_CONT), sb = RL(LM_ScrnBase), b = RL(pm);
+    if ((b < sb || b >= sb + (ULONG)RW(0x106) * ScrH) && cr && RL(cr)) {
+        *x += SW(RL(cr) + 4) - SW(w + 18); *y += SW(RL(cr) + 2) - SW(w + 16);
+        return;
+    }
+    *x -= SW(pm + 8); *y -= SW(pm + 6);
+}
 static void G2L(ULONG w, int *x, int *y) { ULONG pm = RL(RL(w + 2)); *x += SW(pm + 8); *y += SW(pm + 6); }
 static void RectG(ULONG w, ULONG rect, int *l, int *t, int *rr, int *b)
 {
@@ -2237,6 +2408,81 @@ ULONG StdCDEFHandle(void)
     static ULONG h;
     if (!h && (h = MMNewHandle(6, 1)) && RL(h)) {
         WW(RL(h), 0x4EF9); WL(RL(h) + 2, TrapStub(STDCDEF));   /* jmp (abs).l */
+        CacheClearU();
+    }
+    return h;
+}
+
+/* the system's CDEF 1 (scroll bars) the same way: Microsoft Excel 4.0's own CDEF 8 gets 'CDEF' 1 and
+ * calls it for its worksheet's scroll bars (nil: a call through address 0) */
+#define STDSBAR 0xAB85
+static LONG SBarCtl(ULONG h, int msg, LONG param);
+static ULONG T_StdSBar(Regs *r, ULONG sp)
+{
+    ULONG h = RL(sp + 6);
+    WL(sp + 12, h && RL(h) ? SBarCtl(h, SW(sp + 4), RL(sp)) : 0);
+    return sp + 12;
+}
+ULONG StdSBarHandle(void)
+{
+    extern ULONG TrapStub(UWORD trap);
+    static ULONG h;
+    if (!h && (h = MMNewHandle(6, 1)) && RL(h)) {
+        WW(RL(h), 0x4EF9); WL(RL(h) + 2, TrapStub(STDSBAR));
+        MMSetFlags(h, MPF_LOCK, 0);
+        CacheClearU();
+    }
+    return h;
+}
+/* contrlDefProc of a control: the program's own CDEF, or 0 when it is one of the system's. A system
+ * control carries the stand-in's handle there, as on the Mac: Microsoft Excel 4.0 puts its own
+ * procedure into the controls of its dialogs and passes what it does not draw itself (hit testing,
+ * dispose) to the one that was there - nil: a call through address 0 at the first click in a dialog */
+static ULONG CtlOwnDef(ULONG c)
+{
+    ULONG def = RL(c + C_DEFPROC);
+    if (!def || !RL(def) || def == StdCDEFHandle() || def == StdSBarHandle()) return 0;
+    return def;
+}
+/* the system's WDEF for a program that calls a window's windowDefProc itself: Microsoft Excel 4.0 and
+ * 5.0 do, right after NewCWindow (nil there: a jump to nowhere). As StdCDEFHandle: a handle with a JMP
+ * to a private trap; the messages go to the frame code Execintosh uses itself.
+ * FUNCTION (varCode: INTEGER; theWindow: WindowPtr; message: INTEGER; param: LONGINT): LONGINT */
+#define STDWDEF 0xAB84
+static ULONG T_StdWDEF(Regs *r, ULONG sp)
+{
+    ULONG w = RL(sp + 6), param = RL(sp);
+    LONG res = 0;
+    ULONG f;
+    int wi = WPIdx(w);
+    ULONG sdef = 0;
+    WORD sproc = 0;
+    for (f = RL(LM_WindowList); f && f != w; f = RL(f + W_NEXT)) ;
+    /* a program's own WDEF calling the system's for the standard work (Excel 4.0's WDEF 8): the window
+     * counts as a system window of that variant meanwhile - sent back to the program's WDEF, Excel's
+     * was entered a second time and jumped through a nil pointer */
+    if (wi >= 0) { sdef = WP[wi].def; sproc = WP[wi].proc; WP[wi].def = 0; WP[wi].proc = SW(sp + 10) & 15; }
+    if (f) switch (SW(sp + 4)) {
+    case 0: if (RB(w + W_VIS)) DrawFrame(w); break;                     /* wDraw */
+    case 1: {                                                           /* wHit: FindWindow's parts as wIn... */
+        static const BYTE map[9] = { 0, 0, 0, 1, 2, 3, 4, 5, 6 };
+        int p = WinPart(w, (WORD)(param >> 16), (WORD)param);
+        res = p >= 0 && p <= 8 ? map[p] : 0;
+        break; }
+    case 2: CalcRgns(w); break;                                         /* wCalcRgns */
+    case 6: if (RB(w + W_VIS)) DrawGrowBox(w); break;                   /* wDrawGIcon */
+    }                                                                   /* (wNew, wDispose, wGrow: nothing) */
+    if (wi >= 0 && WP[wi].w == w) { WP[wi].def = sdef; WP[wi].proc = sproc; }
+    WL(sp + 12, res);
+    return sp + 12;
+}
+ULONG StdWDEFHandle(void)
+{
+    extern ULONG TrapStub(UWORD trap);
+    static ULONG h;
+    if (!h && (h = MMNewHandle(6, 1)) && RL(h)) {
+        WW(RL(h), 0x4EF9); WL(RL(h) + 2, TrapStub(STDWDEF));
+        MMSetFlags(h, MPF_LOCK, 0);
         CacheClearU();
     }
     return h;
@@ -2366,6 +2612,7 @@ static LONG SBarCtl(ULONG h, int msg, LONG param)
         RgnB v, g, x;
         ULONG pm = RL(RL(w + 2));
         RectG(w, c + C_RECT, &gl, &gt, &gr, &gb);
+        { extern int TraceOn; if (TraceOn) Log("  scroll bar $%08lX drawn at (%d,%d)-(%d,%d), bounds %d,%d, portRect %d,%d\n", h, gl, gt, gr, gb, SW(pm + 8), SW(pm + 6), SW(w + 18), SW(w + 16)); }
         if (!RL(w + 24) || !OffBegin()) return 0;
         SBVert = vert; SBX = gl; SBY = gt;
         SBRun(0, len, 0, bk); SBRun(0, len, wd - 1, bk); SBCross(0, 0, wd, bk); SBCross(len - 1, 0, wd, bk);
@@ -2922,6 +3169,15 @@ static ULONG MakeCTab(int n, const UWORD (*rgb)[3])
 static ULONG AuxGet(ULONG key, int size)
 {
     int i;
+    if (!key) {
+        /* GetAuxWin(nil)/GetAuxCtl(nil): the default record. Key 0 is also what marks a free slot, so
+         * this gave back a free slot's nil handle: Microsoft Excel 4.0 read its button colours through
+         * it (address 0) and drew black buttons */
+        static ULONG def[2];
+        int k = size == 22;
+        if (!def[k]) def[k] = MMNewHandle(size, 1);
+        return def[k];
+    }
     for (i = 0; i < MAXAUX; i++) if (Aux[i].key == key) return Aux[i].h;
     for (i = 0; i < MAXAUX && Aux[i].key; i++) ;
     if (i == MAXAUX) { AuxForget(Aux[0].key); i = 0; }
@@ -3004,12 +3260,34 @@ static ULONG T_GetWVariant(Regs *r, ULONG sp)
     WW(sp + 4, i >= 0 ? WP[i].proc & 15 : x >= 0 ? DS[x].proc & 15 : 0);
     return sp + 4;
 }
+/* the System file's default window and control colour tables, 'wctb' 0 and 'cctb' 0 (res.c gives them
+ * to GetResource): Microsoft Excel 4.0 reads its cell background from 'wctb' 0 - without it the
+ * colour came from the stack, dark red */
+ULONG WinDefWCTab(void)
+{
+    /* content, frame, text, hilite, title bar; then System 7's: hilite light/dark, title bar light/dark,
+     * dialog light/dark, tinge light/dark (Excel 4.0 reads them all) */
+    static const UWORD def[13][3] = { {0xFFFF,0xFFFF,0xFFFF}, {0,0,0}, {0,0,0}, {0,0,0}, {0xFFFF,0xFFFF,0xFFFF},
+        {0xFFFF,0xFFFF,0xFFFF}, {0,0,0}, {0xFFFF,0xFFFF,0xFFFF}, {0,0,0}, {0xFFFF,0xFFFF,0xFFFF}, {0,0,0},
+        {0xCCCC,0xCCCC,0xFFFF}, {0x3333,0x3333,0x6666} };
+    if (!DefWCTab) DefWCTab = MakeCTab(13, def);
+    return DefWCTab;
+}
+ULONG WinDefCCTab(void)
+{
+    /* frame, body, text, thumb; then System 7's: fill pattern, arrows light/dark, thumb light/dark,
+     * hilite light/dark, title bar light/dark, tinge light/dark */
+    static const UWORD def[15][3] = { {0,0,0}, {0xFFFF,0xFFFF,0xFFFF}, {0,0,0}, {0xFFFF,0xFFFF,0xFFFF},
+        {0,0,0}, {0xFFFF,0xFFFF,0xFFFF}, {0,0,0}, {0xFFFF,0xFFFF,0xFFFF}, {0,0,0}, {0xFFFF,0xFFFF,0xFFFF}, {0,0,0},
+        {0xFFFF,0xFFFF,0xFFFF}, {0,0,0}, {0xCCCC,0xCCCC,0xFFFF}, {0x3333,0x3333,0x6666} };
+    if (!DefCCTab) DefCCTab = MakeCTab(15, def);
+    return DefCCTab;
+}
 static ULONG T_GetAuxWin(Regs *r, ULONG sp)    /* GetAuxWin(window, VAR awHndl): BOOLEAN */
 {
-    static const UWORD def[5][3] = { {0xFFFF,0xFFFF,0xFFFF}, {0,0,0}, {0,0,0}, {0,0,0}, {0xFFFF,0xFFFF,0xFFFF} };
     ULONG w = RL(sp + 4), h, own = 0;
     int x = w ? DSIdx(w) : -1;
-    if (!DefWCTab) DefWCTab = MakeCTab(5, def);
+    WinDefWCTab();
     if (x >= 0 && DS[x].ctab && RL(DS[x].ctab) && SW(RL(DS[x].ctab) + 6) >= 0) own = DS[x].ctab;   /* (an empty 'dctb', ctSize -1: Photoshop 4.0's Save dialog; its controls came out green) */
     if (!own && (x = WColIdx(w)) >= 0 && WCol[x].ct && RL(WCol[x].ct)) own = WCol[x].ct;
     h = AuxGet(w, 28);                                  /* awNext awOwner awCTable dialogCItem awFlags awReserved awRefCon */
@@ -3023,7 +3301,7 @@ static ULONG T_GetAuxCtl(Regs *r, ULONG sp)    /* GetAuxiliaryControlRecord(cont
     static const UWORD def[4][3] = { {0,0,0}, {0xFFFF,0xFFFF,0xFFFF}, {0,0,0}, {0xFFFF,0xFFFF,0xFFFF} };
     ULONG c = RL(sp + 4), h;
     int k = c ? CCIdx(c) : -1;
-    if (!DefCCTab) DefCCTab = MakeCTab(4, def);
+    WinDefCCTab();
     h = AuxGet(c, 22);                                  /* acNext acOwner acCTable acFlags acReserved acRefCon */
     if (h) {
         ULONG p = RL(h);
@@ -3046,14 +3324,17 @@ static void FreeWin(ULONG w, int storage)
 {    extern void QDFreePortParts(ULONG p, int pixmap);
     ULONG ih;
     if (!w || w == WMgrPort) return;
-    ForgetWProc(w);
-    AuxForget(w);
-    { int i = WColIdx(w); if (i >= 0) WCol[i].w = 0; }
+    /* the controls first, then the window's own WDEF (wDispose), as CloseWindow does on the Mac:
+     * Microsoft Excel 4.0's CDEF uses what its WDEF frees (the other way round it called through a
+     * nil handle when a dialog closed) */
     while (RL(w + W_CTLS)) {
         ULONG h = RL(w + W_CTLS);
         DisposeCtl(h);
         if (RL(w + W_CTLS) == h) WL(w + W_CTLS, RL(h) ? RL(RL(h) + C_NEXT) : 0);   /* (owner did not match) */
     }
+    ForgetWProc(w);
+    AuxForget(w);
+    { int i = WColIdx(w); if (i >= 0) WCol[i].w = 0; }
     if (SW(w + W_KIND) == 2 && (ih = RL(w + D_ITEMS)) && RL(ih)) {
         int i, n = SW(RL(ih)) + 1;
         for (i = 1; i <= n; i++) {
@@ -3119,7 +3400,7 @@ static int DlgTrack(ULONG d, int item, int px, int py)
     ULONG ty, rc, p = DItem(d, item, &ty, &rc), h;
     int k = RB(ty) & 127, in = 1, was = -1;
     if (k < 4 || k > 7 || !(h = RL(p)) || !RL(h)) return 1;
-    if (RL(RL(h) + C_DEFPROC)) {
+    if (CtlOwnDef(RL(h))) {
         /* a control with the program's own CDEF: TrackControl(ctl, pt, -1), as the Dialog Manager does -
          * Word 5.1's pop-ups (its CDEF 5) open their menu there; tracked as a button they never opened */
         ULONG a[4], save = QDThePort();
@@ -3466,6 +3747,11 @@ static ULONG T_Alert(Regs *r, ULONG sp, int icon)
     Log("Alert %d. ^0-^3:", id);
     for (i = 0; i < 4; i++) Log(" \"%.*s\"", ParamStr[i][0], ParamStr[i] + 1);
     Log("\n");
+    {   /* what led to it: a program's own check that failed shows in the traps before its alert */
+        extern void DumpRing(void);
+        static int n;
+        if (n++ < 4) DumpRing();
+    }
     if (h && (a = RL(h))) {
         UBYTE rect[8];
         memcpy(rect, (void *)a, 8);
@@ -4193,7 +4479,7 @@ static void ClearVariant(ULONG h)
 
 static LONG CallCDEF(ULONG h, int msg, LONG param)
 {
-    ULONG c = RL(h), def = RL(c + C_DEFPROC), port = QDThePort();
+    ULONG c = RL(h), def = CtlOwnDef(c), port = QDThePort();
     UWORD args[8];
     if (!def || !RL(def))                                           /* system CDEF 0, 1 and 63: ours */
         return (CProcID(h) >> 4) == 1 ? SBarCtl(h, msg, param) : (CProcID(h) >> 4) == 63 ? PopCtl(h, msg, param) : StdCtl(h, msg, param, Variant(h));
@@ -4209,6 +4495,7 @@ static LONG CallCDEF(ULONG h, int msg, LONG param)
         extern int InCDEF;
         LONG res;
         InCDEF = (msg == drawCntl);
+        { extern int TraceOn; if (TraceOn) Log("  CDEF call: control $%08lX message %d param $%08lX\n", h, msg, param); }
         res = Call68kStack(RL(def), (ULONG)args, 16);   /* result: the long left on the stack */
         InCDEF = 0;
         QDSetPort(port);
@@ -4237,6 +4524,7 @@ static ULONG NewCtl(ULONG win, ULONG rect, const UBYTE *title, int vis, WORD val
     WB(c + C_VIS, vis ? 0xFF : 0);
     WW(c + 18, val); WW(c + 20, min); WW(c + 22, max);
     def = ResGet(0x43444546, proc >> 4, 0);         /* 'CDEF' */
+    if (!def) def = (proc >> 4) == 0 ? StdCDEFHandle() : (proc >> 4) == 1 ? StdSBarHandle() : 0;
     WL(c + C_DEFPROC, def);
     WL(c + 36, ref);
     if (title) memcpy((void *)(c + 40), title, title[0] + 1);
@@ -4308,6 +4596,22 @@ static void HideCtl(ULONG h)
     }
 }
 static ULONG T_HideControl(Regs *r, ULONG sp) { HideCtl(RL(sp)); return sp + 4; }
+/* CopyBits onto a window (dstBits = &window->portBits): its own scroll bars (drawn by Execintosh on the
+ * screen, never into a program's offscreen pixmap) under the destination rectangle are drawn again.
+ * ClarisImpact draws its whole window offscreen, scroll bars included, and copies it over them. */
+void WinSBarsAfterCopy(ULONG dst, ULONG rect)
+{
+    ULONG w, h;
+    for (w = RL(LM_WindowList); w; w = RL(w + W_NEXT))
+        if (w + 2 == dst || ((RW(w + 6) & 0xC000) == 0xC000 && RL(w + 2) && RL(RL(w + 2)) == dst)) break;   /* (or its PixMap) */
+    if (!w || !RB(w + W_VIS) || DLGWIN(w)) return;
+    for (h = RL(w + W_CTLS); h && RL(h); h = RL(RL(h) + C_NEXT)) {
+        ULONG c = RL(h);
+        if ((CProcID(h) >> 4) != 1 || CtlOwnDef(c) || !RB(c + C_VIS)) continue;
+        if (SW(c + 8) >= SW(rect + 4) || SW(c + 12) <= SW(rect) || SW(c + 10) >= SW(rect + 6) || SW(c + 14) <= SW(rect + 2)) continue;
+        DrawCtl(h);
+    }
+}
 static ULONG T_Draw1Control(Regs *r, ULONG sp) { DrawCtl(RL(sp)); return sp + 4; }
 static void DrawAll(ULONG win)
 {
@@ -4322,7 +4626,12 @@ static ULONG T_MoveControl(Regs *r, ULONG sp)
     WORD h = SW(sp + 2), v = SW(sp);
     if (c) {
         WORD dv = v - SW(c + 8), dh = h - SW(c + 10);
+        ULONG va = CtlField(RL(sp + 4), C_VIS);
+        int vis = va && RB(va);
+        if (vis) HideCtl(RL(sp + 4));                   /* the Mac hides it first: the old place is erased */
+        c = CtlField(RL(sp + 4), 0);
         WW(c + 8, v); WW(c + 10, h); WW(c + 12, SW(c + 12) + dv); WW(c + 14, SW(c + 14) + dh);
+        if (vis) WB(CtlField(RL(sp + 4), C_VIS), 0xFF);
         DrawCtl(RL(sp + 4));
         Log("MoveControl to %d,%d\n", h, v);
     }
@@ -4331,7 +4640,12 @@ static ULONG T_MoveControl(Regs *r, ULONG sp)
 static ULONG T_SizeControl(Regs *r, ULONG sp)
 {
     ULONG c = CtlField(RL(sp + 4), 0);
-    if (c) { WW(c + 12, SW(c + 8) + SW(sp)); WW(c + 14, SW(c + 10) + SW(sp + 2)); DrawCtl(RL(sp + 4));
+    if (c) { ULONG va = CtlField(RL(sp + 4), C_VIS); int vis = va && RB(va);
+             if (vis) HideCtl(RL(sp + 4));              /* (as MoveControl: the old size erased first) */
+             c = CtlField(RL(sp + 4), 0);
+             WW(c + 12, SW(c + 8) + SW(sp)); WW(c + 14, SW(c + 10) + SW(sp + 2));
+             if (vis) WB(CtlField(RL(sp + 4), C_VIS), 0xFF);
+             DrawCtl(RL(sp + 4));
              Log("SizeControl to %dx%d\n", SW(sp + 2), SW(sp)); }
     return sp + 8;
 }
@@ -4398,7 +4712,7 @@ static ULONG T_FindControl(Regs *r, ULONG sp)
 static ULONG T_TrackControl(Regs *r, ULONG sp)
 {
     ULONG h = RL(sp + 8), action = RL(sp);
-    int part = TestCtl(h, RL(sp + 4)), in = 1, sbar = !RL(RL(h) + C_DEFPROC) && (CProcID(h) >> 4) == 1;
+    int part = TestCtl(h, RL(sp + 4)), in = 1, sbar = !CtlOwnDef(RL(h)) && (CProcID(h) >> 4) == 1;
     UBYTE save;
     if (!part) { WW(sp + 12, 0); return sp + 12; }
     if (action == 0xFFFFFFFF) action = RL(RL(h) + 32);  /* contrlAction */
@@ -4423,7 +4737,7 @@ static ULONG T_TrackControl(Regs *r, ULONG sp)
         WW(sp + 12, tp != tp0 ? inThumb : 0);
         return sp + 12;
     }
-    if (!RL(RL(h) + C_DEFPROC) && (CProcID(h) >> 4) == 63) {
+    if (!CtlOwnDef(RL(h)) && (CProcID(h) >> 4) == 63) {
         /* the system pop-up control: its menu opens over the box, the item chosen becomes the value */
         ULONG c = RL(h), d = RL(c + 28), mh = (d && RL(d)) ? RL(RL(d)) : 0, res = 0;
         int l, t, rr, b;
@@ -4436,7 +4750,7 @@ static ULONG T_TrackControl(Regs *r, ULONG sp)
         WW(sp + 12, (res & 0xFFFF) ? part : 0);
         return sp + 12;
     }
-    if (action == 0xFFFFFFFF && RL(RL(h) + C_DEFPROC)) {
+    if (action == 0xFFFFFFFF && CtlOwnDef(RL(h))) {
         /* contrlAction -1: the CDEF tracks itself (autoTrack, message 8) - Photoshop 4.0's popup CDEF 63
          * runs its menu there and sets the value. (Calling -1 as a procedure crashed.) */
         WORD was = SW(RL(h) + 18);
@@ -4597,7 +4911,11 @@ static ULONG T_TETextBox(Regs *r, ULONG sp)
 #define LR_CLIKTIME 40
 #define LR_LASTCLICK 56
 #define LR_REFCON 60
+#define LR_DEFPROC 64
 #define LR_DATABOUNDS 72
+#define LR_CELLS 80
+#define LR_MAXINDEX 84
+#define LR_CELLARRAY 86
 #define LR_SIZE 88
 #define MAXLISTS 8
 #define MAXROWS 256
@@ -4607,9 +4925,49 @@ typedef struct {
     int rows, top, draw, vscroll;
     UBYTE *text[MAXROWS];
     UBYTE len[MAXROWS], sel[MAXROWS];
+    ULONG ldef;                         /* the program's own LDEF (handle), 0 = drawn here */
 } List;
 static List Lists[MAXLISTS];
-static List *ListOf(ULONG h) { int i; for (i = 0; i < MAXLISTS; i++) if (h && Lists[i].h == h) return &Lists[i]; return 0; }
+/* the system's MBDF for a program that asks for it: nothing to do, Execintosh draws and tracks the
+ * menu bar itself. FUNCTION (selector, message, parameter1: INTEGER; parameter2: LONGINT): LONGINT */
+#define STDMBDF 0xAB88
+static ULONG T_StdMBDF(Regs *r, ULONG sp) { WL(sp + 10, 0); return sp + 10; }
+ULONG StdMBDFHandle(void)
+{
+    extern ULONG TrapStub(UWORD trap);
+    static ULONG h;
+    if (!h && (h = MMNewHandle(6, 1)) && RL(h)) {
+        WW(RL(h), 0x4EF9); WL(RL(h) + 2, TrapStub(STDMBDF));
+        MMSetFlags(h, MPF_LOCK, 0);
+        CacheClearU();
+    }
+    return h;
+}
+/* listDefProc of a system list: a stand-in for LDEF 0, as the CDEF and WDEF ones. Microsoft Excel 4.0
+ * makes its lists with LDEF 0, puts a procedure of its own into listDefProc and never sets a cell: it
+ * draws the rows from its own tables (Paste Function showed two empty lists) */
+#define STDLDEF 0xAB87
+static ULONG StdLDEFHandle(void)
+{
+    extern ULONG TrapStub(UWORD trap);
+    static ULONG h;
+    if (!h && (h = MMNewHandle(6, 1)) && RL(h)) {
+        WW(RL(h), 0x4EF9); WL(RL(h) + 2, TrapStub(STDLDEF));
+        MMSetFlags(h, MPF_LOCK, 0);
+        CacheClearU();
+    }
+    return h;
+}
+static List *ListOf(ULONG h)
+{
+    int i;
+    for (i = 0; i < MAXLISTS; i++) if (h && Lists[i].h == h) {
+        ULONG def = RL(h) ? RL(RL(h) + LR_DEFPROC) : 0;     /* the program's own, also one it put there later */
+        Lists[i].ldef = def && def != StdLDEFHandle() && RL(def) ? def : 0;
+        return &Lists[i];
+    }
+    return 0;
+}
 static int LCellH(List *L) { int ch = SW(RL(L->h) + LR_CELLSIZE); return ch > 0 ? ch : 16; }
 static int LVisRows(List *L)
 {
@@ -4625,10 +4983,66 @@ static void LSetVisible(List *L)
     WW(lr + LR_DATABOUNDS, 0); WW(lr + LR_DATABOUNDS + 2, 0);
     WW(lr + LR_DATABOUNDS + 4, L->rows); WW(lr + LR_DATABOUNDS + 6, 1);
 }
+/* the program's LDEF: the ListRec's cells handle and cellArray are filled from the rows first (the LDEF
+ * reads its cell at (**cells)+lDataOffset), then LDEF(lMessage, lSelect, lRect, lCell, lDataOffset,
+ * lDataLen, lHandle) is called with the list's port as thePort. ClarisImpact's New Document list. */
+extern ULONG Call68kStack(ULONG addr, ULONG args, ULONG nbytes);
+static void LCallDef(List *L, int msg, int row, int sel, int l, int t, int rr, int b)
+{
+    static ULONG rect;
+    ULONG lr = RL(L->h), cells = RL(lr + LR_CELLS), total = 0, off = 0, save;
+    UBYTE a[20];
+    int i;
+    if (!L->ldef || !RL(L->ldef)) return;
+    for (i = 0; i < L->rows; i++) total += L->len[i];
+    if (cells && MMGetHandleSize(cells) != total + 1) MMSetHandleSize(cells, total + 1);
+    if (cells && (lr = RL(L->h)) && RL(cells)) {         /* (the ListRec may have moved: re-read it) */
+        for (i = 0; i < L->rows; i++) {
+            WW(lr + LR_CELLARRAY + 2 * i, off);
+            if (L->len[i]) memcpy((void *)(RL(cells) + off), L->text[i], L->len[i]);
+            off += L->len[i];
+        }
+        WW(lr + LR_CELLARRAY + 2 * L->rows, off);
+        WW(lr + LR_MAXINDEX, 2 * L->rows);
+    }
+    if (!rect) rect = MMNewPtr(8, 1);
+    if (rect) { WW(rect, t); WW(rect + 2, l); WW(rect + 4, b); WW(rect + 6, rr); }
+    off = 0;
+    for (i = 0; i < row && i < L->rows; i++) off += L->len[i];
+#define PUT32(p, v) ((p)[0] = (v) >> 24, (p)[1] = (v) >> 16, (p)[2] = (v) >> 8, (p)[3] = (v))
+#define PUT16(p, v) ((p)[0] = (v) >> 8, (p)[1] = (v))
+    PUT32(a, L->h);                                     /* Pascal order: lowest address = last parameter */
+    PUT16(a + 4, row >= 0 && row < L->rows ? L->len[row] : 0);
+    PUT16(a + 6, off);
+    PUT32(a + 8, (ULONG)(row < 0 ? 0 : row) << 16);     /* lCell: v = row, h = 0 */
+    PUT32(a + 12, rect);
+    PUT16(a + 16, sel ? 0x0100 : 0);
+    PUT16(a + 18, msg);
+#undef PUT32
+#undef PUT16
+    save = QDThePort();
+    QDSetThePort(RL(RL(L->h) + LR_PORT));
+    Call68kStack(RL(L->ldef), (ULONG)a, 20);
+    if (save) QDSetThePort(save);
+}
+/* a row count the program wrote into dataBounds itself (ClarisWorks 5.0's New Document list: LNew,
+ * LDelRow of all rows, then its own rows for its own LDEF): taken over, new rows without data */
+static void LSyncRows(List *L)
+{
+    ULONG lr = RL(L->h);
+    int n = SW(lr + LR_DATABOUNDS + 4) - SW(lr + LR_DATABOUNDS), i;
+    if (n == L->rows || n < 0 || n > MAXROWS) return;
+    for (i = L->rows; i < n; i++) { L->text[i] = 0; L->len[i] = 0; L->sel[i] = 0; }
+    for (i = n; i < L->rows; i++) { if (L->text[i]) FreeVec(L->text[i]); L->text[i] = 0; L->len[i] = 0; L->sel[i] = 0; }
+    Log("List $%08lX: %d rows from its dataBounds\n", L->h, n);
+    L->rows = n;
+}
 static void LDrawAll(List *L)
 {
     ULONG lr = RL(L->h), w = RL(lr + LR_PORT);
-    int l, t, rr, b, i, ch = LCellH(L), vis = LVisRows(L), fg = Black(), bk = White();
+    int l, t, rr, b, i, ch, vis, fg = Black(), bk = White();
+    LSyncRows(L);
+    ch = LCellH(L); vis = LVisRows(L);
     if (!L->draw || !Screen || !w || !RB(w + W_VIS)) return;
     RectG(w, lr + LR_RVIEW, &l, &t, &rr, &b);
     { WORD a, bb, cc, e; PortGlobal(w, &a, &bb, &cc, &e); ClipTo(bb, a, e, cc); }
@@ -4636,8 +5050,14 @@ static void LDrawAll(List *L)
     Box(l, t, rr, b, bk);
     for (i = 0; i < vis && L->top + i < L->rows; i++) {
         int row = L->top + i, y = t + i * ch;
-        if (L->sel[row]) Box(l, y, rr, y + ch, fg);
-        if (L->text[row]) MacTextDraw(L->text[row], L->len[row], l + 4, y + (ch - TextRawHeight(MFONT)) / 2, L->sel[row] ? bk : fg);
+        if (L->sel[row] && !L->ldef) Box(l, y, rr, y + ch, fg);
+        if (L->ldef) {                                 /* the program draws its cells (local coordinates) */
+            int lt = SW(lr + LR_RVIEW), ll = SW(lr + LR_RVIEW + 2), lrr = SW(lr + LR_RVIEW + 6);
+            ClipAll();
+            LCallDef(L, 1, row, L->sel[row], ll, lt + i * ch, lrr, lt + i * ch + ch);
+            lr = RL(L->h);
+            { WORD a, bb, cc, e; PortGlobal(w, &a, &bb, &cc, &e); ClipTo(bb, a, e, cc); }
+        } else if (L->text[row]) MacTextDraw(L->text[row], L->len[row], l + 4, y + (ch - TextRawHeight(MFONT)) / 2, L->sel[row] ? bk : fg);
     }
     if (L->vscroll) {
         int sl = rr, sr = rr + SBW - 1, ah = SBW - 1, span = b - t - 2 * ah, th, ty;
@@ -4655,6 +5075,27 @@ static void LDrawAll(List *L)
         }
     }
     ClipAll();
+}
+/* LDEF 0 called by the program: lDrawMsg draws the cell's text, lHiliteMsg inverts it
+ * PROCEDURE (lMessage: INTEGER; lSelect: BOOLEAN; lRect: Rect; lCell: Cell; lDataOffset, lDataLen: INTEGER; lHandle) */
+static ULONG T_StdLDEF(Regs *r, ULONG sp)
+{
+    ULONG lh = RL(sp), rp = RL(sp + 12), w = lh && RL(lh) ? RL(RL(lh) + LR_PORT) : 0, cells = lh && RL(lh) ? RL(RL(lh) + LR_CELLS) : 0;
+    int msg = SW(sp + 18), sel = RB(sp + 16) != 0, len = SW(sp + 4), off = SW(sp + 6);
+    if ((msg == 1 || msg == 2) && w && rp && Screen && RB(w + W_VIS)) {
+        int l, t, rr, b, fg = Black(), bk = White();
+        RectG(w, rp, &l, &t, &rr, &b);
+        { WORD a, bb, cc, e; PortGlobal(w, &a, &bb, &cc, &e); ClipTo(bb, a, e, cc); }
+        if (msg == 2) sel = 1;
+        Box(l, t, rr, b, sel ? fg : bk);
+        if (cells && RL(cells) && len > 0 && off >= 0 && (ULONG)(off + len) <= MMGetHandleSize(cells)) {
+            /* (Microsoft Excel 4.0's cells end in a control character, which has no picture on the Mac) */
+            while (len > 0 && RB(RL(cells) + off + len - 1) < 32) len--;
+            MacTextDraw((UBYTE *)(RL(cells) + off), len, l + 4, t + (b - t - TextRawHeight(MFONT)) / 2, sel ? bk : fg);
+        }
+        ClipAll();
+    }
+    return sp + 20;
 }
 static void LScrollTo(List *L, int top)
 {
@@ -4682,6 +5123,7 @@ static int LClickAt(List *L, int x, int y, UWORD mods)
     int l = SW(lr + LR_RVIEW + 2), t = SW(lr + LR_RVIEW), rr = SW(lr + LR_RVIEW + 6), b = SW(lr + LR_RVIEW + 4);
     int ch = LCellH(L), row, dbl = 0;
     static ULONG lastT; static int lastRow = -1;
+    LSyncRows(L);
     if (L->vscroll && x >= rr && x < rr + SBW) {        /* scroll bar */
         int ah = SBW - 1, vis = LVisRows(L);
         do {
@@ -4728,12 +5170,13 @@ static ULONG T_Pack0(Regs *r, ULONG sp)
     UWORD sel = RW(sp);
     ULONG a = sp + 2;
     List *L;
+    { extern int TraceOn; if (TraceOn) Log("  Pack0 selector %d: %04X %04X %04X %04X %04X %04X\n", sel, RW(a), RW(a + 2), RW(a + 4), RW(a + 6), RW(a + 8), RW(a + 10)); }
     switch (sel) {
     case 68: {          /* LNew(rView, dataBounds, cSize, theProc, theWindow, drawIt, hasGrow, scrollHoriz, scrollVert) */
         int i;
         ULONG h, lr, rv = RL(a + 22), db = RL(a + 18);
         for (i = 0; i < MAXLISTS && Lists[i].h; i++) ;
-        h = i < MAXLISTS ? MMNewHandle(LR_SIZE, 1) : 0;
+        h = i < MAXLISTS ? MMNewHandle(LR_SIZE + 2 * (MAXROWS + 1), 1) : 0;
         if (h) {
             L = &Lists[i];
             memset(L, 0, sizeof *L);
@@ -4752,7 +5195,14 @@ static ULONG T_Pack0(Regs *r, ULONG sp)
             if (L->rows > MAXROWS) L->rows = MAXROWS;
             if (L->rows < 0) L->rows = 0;
             LSetVisible(L);
-            Log("LNew: list $%08lX, %d rows, view (%d,%d)-(%d,%d)%s\n", h, L->rows, SW(rv + 2), SW(rv), SW(rv + 6), SW(rv + 4), L->vscroll ? ", scroll bar" : "");
+            if (SW(a + 12) && (L->ldef = ResGet(0x4C444546, SW(a + 12), 0)) && RL(L->ldef)) {   /* 'LDEF' of its own */
+                MMSetFlags(L->ldef, MPF_LOCK, MPF_PURGE);
+                CacheClearU();
+                WL(lr + LR_DEFPROC, L->ldef);
+                WL(lr + LR_CELLS, MMNewHandle(1, 1));
+                LCallDef(L, 0, 0, 0, 0, 0, 0, 0);          /* lInitMsg */
+            } else { L->ldef = 0; WL(lr + LR_DEFPROC, StdLDEFHandle()); WL(lr + LR_CELLS, MMNewHandle(1, 1)); }
+            Log("LNew: list $%08lX, %d rows, view (%d,%d)-(%d,%d)%s, LDEF %d%s\n", h, L->rows, SW(rv + 2), SW(rv), SW(rv + 6), SW(rv + 4), L->vscroll ? ", scroll bar" : "", SW(a + 12), L->ldef ? " (the program's)" : "");
         }
         WL(a + 26, h);
         return a + 26; }
@@ -4831,10 +5281,74 @@ static ULONG T_Pack0(Regs *r, ULONG sp)
     case 40:            /* LDispose(lHandle) */
         if ((L = ListOf(RL(a)))) {
             int i;
+            if (L->ldef) LCallDef(L, 3, 0, 0, 0, 0, 0, 0);
+            if (RL(RL(L->h) + LR_CELLS)) MMDisposeHandle(RL(RL(L->h) + LR_CELLS));   /* lCloseMsg */
             for (i = 0; i < L->rows; i++) if (L->text[i]) FreeVec(L->text[i]);
             MMDisposeHandle(L->h);
             L->h = 0;
         }
+        return a + 4;
+    /* the rest of what Microsoft Excel 4.0's dialogs use (Paste Function, Define Name) */
+    case 96:            /* LSize(listWidth, listHeight, lHandle) */
+        if ((L = ListOf(RL(a)))) {
+            ULONG lr = RL(L->h);
+            WW(lr + LR_RVIEW + 4, SW(lr + LR_RVIEW) + SW(a + 4)); WW(lr + LR_RVIEW + 6, SW(lr + LR_RVIEW + 2) + SW(a + 6));
+            LScrollTo(L, L->top);
+            LDrawAll(L);
+        }
+        return a + 8;
+    case 20:            /* LCellSize(cSize, lHandle) */
+        if ((L = ListOf(RL(a)))) {
+            ULONG lr = RL(L->h);
+            if (SW(a + 4) > 0) WW(lr + LR_CELLSIZE, SW(a + 4));
+            if (SW(a + 6) > 0) WW(lr + LR_CELLSIZE + 2, SW(a + 6));
+            LScrollTo(L, L->top);
+            LDrawAll(L);
+        }
+        return a + 8;
+    case 80:            /* LScroll(dCols, dRows, lHandle) */
+        if ((L = ListOf(RL(a)))) { LScrollTo(L, L->top + SW(a + 4)); LDrawAll(L); }
+        return a + 8;
+    case 48:            /* LDraw(theCell, lHandle) */
+        if ((L = ListOf(RL(a)))) LDrawAll(L);
+        return a + 8;
+    case 28: {          /* LClrCell(theCell, lHandle) */
+        int row = SW(a + 4);
+        if ((L = ListOf(RL(a))) && row >= 0 && row < L->rows) {
+            if (L->text[row]) FreeVec(L->text[row]);
+            L->text[row] = 0; L->len[row] = 0;
+            LDrawAll(L);
+        }
+        return a + 8; }
+    case 56: {          /* LGetCell(dataPtr, VAR dataLen, theCell, lHandle) */
+        int row = SW(a + 4), n = 0;
+        ULONG lp = RL(a + 8), dp = RL(a + 12);
+        if ((L = ListOf(RL(a))) && row >= 0 && row < L->rows && lp) {
+            n = L->len[row];
+            if (n > SW(lp)) n = SW(lp) < 0 ? 0 : SW(lp);
+            if (n && dp && L->text[row]) memcpy((void *)dp, L->text[row], n);
+        }
+        if (lp) WW(lp, n);
+        return a + 16; }
+    case 76: {          /* LRect(VAR cellRect, theCell, lHandle) */
+        ULONG rp = RL(a + 8);
+        int row = SW(a + 4);
+        if (rp) { WL(rp, 0); WL(rp + 4, 0); }
+        if ((L = ListOf(RL(a))) && rp && row >= L->top && row < L->top + LVisRows(L) && !SW(a + 6)) {
+            ULONG lr = RL(L->h);
+            int ch = LCellH(L);
+            WW(rp, SW(lr + LR_RVIEW) + (row - L->top) * ch); WW(rp + 2, SW(lr + LR_RVIEW + 2));
+            WW(rp + 4, SW(rp) + ch); WW(rp + 6, SW(lr + LR_RVIEW + 6));
+        }
+        return a + 12; }
+    case 72: {          /* LNextCell(hNext, vNext, VAR theCell, lHandle): Boolean - one column: the next row */
+        ULONG cp = RL(a + 4);
+        int ok = 0;
+        if ((L = ListOf(RL(a))) && cp && RB(a + 8) && SW(cp) + 1 < L->rows) { WW(cp, SW(cp) + 1); ok = 1; }
+        WW(a + 12, ok ? 0x0100 : 0);
+        return a + 12; }
+    case 64:            /* LLastClick(lHandle): Cell */
+        WL(a + 4, (L = ListOf(RL(a))) ? RL(RL(L->h) + LR_LASTCLICK) : 0xFFFFFFFF);
         return a + 4;
     case 0:             /* LActivate(act, lHandle) */
         if ((L = ListOf(RL(a)))) WB(RL(L->h) + LR_ACTIVE, RB(a + 4) != 0);
@@ -4848,7 +5362,7 @@ void WinInstallTraps(void)
 {
     SetTB(0xA912, T_InitWindows);
     SetTB(0xA910, T_GetWMgrPort);
-    SetTB(0xAA48, T_GetWMgrPort);       /* GetCWMgrPort */
+    SetTB(0xAA48, T_GetCWMgrPort);
     SetTB(0xA913, T_NewWindow);
     SetTB(0xAA45, T_NewWindow);         /* NewCWindow */
     SetTB(0xA9BD, T_GetNewWindow);
@@ -4935,6 +5449,11 @@ void WinInstallTraps(void)
     SetTB(0xAA68, T_DialogDispatch);
     SetTB(STDFILTER, T_StdFilter);
     SetTB(STDCDEF, T_StdCDEF);
+    SetTB(STDWDEF, T_StdWDEF);
+    SetTB(STDMDEF, T_StdMDEF);
+    SetTB(STDLDEF, T_StdLDEF);
+    SetTB(STDMBDF, T_StdMBDF);
+    SetTB(STDSBAR, T_StdSBar);
     SetTB(0xA98D, T_GetDialogItem);
     SetTB(0xA98E, T_SetDialogItem);
     SetTB(0xA984, T_FindDialogItem);

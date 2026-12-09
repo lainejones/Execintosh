@@ -189,6 +189,12 @@ _RunMac:	movem.l	d2-d7/a2-a6,-(sp)
 		move.l	4+44(sp),a0
 		move.l	8+44(sp),a5
 		move.l	12+44(sp),sp
+		; a6: a valid, zeroed "caller's frame" in the 64 bytes main.c keeps above the first sp, as
+		; the launch code leaves on a Mac. Microsoft Excel 4.0's p-code interpreter marks its
+		; native caller's frame at 4(a6); with whatever our C code left in a6 ($823) that was
+		; low memory at MTemp, the mouse overwrote it, and Excel's main routine returned into
+		; low memory instead of its native code
+		lea	24(sp),a6
 		moveq	#0,d0
 		moveq	#0,d1
 		jsr	(a0)

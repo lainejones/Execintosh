@@ -29,7 +29,7 @@ static int CdefLines;
 static BPTR TraceFH;
 BPTR LogFH;                     /* LOG=file: the messages (not the per-trap lines) also go here */
 
-#define RING 64                    /* a power of two: the index wraps with a mask */
+#define RING 256                   /* a power of two: the index wraps with a mask */
 static struct { UWORD trap; ULONG pc, d0, a0, s0, s1; } Ring[RING];
 static int RingPos;
 
@@ -130,7 +130,7 @@ const char *WhereIs(ULONG pc)
     return b;
 }
 
-static void DumpRing(void)
+void DumpRing(void)
 {
     int i;
     Log("last traps (oldest first):\n");
@@ -397,6 +397,15 @@ static ULONG TrapDispatch2(Regs *r, UWORD *wout)
         if (!OSTab[k])
             Fatal("unimplemented OS trap %04X %s at %s", w, TrapName(w), WhereIs(pc));
         OSTab[k](r, w);
+        if ((w & 0x0400) && (k <= 0x18 || k == 0x44 || k == 0x45 || k == 0x60) && a0 && RL(a0 + 12)) {
+            /* an async file or device call (bit 10) is done when it returns here: call its completion
+             * routine (ioCompletion) with the param block in A0 and ioResult in D0, as the Mac does when
+             * the I/O ends. X-Wing reads its intro this way and waited forever for the routine */
+            extern ULONG Call68k(ULONG addr, ULONG a0, ULONG a1, ULONG d0);
+            ULONG d0 = r->d[0];
+            Call68k(RL(a0 + 12), a0, 0, (ULONG)(LONG)SW(a0 + 16));
+            r->d[0] = d0;
+        }
         if (!(w & 0x0100) && k != 0xFC) r->a[0] = a0;   /* A0 is kept unless bit 8 is set
                                                            (_ResourceStub returns a handle in A0) */
         return sp;
@@ -422,7 +431,11 @@ static ULONG T_OSPatchRet(Regs *r, ULONG sp)
 static int IsToolbox(UWORD trap, UWORD d0)
 {
     if (trap & 0x0200) return (trap & 0x0400) != 0;    /* new style: bit 10 = Toolbox */
-    return (d0 & 0x3FF) > 0x4F;                         /* old style (64K ROM rule) */
+    /* old style with a whole trap word: its bit 11 says which, as System 7's Trap Manager does.
+     * Microsoft Excel 5.0 compares GetTrapAddress($A090) with GetTrapAddress($A89F); by the 64K ROM
+     * rule $A090 was Toolbox $A890, "unimplemented", and Excel said it needs System 7 and a 68020 */
+    if ((d0 & 0xF000) == 0xA000) return (d0 & 0x0800) != 0;
+    return (d0 & 0x3FF) > 0x4F;                         /* a bare number: the 64K ROM rule */
 }
 
 static void GetTrapAddress(Regs *r, UWORD trap)
@@ -543,6 +556,9 @@ static ULONG T_LoadSeg(Regs *r, ULONG sp)
     for (i = 0; i < count; i++) {
         ULONG e = jt + first + i * 8;
         UWORD off = RW(e);
+        if (RW(e + 2) == 0x4EF9) continue;              /* already loaded: the first word is the segment
+                                                         * number now, not the offset (ClarisImpact loads
+                                                         * segments 2 and 12 a second time) */
         WW(e, seg);
         WW(e + 2, 0x4EF9);
         WL(e + 4, code + 4 + off);
@@ -695,7 +711,7 @@ static void Watchdog(void)
                 if (w[0] == 'C') Log("  +%ld: $%08lX = %s\n", i * 4, save[i], w);
             }
             Log("  raw:");
-            for (i = 0; i < 20; i++) Log(" %08lX", save[i]);
+            for (i = 0; i < 120; i++) { if (i >= 20 && !(i & 1) && save[i] == save[i - 2] && save[i + 1] == save[i - 1]) { i++; continue; } Log(" %08lX", save[i]); }   /* (the FPU frame's repeats left out; a PC outside the CODE segments is only seen here) */
             Log("\n");
         }
     }
