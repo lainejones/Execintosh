@@ -97,6 +97,21 @@ void SegRegister(int id, ULONG base, ULONG size)
 }
 
 const char *WhereIs(ULONG pc);
+/* PROF: the screen (and with it the Mac pointer) was not refreshed for ms milliseconds - say what ran:
+ * the last trap calls before the poll that ended the gap, and the Mac code's interrupt level */
+void GapReport(ULONG ms, int async)
+{
+    extern volatile UWORD PrivIPL;
+    static int n;
+    int i;
+    if (n++ >= 60) return;
+    Log("gap: no refresh for %lu ms (ended by %s, Mac interrupt level %d); last traps:", ms, async ? "an asynchronous poll" : "a trap call", (int)PrivIPL);
+    for (i = 3; i >= 1; i--) {
+        int k = (RingPos - i) & (RING - 1);
+        Log(" %s at %s;", TrapName(Ring[k].trap), WhereIs(Ring[k].pc));
+    }
+    Log("\n");
+}
 /* the trap being handled now: name and caller (for debug lines) */
 void TraceStart(void);
 void CurTrapInfo(UWORD *trap, ULONG *pc)
@@ -312,6 +327,10 @@ ULONG TrapDispatch(Regs *r)
     t0 = ProfNow() - t0;
     Prof[PR_TRAPS] += t0;
     if (w & 0x0800) TBTime[w & 0x3FF] += t0; else OSTime[w & 0xFF] += t0;
+    if (t0 > 709379 / 8) {          /* PROF: a trap call that took over 125 ms (the screen and the pointer wait for it) */
+        static int n;
+        if (n++ < 80) Log("slow: %s took %lu ms\n", TrapName(w), (ULONG)(t0 * 1000 / 709379));
+    }
     return res;
 }
 static ULONG TrapDispatch2(Regs *r, UWORD *wout)

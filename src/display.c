@@ -46,7 +46,7 @@ static int UseC2P;              /* the screen is a standard 8-plane bitmap: Exec
  * memory over the bus: bytes 1.5 MB/s, longs and reads 5.7 MB/s on the A4000). The Mac cursor is then
  * drawn with save-under into the screen itself. The bitmap stays locked so it cannot be paged out of
  * video memory; every few seconds its address is checked all the same, and a move is logged. */
-int WantVram;
+int WantVram;               /* 1: VRAM, 2: VRAMLOCK (the bitmap stays locked) */
 ULONG WantModeID;           /* MODEID=: the screen mode to use (0: choose) */
 static APTR VLock;
 static UBYTE *Vram;
@@ -291,9 +291,13 @@ int DisplayOpen(void)
          * GBAPII++ pages bitmaps that are not on display and not locked out to fast RAM, and a screen
          * flipped to the back could move under the program's writes) */
         if (VLock && base && bpr == SCRW && fmt == PIXFMT_LUT8) Vram = (UBYTE *)base;
-        else if (VLock) { UnLockBitMap(VLock); VLock = 0; }
+        /* The lock is given back at once unless VRAMLOCK asks to keep it. Picasso96 and CyberGraphX allow
+         * no graphics or Intuition call while a bitmap is locked: kept for the whole run, the machine froze
+         * (Picasso96 on UAE RTG, a Voodoo 3 and a Radeon behind a Mediator). The address of a screen on
+         * display stays good without it; the check in DisplayRefresh logs it if it ever moves. */
+        if (VLock && (!Vram || WantVram != 2)) { UnLockBitMap(VLock); VLock = 0; }
         Log("display: VRAM %s (base $%08lX, %lu bytes a row, pixel format %lu)\n",
-            Vram ? "on: the Mac screen is the card's video memory" : "not possible here, the normal way", base, bpr, fmt);
+            Vram ? VLock ? "on, bitmap kept locked: the Mac screen is the card's video memory" : "on: the Mac screen is the card's video memory" : "not possible here, the normal way", base, bpr, fmt);
     } else if (WantVram) Log("display: VRAM needs an RTG screen (this one is planar): the normal way\n");
     return 1;
 }
@@ -565,6 +569,14 @@ void DisplayRefresh(int force)
 {
     int cvis, cx, cy;
     InputPoll();
+    if (ProfOn) {       /* (here, not in DisplayRefresh2: with VRAM that one only runs for colour changes) */
+        extern void GapReport(ULONG ms, int async); extern UWORD InTrap;
+        unsigned long long t0 = ProfNow();
+        StCalls++;
+        if (StLast && t0 - StLast > 709379 / 4) GapReport((ULONG)((t0 - StLast) * 1000 / 709379), !InTrap);
+        if (StLast && t0 - StLast > StGapMax) StGapMax = t0 - StLast;
+        StLast = t0;
+    }
     if (Vram && Scr) {
         static int chk;
         if (++chk >= 250) {     /* still where it was? */
@@ -606,7 +618,7 @@ static void DisplayRefresh2(int force)
     int dirty, small, l, t, r, b;
     unsigned long long t0;
     t0 = ProfOn ? ProfNow() : 0;
-    if (ProfOn) { StCalls++; if (StLast && t0 - StLast > StGapMax) StGapMax = t0 - StLast; StLast = t0; }
+
     if (CTSeed != LastSeed) {   /* only the colours that changed (palette animation changes a few at a time) */
         extern int ClutLo, ClutHi;
         int i, lo = ClutLo, hi = ClutHi, n;

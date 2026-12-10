@@ -33,6 +33,7 @@ but expect missing pieces.
 | Microsoft Excel 4.0 | worksheets, formulas, menus and dialogs, Save/Open |
 | Microsoft Excel 5.0 (68k) | workbooks with sheet tabs, toolbars, formulas, Format Cells, Save (see below) |
 | ClarisWorks 2.1 | word processing, spreadsheet, drawing, painting, database |
+| ClarisWorks 5.0 | word processing, spreadsheet, drawing, painting, database, assistants; save, close and reopen |
 | ClarisImpact 2.0 | starts, opens a drawing and draws |
 | Adobe Photoshop 4.0 | painting, selections, layers, filters with plug-ins, Save/Open in its own dialogs |
 | Adobe Photoshop 2.0.1 and 3.0.4 | start, make and paint an image; 2.0.1 saves and reopens |
@@ -290,7 +291,7 @@ icon in a drawer and set the icon up with `SETICON` (below).
 ## Starting Execintosh
 
 ```
-Execintosh [DIR] [APP=name] [CD=...] [HEAP=kbytes] [CUE=file.cue] [WINDOW] [SIZE=WxH|MAX] [VRAM] [MODEID=hex] [PEER=host[:port]] [NETPORT=n] [LOG=file] [SETICON] [DRAWERNAME] [GAMENAME] [LAUNCHER]
+Execintosh [DIR] [APP=name] [CD=...] [HEAP=kbytes] [CUE=file.cue] [WINDOW] [SIZE=WxH|MAX] [VRAM|VRAMLOCK] [MODEID=hex] [PEER=host[:port]] [NETPORT=n] [LOG=file] [SETICON] [DRAWERNAME] [GAMENAME] [LAUNCHER]
 ```
 
 * `DIR`: the drawer with the game. The default is the drawer Execintosh is in.
@@ -322,6 +323,9 @@ Execintosh [DIR] [APP=name] [CD=...] [HEAP=kbytes] [CUE=file.cue] [WINDOW] [SIZE
   much of the screen every frame with long writes: Marathon runs about 30% faster with it on a ZZ9000.
   Programs that draw in small pieces or read the screen back can get slower, because the card's
   memory is slow to reach from the CPU. Without a graphics card, or with `WINDOW`, it is ignored.
+  `VRAMLOCK` is the same, but keeps the screen's bitmap locked for the whole run. Only PrismRTG allows
+  that (it is for cards with too little memory, where a screen in the back is moved out of video
+  memory); Picasso96 and CyberGraphX freeze with it.
 * `MODEID`: the screen mode for the Mac screen, as a hexadecimal mode ID (for example
   `MODEID=7A000001`; ScreenMode prefs and most mode lists show it). Without it, Execintosh takes
   the graphics card's 640x480 8-bit mode when there is a card (cybergraphics.library: PrismRTG,

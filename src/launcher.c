@@ -155,7 +155,7 @@ static void Play(int i)
                 if (v && *v && strlen(cmd) + strlen((char *)v) < 860) sprintf(cmd + strlen(cmd), " %s=\"%s\"", keys[k], (char *)v);
             }
             {   /* and the switches */
-                static const char *sw[] = { "WINDOW", "VRAM", 0 };
+                static const char *sw[] = { "WINDOW", "VRAM", "VRAMLOCK", 0 };
                 for (k = 0; sw[k]; k++)
                     if (FindToolType(d->do_ToolTypes, (STRPTR)sw[k]) && strlen(cmd) < 880) sprintf(cmd + strlen(cmd), " %s", sw[k]);
             }

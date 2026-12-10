@@ -341,6 +341,9 @@ static void T_CTB(Regs *r, UWORD t)
     if ((sel >> 8) == 4 || (sel >> 8) == 5) {          /* CTB utilities, Comm Resource Manager */
         switch (sel) {
         case 0x0401: case 0x0501: res = 0; break;     /* InitCTBUtilities, InitCRM */
+        case 0x0402: { extern void DlgAppendDITL(ULONG d, ULONG ditl, int method); DlgAppendDITL(RL(a + 6), RL(a + 2), SW(a)); break; }   /* AppendDITL(dialog, ditl, method) */
+        case 0x0403: { extern int DlgCountDITL(ULONG d); res = DlgCountDITL(RL(a)); break; }                                              /* CountDITL(dialog) */
+        case 0x0404: { extern void DlgShortenDITL(ULONG d, int n); DlgShortenDITL(RL(a + 2), SW(a)); break; }                            /* ShortenDITL(dialog, n) */
         case 0x0511: {                                  /* CRMGetIndToolName(bundleType, index, VAR name) */
             ULONG name = RL(a); WORD idx = SW(a + 4);
             if (idx == 1) { memcpy((void *)name, (void *)ToolNamePtr(), 12); res = 0; }

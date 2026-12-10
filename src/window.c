@@ -118,10 +118,36 @@ static ULONG T_GetCWMgrPort(Regs *r, ULONG sp) { WL(RL(sp), WMgrPort); return sp
 
 static void PString(ULONG dst, const UBYTE *s) { memcpy((void *)dst, s, s[0] + 1); }
 
+/* Window records Execintosh allocated are not freed the moment the window is disposed: the last few stay
+ * as they were left, and new windows get fresh memory. ClarisWorks 5.0 keeps the address of its current
+ * document window after closing it (the refCon cleared first) and goes on asking that record for its kind
+ * and refCon. With the block given to something else, File > Open after closing the only document read
+ * rubbish there and stopped with a bus error; with the block given to the next window, the program took
+ * the new document for the one already active and left the menu bar without the document's menus. */
+#define OWNW 48
+#define DEADW 8
+static ULONG OwnW[OWNW], DeadW[DEADW];
+static ULONG WinAlloc(ULONG size)
+{
+    int i;
+    ULONG w = MMNewPtr(size, 1);
+    if (w) for (i = 0; i < OWNW; i++) if (!OwnW[i]) { OwnW[i] = w; break; }
+    return w;
+}
+static void WinFree(ULONG w)
+{
+    int i, j;
+    for (i = 0; i < OWNW && OwnW[i] != w; i++) ;
+    if (i == OWNW) { MMDisposePtr(w); return; }         /* the program's own storage (or the table was full) */
+    OwnW[i] = 0;
+    if (DeadW[DEADW - 1]) MMDisposePtr(DeadW[DEADW - 1]);
+    for (j = DEADW - 1; j > 0; j--) DeadW[j] = DeadW[j - 1];
+    DeadW[0] = w;
+}
 static ULONG MakeWindow(ULONG storage, ULONG bounds, const UBYTE *title, int vis, WORD proc, ULONG behind,
                         int goaway, ULONG refcon, ULONG size)
 {
-    ULONG w = storage ? storage : MMNewPtr(size, 1), pm, th;
+    ULONG w = storage ? storage : WinAlloc(size), pm, th;
     WORD t = SW(bounds), l = SW(bounds + 2), b = SW(bounds + 4), rr = SW(bounds + 6);
     ULONG save = QDThePort();
     if (!w) return 0;
@@ -2957,14 +2983,14 @@ static void DlgHide(ULONG d, int forget)
 }
 
 /* make the dialog's items: controls, text handles, icon and picture handles */
-static void DlgItems(ULONG d)
+static void DlgItemsFrom(ULONG d, int first)
 {
     ULONG ih = RL(d + D_ITEMS);
     int i, n;
-    WW(d + D_EDIT, -1);
+    if (first <= 1) WW(d + D_EDIT, -1);
     if (!ih || !RL(ih)) return;
     n = SW(RL(ih)) + 1;
-    for (i = 1; i <= n; i++) {
+    for (i = first < 1 ? 1 : first; i <= n; i++) {
         ULONG ty, rc, p = DItem(d, i, &ty, &rc), h = 0;
         int k = RB(ty) & 127, len = RB(p + 13);
         UBYTE title[256];
@@ -2993,6 +3019,7 @@ static void DlgItems(ULONG d)
         WL(p, h);
     }
 }
+static void DlgItems(ULONG d) { DlgItemsFrom(d, 1); }
 static ULONG MakeDialog(ULONG storage, ULONG rect, const UBYTE *title, int vis, WORD proc, ULONG behind, ULONG ref, ULONG ditl, WORD id)
 {
     ULONG w = MakeWindow(storage, rect, title, 0, proc, behind, 0, ref, 170), nh = 0;
@@ -3353,7 +3380,7 @@ static void FreeWin(ULONG w, int storage)
     QDFreePortParts(w, 1);
     if (UpdWin == w) UpdWin = 0;
     if (ActivatePending == w) ActivatePending = 0;
-    if (storage) MMDisposePtr(w);
+    if (storage) WinFree(w);
 }
 /* a dialog that was the front window gone: the next window is highlighted and gets an activate event,
  * as CloseWindow does on the Mac (Word 5.1's document title stayed grey after Insert Table) */
@@ -3368,7 +3395,7 @@ static ULONG T_CloseDialog(Regs *r, ULONG sp) { DlgClosed(RL(sp), 0); return sp 
 static ULONG T_DisposeWindow(Regs *r, ULONG sp)
 {
     ULONG w = RL(sp);
-    int was = RB(w + W_VIS), front = w && was && w == FrontVisW();
+    int was = RB(w + W_VIS), front = w && was && w == FrontVisW(), hil = w && was && RB(w + W_HILITE);
     Unlink(w);
     WB(w + W_VIS, 0);
     if (was) Uncover(w); else RecalcVis();
@@ -3376,6 +3403,11 @@ static ULONG T_DisposeWindow(Regs *r, ULONG sp)
     /* the front window gone: the next one is highlighted and gets an activate event, as on the Mac
      * (Photoshop 4: closing one of two documents left the other grey, its layers not shown) */
     if (front) { ULONG f = FrontVisW(); if (f) ActivatePending = f; HiliteFront(); }
+    /* a highlighted window that was not the front one (a program that keeps floating windows in front and
+     * highlights its document itself): the front window still gets its activate event. ClarisWorks 5.0
+     * forgets the closed document in that event; without it, opening a file after closing the only
+     * document made it deactivate the window that was gone, and it stopped with a bus error */
+    else if (hil) { ULONG f = FrontVisW(); if (f) ActivatePending = f; }
     return sp + 4;
 }
 /* CloseWindow as DisposeWindow, the record kept: what a shown window covered is drawn again (Railroad
@@ -4371,9 +4403,11 @@ static void SFReplyOld(ULONG rp, int good, int replacing, ULONG type, const UBYT
     WW(rp + 6, -1);
     if (good) memcpy((void *)(rp + 10), name, name[0] + 1);
 }
-static ULONG T_Pack3(Regs *r, ULONG sp)
+static ULONG Pack3Sel(Regs *r, ULONG sp, UWORD sel);
+static ULONG T_Pack3(Regs *r, ULONG sp) { return Pack3Sel(r, sp, RW(sp)); }
+/* sp: where the selector word is - or would be: nothing is read or written there */
+static ULONG Pack3Sel(Regs *r, ULONG sp, UWORD sel)
 {
-    UWORD sel = RW(sp);
     UBYTE name[64];
     ULONG type = 0, save = QDThePort();
     int good, put = sel == 1 || sel == 3 || sel == 5 || sel == 7, pop;
@@ -4423,7 +4457,13 @@ static ULONG T_Pack3(Regs *r, ULONG sp)
     if (SFHookReply) ;                                  /* the hook's reply stands */
     else if (sel >= 5) SFReplyNew(reply, good, put && good && SFExists(name), type, name);
     else SFReplyOld(reply, good, put && good && SFExists(name), type, name);
-    if (SFDlg) { DlgGone(SFDlg); Unlink(SFDlg); RecalcVis(); FreeWin(SFDlg, 1); SFDlg = 0; }
+    if (SFDlg) {
+        DlgGone(SFDlg); Unlink(SFDlg); RecalcVis(); FreeWin(SFDlg, 1); SFDlg = 0;
+        /* the dialog gone: the front window is highlighted and gets an activate event, as after any closed
+         * front window on the Mac. ClarisWorks 5.0 greys its windows from the dialog hook and waits for that
+         * event; without it the document stayed grey with the short menu bar after Save and Open */
+        { ULONG f = FrontVisW(); if (f) ActivatePending = f; HiliteFront(); }
+    }
     QDSetPort(save);
     Log("StandardFile %s -> %s \"%.*s\"\n", put ? "save" : "open", good ? "ok" : "cancel", name[0], (char *)name + 1);
     return sp + pop;
@@ -4667,6 +4707,58 @@ static void DisposeCtl(ULONG h)
 /* DisposeControl takes a visible control off the screen first, like HideControl: erase plus
  * update region. Dark Castle's Great Hall starts from the update event this causes. */
 static ULONG T_DisposeControl(Regs *r, ULONG sp) { HideCtl(RL(sp)); DisposeCtl(RL(sp)); return sp + 4; }
+/* CountDITL, AppendDITL, ShortenDITL (the Communications Toolbox utilities, part of System 7): a dialog
+ * whose items change while it is open. ClarisWorks 5.0's Assistants put each page's items after the
+ * Cancel/Begin/Back/Next row this way */
+int DlgCountDITL(ULONG d) { ULONG ih = d ? RL(d + D_ITEMS) : 0; return ih && RL(ih) ? SW(RL(ih)) + 1 : 0; }
+static ULONG DITLEnd(ULONG list, int n) { ULONG p = list + 2; while (n-- > 0) p += 14 + ((RB(p + 13) + 1) & ~1); return p; }
+void DlgAppendDITL(ULONG d, ULONG ditl, int method)
+{
+    ULONG ih, osz, asz;
+    int old = DlgCountDITL(d), add, i, dh = 0, dv = 0;
+    if (!d || !ditl || !RL(ditl)) return;
+    add = SW(RL(ditl)) + 1;
+    if (add <= 0) return;
+    if (!(ih = RL(d + D_ITEMS))) { if (!(ih = MMNewHandle(2, 1))) return; WL(d + D_ITEMS, ih); WW(RL(ih), -1); }
+    if (method == 1) dh = SW(d + 22);                   /* appendDITLRight: beside the port */
+    else if (method == 2) dv = SW(d + 20);              /* appendDITLBottom: below it */
+    else if (method < 0) {                              /* relative to item -method */
+        ULONG rc;
+        if (DItem(d, -method, 0, &rc)) { dv = SW(rc); dh = SW(rc + 2); if (dh > 8192) dh -= 16384; }
+    }
+    osz = DITLEnd(RL(ih), old) - RL(ih);
+    asz = DITLEnd(RL(ditl), add) - (RL(ditl) + 2);
+    if (MMSetHandleSize(ih, osz + asz)) { Log("AppendDITL: no memory for %ld bytes\n", (long)asz); return; }
+    memcpy((void *)(RL(ih) + osz), (void *)(RL(ditl) + 2), asz);
+    WW(RL(ih), old + add - 1);
+    for (i = old + 1; i <= old + add; i++) {
+        ULONG rc;
+        if (!DItem(d, i, 0, &rc)) break;
+        WW(rc, SW(rc) + dv); WW(rc + 2, SW(rc + 2) + dh); WW(rc + 4, SW(rc + 4) + dv); WW(rc + 6, SW(rc + 6) + dh);
+    }
+    DlgItemsFrom(d, old + 1);
+    if (RB(d + W_VIS)) for (i = old + 1; i <= old + add; i++) DlgDrawItem(d, i);
+    Log("AppendDITL: %d items after %d (method %d)\n", add, old, method);
+}
+void DlgShortenDITL(ULONG d, int n)
+{
+    int cnt = DlgCountDITL(d), i;
+    if (!d || n <= 0 || !cnt) return;
+    if (n > cnt) n = cnt;
+    for (i = cnt - n + 1; i <= cnt; i++) {
+        ULONG ty, rc, p = DItem(d, i, &ty, &rc);
+        int k, l, t, rr, b;
+        if (!p) continue;
+        k = RB(ty) & 127;
+        if (RB(d + W_VIS) && SW(rc + 2) < 8192) { RectG(d, rc, &l, &t, &rr, &b); Box(l, t, rr, b, White()); }
+        if (k >= 4 && k <= 7 && RL(p) && RL(RL(p))) { HideCtl(RL(p)); DisposeCtl(RL(p)); }
+        else if ((k == 8 || k == 16) && RL(p)) MMDisposeHandle(RL(p));
+        WL(p, 0);
+    }
+    WW(RL(RL(d + D_ITEMS)), cnt - n - 1);
+    if (SW(d + D_EDIT) >= cnt - n) WW(d + D_EDIT, -1);
+    Log("ShortenDITL: %d items off, %d left\n", n, cnt - n);
+}
 static ULONG T_GetControlReference(Regs *r, ULONG sp) { ULONG a = CtlField(RL(sp), 36); WL(sp + 4, a ? RL(a) : 0); return sp + 4; }
 static ULONG T_SetControlReference(Regs *r, ULONG sp) { ULONG a = CtlField(RL(sp + 4), 36); if (a) WL(a, RL(sp)); return sp + 8; }
 static ULONG T_SetControlTitle(Regs *r, ULONG sp)
@@ -5344,7 +5436,10 @@ static ULONG T_Pack0(Regs *r, ULONG sp)
     case 72: {          /* LNextCell(hNext, vNext, VAR theCell, lHandle): Boolean - one column: the next row */
         ULONG cp = RL(a + 4);
         int ok = 0;
-        if ((L = ListOf(RL(a))) && cp && RB(a + 8) && SW(cp) + 1 < L->rows) { WW(cp, SW(cp) + 1); ok = 1; }
+        /* past the last row the cell is still moved on, as the Mac's does, and the answer is FALSE: ClarisWorks 5.0
+         * counts a list's selection with "while LGetSelect(TRUE, cell) { n++; LNextCell(cell) }" and never left
+         * that loop while the cell stayed on the selected last row (Define Database Fields, after Create) */
+        if ((L = ListOf(RL(a))) && cp && RB(a + 8) && SW(cp) < L->rows) { WW(cp, SW(cp) + 1); ok = SW(cp) < L->rows; }
         WW(a + 12, ok ? 0x0100 : 0);
         return a + 12; }
     case 64:            /* LLastClick(lHandle): Cell */
@@ -5357,6 +5452,10 @@ static ULONG T_Pack0(Regs *r, ULONG sp)
     Fatal("List Manager selector %d (Pack0) not implemented", sel);
     return sp;
 }
+
+/* QuickTime's file dialogs with a preview (SFGetFilePreview ... CustomGetFilePreview) take the arguments of
+ * the Standard File calls they extend: shown as those, without the preview. sel: the Pack3 selector */
+ULONG SFPreviewCall(Regs *r, ULONG sp, int sel) { return Pack3Sel(r, sp - 2, sel); }
 
 void WinInstallTraps(void)
 {

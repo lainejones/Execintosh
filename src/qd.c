@@ -476,6 +476,26 @@ static void FillAreaMask2(ULONG port, R4 rc, const Pat *pat, int mode, ULONG mas
     for (ns = ClipSpans(&cl, y, rc.l, rc.r, sp), si = 0; si < ns; si += 2) {
         UBYTE *d = b.base + (LONG)(y - b.top) * b.rb + (sp[si] - b.left);
         int py = (y - b.top) & 7;
+        if (!pat->pix) {
+            /* a row of an 8x8 pattern without the per-pixel work: all one colour (most fills are solid:
+             * erasing a window, painting a background), nothing to do, or eight pixels repeated.
+             * SimCity 2000 paints its city window black before each full redraw: 265000 pixels took a
+             * third of a second one by one, and the screen and the pointer waited that long */
+            UBYTE pb = notp ? ~pat->bits[py] : pat->bits[py];
+            int len = sp[si + 1] - sp[si], k;
+            if (pb == 0xFF || pb == 0) {
+                if (mode == 8) { memset(d, pb ? fg : bk, len); continue; }
+                if (mode == 9) { if (pb) memset(d, fg, len); continue; }
+                if (mode == 11) { if (pb) memset(d, bk, len); continue; }
+                if (!pb) continue;                          /* patXor with nothing set */
+            } else if (mode == 8) {
+                UBYTE tile[8];
+                int px0 = sp[si] - b.left;
+                for (k = 0; k < 8; k++) tile[k] = (pb >> (7 - k)) & 1 ? fg : bk;
+                for (k = 0; k < len; k++) d[k] = tile[(px0 + k) & 7];
+                continue;
+            }
+        }
         for (x = sp[si]; x < sp[si + 1]; x++, d++) {
             int on, px = (x - b.left);
             UBYTE col;
@@ -2203,6 +2223,26 @@ static ULONG T_GetCTable(Regs *r, ULONG sp)
     } else if (id == 8 || id == 72 || id == 40) {
         nh = MMNewHandle(8 + 256 * 8, 0);
         if (nh) { DefaultClut(RL(nh)); WW(RL(nh) + 4, 0); }
+    } else {
+        /* the System's standard tables: 1, 2, 4 (and 65, 66, 68) the default colours of 1, 2 and 4 bits,
+         * 33, 34, 36 the grey ramps. ClarisWorks 5.0 draws its button bar icons through GetCTable(4) */
+        static const UWORD c16[16][3] = {
+            { 0xFFFF, 0xFFFF, 0xFFFF }, { 0xFC00, 0xF37D, 0x052F }, { 0xFFFF, 0x648A, 0x028C }, { 0xDD6B, 0x08C2, 0x06A2 },
+            { 0xF2D7, 0x0856, 0x84EC }, { 0x46E3, 0x0000, 0xA53E }, { 0x0000, 0x0000, 0xD400 }, { 0x0241, 0xAB54, 0xEAFF },
+            { 0x1F21, 0xB793, 0x1431 }, { 0x0000, 0x64AF, 0x11B0 }, { 0x5600, 0x2C9D, 0x0524 }, { 0x90D7, 0x7160, 0x3A34 },
+            { 0xC000, 0xC000, 0xC000 }, { 0x8000, 0x8000, 0x8000 }, { 0x4000, 0x4000, 0x4000 }, { 0, 0, 0 } };
+        int grey = id >= 33 && id <= 36, d = id & 15, n = 1 << d, i;
+        if ((d == 1 || d == 2 || d == 4) && (id == d || id == 32 + d || id == 64 + d) && (nh = MMNewHandle(8 + n * 8, 1))) {
+            ULONG ct = RL(nh);
+            WL(ct, id); WW(ct + 4, 0); WW(ct + 6, n - 1);
+            for (i = 0; i < n; i++) {
+                ULONG e = ct + 8 + i * 8;
+                UWORD g = (UWORD)(0xFFFF - (ULONG)0xFFFF * i / (n - 1));
+                WW(e, i);
+                if (grey || d < 4) { WW(e + 2, g); WW(e + 4, g); WW(e + 6, g); }
+                else { WW(e + 2, c16[i][0]); WW(e + 4, c16[i][1]); WW(e + 6, c16[i][2]); }
+            }
+        }
     }
     if (!nh) Log("GetCTable(%d): not available\n", id);
     WL(sp + 2, nh);
@@ -2234,10 +2274,17 @@ void QDSetClut(int start, int n, const UWORD *rgb)
 void QDAnimClut(int start, int n, const UWORD *rgb)
 {
     ULONG ct = DevCT(), seed = RL(ct);
-    int i;
-    for (i = start; i < start + n && i < 256; i++) if (!ClutAnimated[i]) { ClutAnimated[i] = 1; MapFlush = 1; CtAnimGen++; }
+    int i, fresh = 0, dirty = ITabDirty, lo = ITLo, hi = ITHi;
+    for (i = start; i < start + n && i < 256; i++) if (!ClutAnimated[i]) { ClutAnimated[i] = 1; MapFlush = 1; CtAnimGen++; fresh = 1; }
     QDSetClut(start, n, rgb);
     WL(ct, seed);
+    /* The inverse table leaves animated entries out, so new colours for entries that were animated
+     * already do not change it. SimCity 2000 cycles some 30 colours all the time and asks for the device
+     * list every second or two: each ask built the whole table again (4096 cells times 256 colours),
+     * and for that long - half a second on a 68060 - nothing reached the screen and the pointer stood
+     * still. Only an entry that is animated from now on means a rebuild (it leaves the table). */
+    if (fresh) ITFull = ITabDirty = 1;
+    else { ITabDirty = dirty; ITLo = lo; ITHi = hi; }
 }
 /* a palette was activated: its pmAnimated entries are the animated ones from now on */
 void QDSetAnimated(int i, int on)
@@ -2300,21 +2347,40 @@ static void ITabBuild(ULONG ith, ULONG ct)
             db[lv][e] = (ULONG)((b - x) * (b - x) * 2);
         }
     }
-    for (i = 0; i < 4096; i++) {
-        const ULONG *pr = dr[(i >> 8) & 15], *pg = dg[(i >> 4) & 15], *pb = db[i & 15];
-        ULONG bd = 0xFFFFFFFF;
-        int best = 0;
-        if (i == 0 || i == 4095) {              /* CtIdx's black and white rules */
-            WB(t + 6 + i, CtIdx(ct, ((i >> 8) & 15) * 0x1111, ((i >> 4) & 15) * 0x1111, (i & 15) * 0x1111));
-            continue;
-        }
+    /* The 16 cells of one red and green level share that part of the difference, and only the entries
+     * whose red-green part is no worse than the best entry's worst case over all blue levels can win
+     * one of them: the others are left out of the 16 scans (most of a 256-colour table is). The first
+     * build after a new colour table took 0.7 s here with every entry scanned for every cell. */
+    for (lv = 0; lv < 256; lv++) {
+        static ULONG rg[256], mx[256];
+        static UBYTE cand[256];
+        const ULONG *pr = dr[lv >> 4], *pg = dg[lv & 15];
+        ULONG lim = 0xFFFFFFFF;
+        int nc = 0, c, bl;
+        if (!lv) for (e = 0; e < n; e++) { ULONG p = ct + 8 + e * 8; LONG b = RW(p + 6) >> 8, w = b > 127 ? b : 255 - b; mx[e] = (ULONG)(w * w * 2); }
         for (e = 0; e < n; e++) {
-            ULONG d;
             if (!use[e]) continue;
-            d = pr[e] + pg[e] + pb[e];
-            if (d < bd) { bd = d; best = e; if (!d) break; }
+            rg[e] = pr[e] + pg[e];
+            if (rg[e] + mx[e] < lim) lim = rg[e] + mx[e];
         }
-        WB(t + 6 + i, best);
+        for (e = 0; e < n; e++) if (use[e] && rg[e] <= lim) cand[nc++] = e;
+        for (bl = 0; bl < 16; bl++) {
+            const ULONG *pb = db[bl];
+            ULONG bd = 0xFFFFFFFF;
+            int best = 0;
+            i = lv << 4 | bl;
+            if (i == 0 || i == 4095) {              /* CtIdx's black and white rules */
+                WB(t + 6 + i, CtIdx(ct, ((i >> 8) & 15) * 0x1111, ((i >> 4) & 15) * 0x1111, (i & 15) * 0x1111));
+                continue;
+            }
+            for (c = 0; c < nc; c++) {
+                ULONG d;
+                e = cand[c];
+                d = rg[e] + pb[e];
+                if (d < bd) { bd = d; best = e; if (!d) break; }
+            }
+            WB(t + 6 + i, best);
+        }
     }
 }
 /* Only a few entries changed (palette animation through SetEntryColor: Dark Castle changes some every

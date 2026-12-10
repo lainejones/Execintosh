@@ -1215,6 +1215,19 @@ static void T_HFSDispatch(Regs *r, UWORD t)
                 else if (nm[0] && nm[0] != CDMARK) { o[0] = strlen(nm) > 31 ? 31 : strlen(nm); memcpy(o + 1, nm, o[0]); }
                 else memcpy(o, VOLNAME, VOLNAME[0] + 1);
             }
+            {   /* ioDrCrDat, ioDrMdDat: the drawer's date, never 0. ClarisWorks 5.0 keeps the dates of its Assistants
+                 * and Stationery folders to know when to rebuild its New Document lists; they start as 0, so a
+                 * folder dated 0 looked unchanged and the list of document types stayed empty */
+                char dp[300]; BPTR dl; ULONG md = 0;
+                DirAmiga(id > ROOTID && id < NumDirs ? id : ROOTID, dp, sizeof dp);
+                if ((dl = Lock((STRPTR)dp, ACCESS_READ))) {
+                    struct FileInfoBlock *fib = AllocDosObject(DOS_FIB, 0);
+                    if (fib) { if (Examine(dl, fib)) md = MacDate(&fib->fib_Date); FreeDosObject(DOS_FIB, fib); }
+                    UnLock(dl);
+                }
+                if (!md) md = 0xB0000000;
+                WL(pb + 72, md); WL(pb + 76, md);
+            }
             Done(r, noErr);
             break;
         }

@@ -635,17 +635,21 @@ static ULONG T_Pack6(Regs *r, ULONG sp)
     case 4: WW(sp, 0); return sp;               /* IUMetric: FALSE */
     case 6: WL(sp + 2, IntlRes(SW(sp))); return sp + 2;   /* IUGetIntl(theID): Handle */
     case 8: return sp + 10;                     /* IUSetIntl(refNum, theID, intlHandle): ignored */
+    case 26: case 28: sp += 4;                  /* IUMag(ID)PString(aPtr, bPtr, aLen, bLen, itl2Handle): the same, with the
+                                                 * sorting table left out (ClarisWorks 5.0 sorts its window titles) */
     case 10: case 12: case 18: {                /* (18: Microsoft Excel 5.0 calls it with IUMagString's arguments where 10 would do) */                         /* IUMag(ID)String(aPtr, bPtr, aLen, bLen): -1/0/1 */
         const UBYTE *a = (const UBYTE *)RL(sp + 8), *b = (const UBYTE *)RL(sp + 4);
         int la = RW(sp + 2), lb = RW(sp), i, res = 0;
         for (i = 0; i < la && i < lb && !res; i++) {
-            int ca = sel == 12 ? a[i] : CaseChar(a[i], 1, 1), cb = sel == 12 ? b[i] : CaseChar(b[i], 1, 1);
+            int id = sel == 12 || sel == 28, ca = id ? a[i] : CaseChar(a[i], 1, 1), cb = id ? b[i] : CaseChar(b[i], 1, 1);
             if (ca != cb) res = ca < cb ? -1 : 1;
         }
         if (!res && la != lb) res = la < lb ? -1 : 1;
         WW(sp + 12, res);
         return sp + 12;
     }
+    case 24: return sp;                         /* IUClearCache */
+    case 30: case 32: WW(sp + 4, 0); return sp + 4;   /* IUScriptOrder, IULangOrder: the same script and language */
     }
     Fatal("Pack6 (International Utilities) selector %d not implemented", sel);
     return sp;
@@ -1236,8 +1240,13 @@ static ULONG T_Component(Regs *r, ULONG sp)
 /* AAA3 with d0 = $000E004D: called once by Warcraft's full-screen setup after QuickTime was found,
  * with (window, true, NULL, NULL). Its effect is not known; the real Mac leaves the window where
  * it is, so this only drops the arguments. */
+ULONG SFPreviewCall(Regs *r, ULONG sp, int sel);
 static ULONG T_AAA3(Regs *r, ULONG sp)
 {
+    /* Image Compression Manager: $41-$44 are the Open dialogs with a preview. ClarisWorks 5.0 opens files
+     * with CustomGetFilePreview once Gestalt says QuickTime is there; dropped, File > Open did nothing */
+    if ((r->d[0] >> 16) == 0 && (r->d[0] & 0xFFFF) >= 0x41 && (r->d[0] & 0xFFFF) <= 0x44)
+        return SFPreviewCall(r, sp, ((r->d[0] & 0xFFFF) - 0x40) * 2);
     Log("trap AAA3 $%08lX (unknown, arguments dropped)\n", r->d[0]);
     return sp + (r->d[0] >> 16);
 }

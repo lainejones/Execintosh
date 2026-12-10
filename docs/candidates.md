@@ -13,7 +13,7 @@ The scan found 1217 68k applications, 91 fat ones and 73 PowerPC-only ones. The 
 `ref/mac-collection-cpu.tsv`, with one line per application: folder, file, application, class
 and the number of CODE resources.
 
-## Status in 0.10.1 (2026-12-09)
+## Status in 0.10.2 (2026-12-10)
 
 Run with Execintosh by now, from this collection or its sources:
 
