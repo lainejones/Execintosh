@@ -32,7 +32,7 @@ struct IntuitionBase *IntuitionBase;
 struct GfxBase *GfxBase;
 static struct Screen *Scr;
 static UBYTE *Shadow;
-static ULONG LastSeed = ~0UL;
+/* (LastSeed: below, starts unequal to CTSeed) */
 static int Frame, Top;
 static int DL, DT, DR = 640, DB = 480;   /* dirty box since the last refresh (all at first) */
 static ULONG Pal[2 + 256 * 3];
@@ -51,6 +51,9 @@ ULONG WantModeID;           /* MODEID=: the screen mode to use (0: choose) */
 static APTR VLock;
 static UBYTE *Vram;
 UBYTE *DisplayVram(void) { return Vram; }
+static ULONG LastSeed;
+/* the whole colour table goes to the screen again at the next refresh (qd.c, once the table is filled) */
+void DisplayColoursAgain(void) { extern int ClutLo, ClutHi; ClutLo = 0; ClutHi = 255; LastSeed = ~CTSeed; }
 
 /* WINDOW: the Mac screen in a window on the Workbench (default public) screen instead of a screen of
  * its own. On a screen deeper than 8 bits the picture goes through cybergraphics' WriteLUTPixelArray
@@ -579,6 +582,9 @@ void DisplayRefresh(int force)
     }
     if (Vram && Scr) {
         static int chk;
+        /* not before QuickDraw has its screen and colour table: the first colour load came too early here,
+         * read an empty table, and colour 0 (white: the menu bar, every white window) stayed black */
+        if (!Screen) return;
         if (++chk >= 250) {     /* still where it was? */
             ULONG base = 0;
             APTR h;

@@ -1105,6 +1105,7 @@ static void MakeDevice(void)
     WL(LM_ScrnBase, (ULONG)Screen);
     WW(0x106, SCRW);                        /* ScreenRow: bytes per screen row (games that draw to the screen
                                              * step rows by it: Railroad Tycoon's text) */
+    { extern void DisplayColoursAgain(void); DisplayColoursAgain(); }
 }
 
 static ULONG T_InitGraf(Regs *r, ULONG sp)
