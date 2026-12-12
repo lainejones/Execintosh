@@ -22,7 +22,7 @@ extern WORD InTrap;
 #define kCurrentThreadID     1
 #define kApplicationThreadID 2
 #define IDBASE               0x100       /* thread n (n >= 1) has ID IDBASE + n */
-#define MAXT                 16
+#define MAXT    512              /* Dark Forces starts one for each moving thing of a level: over 100 */
 #define MINSTACK             (64 * 1024) /* Execintosh's C code and AmigaOS calls run on it too */
 
 #define kReadyThreadState    0
@@ -43,6 +43,7 @@ static struct {
     ULONG swin, swinp, swout, swoutp;
     ULONG term, termp;
 } T[MAXT];
+static int HiT = 1;
 static int Cur;                 /* running thread; 0 = the application thread */
 static int Said[256];
 
@@ -101,8 +102,8 @@ static void SwitchTo(int n)
 static int NextReady(void)
 {
     int i, n;
-    for (i = 1; i <= MAXT; i++) {
-        n = (Cur + i) % MAXT;
+    for (i = 1; i <= HiT; i++) {            /* (HiT: one past the highest slot ever used) */
+        n = (Cur + i) % HiT;
         if (T[n].state == T_READY) return n;
     }
     return -1;
@@ -119,7 +120,7 @@ static void ThreadStart(void)
     InTrap++;
     if (T[me].resultp) WL(T[me].resultp, res);
     if (T[me].term) CallSwitcher(T[me].term, T[me].termp, me);
-    Log("thread $%lX ended, result $%08lX\n", IdOf(me), res);
+    { static int said; if (said++ < 24) Log("thread $%lX ended, result $%08lX\n", IdOf(me), res); }
     T[me].state = T_DONE;
     {
         int n = NextReady();
@@ -136,6 +137,7 @@ static int NewThr(ULONG entry, ULONG param, ULONG size, ULONG options, ULONG res
     if (n == MAXT) { Reap(); for (n = 1; n < MAXT && T[n].state != T_FREE; n++) ; }
     if (n == MAXT) { *err = threadTooManyReqsErr; return -1; }
     if (size < MINSTACK) size = MINSTACK;
+    if (n >= HiT) HiT = n + 1;
     memset(&T[n], 0, sizeof T[n]);
     T[n].stack = AllocVec(size, MEMF_ANY | MEMF_CLEAR);
     if (!T[n].stack) { *err = -108; return -1; }    /* memFullErr */
@@ -165,8 +167,9 @@ static ULONG T_ThreadDispatch(Regs *r, ULONG sp)
         n = NewThr(RL(sp + 20), RL(sp + 16), RL(sp + 12), RL(sp + 8), RL(sp + 4), &e);
         if (RL(sp)) WL(RL(sp), n >= 0 ? IdOf(n) : kNoThreadID);
         err = e;
+        { static int said; if (said++ < 24 || err) if (said < 64)
         Log("NewThread style %ld entry $%08lX param $%08lX stack %ld options $%lX -> $%lX (err %d)\n", RL(sp + 24),
-            RL(sp + 20), RL(sp + 16), RL(sp + 12), RL(sp + 8), n >= 0 ? IdOf(n) : 0, err);
+            RL(sp + 20), RL(sp + 16), RL(sp + 12), RL(sp + 8), n >= 0 ? IdOf(n) : 0, err); }
         break;
     }
     case 0x04: {                                        /* DisposeThread(thread, result, recycle) */

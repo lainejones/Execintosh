@@ -13,7 +13,7 @@ The scan found 1217 68k applications, 91 fat ones and 73 PowerPC-only ones. The 
 `ref/mac-collection-cpu.tsv`, with one line per application: folder, file, application, class
 and the number of CODE resources.
 
-## Status in 0.10.3 (2026-12-10)
+## Status in 0.11 (2026-12-12)
 
 Run with Execintosh by now, from this collection or its sources:
 
@@ -27,10 +27,14 @@ Run with Execintosh by now, from this collection or its sources:
 | Dark Castle 3.0.2, Maelstrom 1.0 | play, with sound |
 | Pirates! Gold (not in this collection: six installer floppies, installed on an emulated Mac first) | a new career, the duel, towns, sailing |
 | Prince of Persia | plays, colour and black and white |
+| Prince of Persia 2 | intro and first level play |
+| Caesar II | a new city-only game runs (the archive has no intro pictures) |
+| Day of the Tentacle (from the CD image, no installer needed) | intro to the first room |
+| Dark Forces Special Edition (CD image; needs `HEAP=8192`) | intro, menus, first mission |
 | X-Wing (CD) | intro, concourse, Proving Ground flight |
 
-Next candidates, nearest first: Beyond Dark Castle (Dark Castle's engine), Pirates! (the original), Prince of
-Persia 2, The Secret of Monkey Island, Comanche (fat, its image reads since MacBrowse 1.4).
+Next candidates, nearest first: Beyond Dark Castle (Dark Castle's engine), Pirates! (the original),
+The Secret of Monkey Island, Comanche (fat, its image reads since MacBrowse 1.4).
 
 "Fits" says how close a game is to what already runs. Warcraft I and II, The Settlers II and
 SimCity 2000 are 2D games on QuickDraw and the Window/Dialog/Sound Managers, with some direct
@@ -60,7 +64,7 @@ screen drawing. The more a game looks like them, the less is missing.
 | Game | Folder | CPU | Notes |
 |---|---|---|---|
 | The Secret of Monkey Island | Monkey Island | 68k (8) | SCUMM |
-| Day of the Tentacle, Sam & Max | (their folders) | installer, 68k (12) | The game is inside a VISE installer. It has to be installed on a Mac first (Basilisk). |
+| Sam & Max | (its folder) | installer, 68k (12) | The game is inside a VISE installer. It has to be installed on a Mac first (Basilisk). |
 | King's Quest VI, Space Quest, Leisure Suit Larry 1-6 | (their folders) | 68k (8-39) | Sierra |
 | Out of This World | Out Of This World | 68k (7) | 2D, draws directly |
 | Might and Magic | Might And Magic | 68k (35) | |
@@ -75,7 +79,6 @@ These are the hardest: they push pixels directly every frame and some need sound
 | Doom, Ultimate Doom, Doom II | Doom | fat (9) |
 | Marathon, Marathon 2, Marathon Infinity | Marathon | fat (25-30) |
 | Hexen | Hexen | fat (12) |
-| Dark Forces Special Edition | Dark Forces (image in archive) | fat (2) |
 | Abuse | Abuse | fat (13) |
 | Dark Castle, Shufflepuck Café, Maelstrom, Glider | (their folders) | 68k |
 | Falcon, Flight Simulator, Red Baron, Spectre | (their folders) | 68k |

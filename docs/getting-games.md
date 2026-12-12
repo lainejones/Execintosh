@@ -13,8 +13,7 @@ A Mac file has two parts: the data fork and the resource fork, where a Mac progr
 code, pictures and sounds. AmigaOS files have only one part, so the resource fork travels in a
 second file beside it, `._name`. Execintosh and MacBrowse take care of this when they read the
 game straight from its Mac CD or an image of it, which is why that is the easiest way. If you
-copy Mac files over some other way, the `._` files must come along (see the README, "Getting the
-Mac files onto the Amiga").
+copy Mac files over some other way, the `._` files must come along (see [Adding a game](adding-games.md)).
 
 ## Adding a game from a CD image
 
@@ -62,7 +61,7 @@ Amiga). When it says *Done*, close it.
 The game starts on its own 640x480 screen with 256 colours. That is an AGA screen on an A1200 or
 A4000, or a graphics card screen; for a graphics card we suggest PrismRTG, the RTG system
 Execintosh is tested with on real Amigas (Picasso96 and CyberGraphX work too). With a graphics
-card, the `VRAM` tool type makes the action games faster (see the README).
+card, the `VRAM` tool type makes the action games faster (see [Start options](options.md)).
 
 ![The game running](walk/08-game-running.png)
 
@@ -80,7 +79,7 @@ same. If the game needs its CD, leave the CD in the drive when you play.
 
 Games from the internet (`.sit`, `.hqx`, `.sea` ...) are unpacked on a PC with The Unarchiver's
 `unar -forks hidden`, which keeps the resource forks as `._` files. Copy the folder it makes to
-the Amiga and use **Add from folder...**. The README has the details, also for files from a real
+the Amiga and use **Add from folder...**. [Adding a game](adding-games.md) has the details, also for files from a real
 Mac.
 
 ## Looking inside a Mac disk with MacBrowse
@@ -120,7 +119,7 @@ Warcraft and Warcraft II can be played by two people on two Amigas over the netw
 needs a TCP/IP stack with a bsdsocket.library; we suggest PrismNet, the stack two-player
 Warcraft was tested with on real Amigas. Then start a network game in the Warcraft menus on both
 Amigas: Execintosh asks the other Amiga's address the first time and remembers it. See `PEER` and
-`NETPORT` in the README.
+`NETPORT` in [Start options](options.md).
 
 ## If something goes wrong
 

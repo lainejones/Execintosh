@@ -1,0 +1,59 @@
+# Start options
+
+```
+Execintosh [DIR] [APP=name] [CD=...] [HEAP=kbytes] [CUE=file.cue] [WINDOW] [SIZE=WxH|MAX] [VRAM|VRAMLOCK] [MODEID=hex] [PEER=host[:port]] [NETPORT=n] [LOG=file] [SETICON] [DRAWERNAME] [GAMENAME] [LAUNCHER]
+```
+
+* `DIR`: the drawer with the game. The default is the drawer Execintosh is in.
+* `APP`: the application's file name, which may be an AmigaDOS pattern. The default is
+  `Warcraft`.
+* `CD`: the game's CD.
+  * `CD="Volume name=Work:CD"` uses a drawer (or a mounted volume) as the Mac volume of that
+    name.
+  * `CD=Work:Images/game.cdr` mounts the image read-only for as long as the game runs (the name
+    comes from the image). This needs MacMount and MacHFS-Handler next to Execintosh, or in C:
+    and L:.
+  * `CD=CD0:` does the same with the Mac CD in the CD drive.
+  * A `.cue` also gives the CD's track list to games that check their CD's tracks.
+* `HEAP`: the Mac heap in KB. 16384 is right for these games.
+* `CUE`: the CD's track list from a `.cue`, when `CD` is a drawer.
+* `WINDOW`: show the Mac screen in a window on the Workbench screen instead of on a screen of its
+  own. The Mac menu bar becomes the window's menus (the right mouse button), and the window's close
+  gadget is Command-Q for the program, which may ask about unsaved work. On a Workbench screen deeper
+  than 8 bits this needs cybergraphics.library (PrismRTG, Picasso96 or CyberGraphX); on 8 bits or fewer each
+  Mac colour is drawn with the nearest pen the screen has, so a Workbench with few colours gives a
+  rough picture. If the window does not fit, the program gets a screen of its own.
+* `SIZE`: with `WINDOW`, the size of the Mac screen in the window. The default is 640x480;
+  `SIZE=800x600` asks for that size, and `SIZE=MAX` for as much as the Workbench screen can show.
+  The width is rounded down to a multiple of 32 and the height to a multiple of 8, between
+  640x480 and 1280x1024. Programs that use their windows (Word, Photoshop) gain from a bigger
+  screen; most games want 640x480.
+* `VRAM`: on a graphics card (PrismRTG, Picasso96 or CyberGraphX, 8-bit chunky screen), the Mac screen is the
+  card's own video memory, so the program draws straight onto the card. This suits games that redraw
+  much of the screen every frame with long writes: Marathon runs about 30% faster with it on a ZZ9000.
+  Programs that draw in small pieces or read the screen back can get slower, because the card's
+  memory is slow to reach from the CPU. Without a graphics card, or with `WINDOW`, it is ignored.
+  `VRAMLOCK` is the same, but keeps the screen's bitmap locked for the whole run. Only PrismRTG allows
+  that (it is for cards with too little memory, where a screen in the back is moved out of video
+  memory); Picasso96 and CyberGraphX freeze with it.
+* `MODEID`: the screen mode for the Mac screen, as a hexadecimal mode ID (for example
+  `MODEID=7A000001`; ScreenMode prefs and most mode lists show it). Without it, Execintosh takes
+  the graphics card's 640x480 8-bit mode when there is a card (cybergraphics.library: PrismRTG,
+  Picasso96, CyberGraphX), and otherwise an AGA mode. The log (`LOG`) names the mode it chose.
+* `PEER` and `NETPORT`: two players over TCP/IP (Warcraft, Warcraft II).
+* `LOG`: write a log there. This is useful for a bug report.
+* `SETICON`: do not start the game; write `APP`, `CD`, `HEAP` and (when the game is not in
+  Execintosh's own drawer) `DIR` into the tool types of this Execintosh's icon (other tool types
+  stay), give the icon the Mac program's own icon (the one the Finder shows: `icl8`, else `icl4`,
+  else `ICN#`, as a colour icon on OS 3.5 and later with a 4-colour image for older Workbenches),
+  and give Execintosh's drawer and the one above it a drawer icon where they have none.
+  InstallGame does this. Example: `Work:Games/Warcraft/Execintosh Work:Games/Warcraft/Warcraft APP=Warcraft SETICON`
+* `DRAWERNAME`: do not start the game; print the name of the drawer `DIR`, or return WARN when
+  it is not a drawer. InstallGame uses it.
+* `GAMENAME`: do not start the game; print the name InstallGame gives the game's drawer for the
+  folder `DIR`. InstallGame uses it.
+* `LAUNCHER`: open the game list.
+
+From Workbench, the same options are tool types of the Execintosh icon. Copy Execintosh and its
+icon into the game's drawer and set the `APP`, `CD` and `HEAP` tool types, by hand in Information or
+with `SETICON`.

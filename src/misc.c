@@ -345,7 +345,13 @@ static ULONG T_Debugger(Regs *r, ULONG sp)
 static void T_PostEvent(Regs *r, UWORD t)
 {
     extern int InputPost(UWORD what, ULONG msg);
-    RES(r, InputPost((UWORD)r->a[0], r->d[0]));
+    extern int InputPPost(UWORD what, ULONG msg, ULONG *el);
+    if (t & 0x100) {                            /* PPostEvent ($A12F): A0 = the queue element on return */
+        ULONG el;
+        int err = InputPPost((UWORD)r->a[0], r->d[0], &el);
+        r->a[0] = el;
+        RES(r, err);
+    } else RES(r, InputPost((UWORD)r->a[0], r->d[0]));
 }
 /* ReadXPRam (A0 = buffer, D0 = count << 16 | address): parameter RAM as after a reset, all zero.
  * Microsoft Excel 5.0 reads it at start */
@@ -1010,6 +1016,15 @@ static ULONG T_Pt2Rect(Regs *r, ULONG sp)
 
 
 /* ---- OSDispatch: Process Manager and temporary memory (selector word on top of the stack) ---- */
+static ULONG TempUsed;
+static ULONG TempLeft(void)
+{
+    extern ULONG MMAppFree(void);
+    ULONG lim = MMAppFree() / 8, left;
+    if (lim > 512 * 1024) lim = 512 * 1024;
+    left = lim > TempUsed ? lim - TempUsed : 0;
+    return left & ~3UL;
+}
 static ULONG T_OSDispatch(Regs *r, ULONG sp)
 {
     UWORD sel = RW(sp);
@@ -1085,14 +1100,33 @@ static ULONG T_OSDispatch(Regs *r, ULONG sp)
         WW(a + 8, (UWORD)-903); return a + 8;           /* noPortErr */
     case 0x45:                                          /* GetSpecificHighLevelEvent(filter, data, VAR err): none */
         if (RL(a)) WW(RL(a), (UWORD)-1); WW(a + 12, 0); return a + 12;
+    /* Temporary memory: a little of it, taken from the program's own heap (the handles are ordinary
+     * ones, which is what System 7 programs expect of them). Day of the Tentacle will not start with
+     * less than 32 KB of it ("the Sound Manager could not be initialized"). Kept small, so a program
+     * that takes all the temporary memory it can get does not empty its own heap. */
     case 0x15:                                          /* TempMaxMem(VAR grow): Size */
-        WL(RL(a), 0); WL(a + 4, 0); return a + 4;
-    case 0x18: WL(a, 0); return a;                      /* TempFreeMem */
+        if (RL(a)) WL(RL(a), 0);
+        WL(a + 4, TempLeft()); return a + 4;
+    case 0x18: WL(a, TempLeft()); return a;             /* TempFreeMem */
     case 0x16: WL(a, 0); return a;                      /* TempTopMem */
-    case 0x1D:                                          /* TempNewHandle(size, VAR err): no temporary memory */
-        WW(RL(a), memFullErr); WL(a + 8, 0); return a + 8;
-    case 0x1E: case 0x1F: case 0x20:                    /* TempHLock/HUnlock/DisposeHandle(h, VAR err) */
-        WW(RL(a), 0); return a + 8;
+    case 0x1D: {                                        /* TempNewHandle(size, VAR err) */
+        ULONG size = RL(a + 4), h = 0;
+        if (size <= TempLeft()) h = MMNewHandle(size, 0);
+        if (h) TempUsed += size;
+        if (RL(a)) WW(RL(a), h ? noErr : memFullErr);
+        WL(a + 8, h); return a + 8;
+    }
+    case 0x1E: case 0x1F: case 0x20: {                  /* TempHLock/HUnlock/DisposeHandle(h, VAR err) */
+        extern void MMSetFlags(MacHandle h, UBYTE set, UBYTE clr);
+        ULONG h = RL(a + 4);
+        if (h) {
+            if (sel == 0x1E) MMSetFlags(h, 0x80, 0);
+            else if (sel == 0x1F) MMSetFlags(h, 0, 0x80);
+            else { ULONG n = MMGetHandleSize(h); TempUsed = TempUsed > n ? TempUsed - n : 0; MMDisposeHandle(h); }
+        }
+        if (RL(a)) WW(RL(a), 0);
+        return a + 8;
+    }
     }
     Fatal("OSDispatch selector $%04X not implemented", sel);
     return sp;

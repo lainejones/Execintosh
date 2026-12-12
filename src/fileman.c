@@ -27,6 +27,17 @@ extern char AppDir[256];
 #define controlErr (-17)
 #define statusErr (-18)
 #define nsvErr (-35)
+/* the last file or disk the program asked for and did not get (main.c names it if the program then quits at once) */
+char LastMiss[72];
+int LastMissVol;
+static void NoteMiss(const char *name, int len, int vol)
+{
+    int i, c = 0;
+    if (len > 70) len = 70;
+    for (i = 0; i < len; i++) LastMiss[c++] = (UBYTE)name[i] >= 32 && name[i] != 127 ? name[i] : '?';
+    LastMiss[c] = 0;
+    LastMissVol = vol;
+}
 #define posErr (-40)
 
 /* ---- a second volume (CD="Name=drawer"): Warcraft II wants its CD, "Warcraft II CD" ---- */
@@ -131,6 +142,8 @@ static int IsCDName(const char *n, int len)
  * there. Addresses on the disc start 2 seconds (150 frames) after the .cue's. No audio is played. */
 #define CDDRIVE 4                       /* the CD volume's drive number */
 #define CDDRVREF (-62)                  /* and its driver's refnum (as .AppleCD's would be) */
+#define HDDRIVE 8                       /* the main volume's drive number, and its driver's refnum (a SCSI */
+#define HDDRVREF (-33)                  /* disk at ID 0): a volume with drive 0 reads as "offline" */
 static int TocFirst, TocLast;
 static ULONG Toc[100];                  /* per track: control << 24 | start frame (from 00:00:00) */
 static ULONG TocLeadOut;
@@ -603,7 +616,11 @@ void FileDirName(LONG dir, UBYTE *pname)
 /* ---- open files ---- */
 #define MAXFCB 24
 static struct { BPTR fh; LONG pos, eof; char path[300]; char leaf[64]; LONG dirid; int rsrc; int ro; } FCB[MAXFCB];
-#define REFBASE 2
+/* File reference numbers start where an application's do on a Mac, well above 2: there 2 is the System
+ * file's and no program ever gets it. Caesar II's C library takes file numbers 0 to 2 for the console;
+ * with 2 handed out for its first file, the 4000 bytes of a new game's history went to a console window
+ * whose set-up threw away the game's own windows, and the game hung. */
+#define REFBASE 190
 static int FcbIndex(WORD ref) { int i = (ref - REFBASE) / 2; return (ref >= REFBASE && !(ref & 1) && i < MAXFCB && FCB[i].fh) ? i : -1; }
 
 static WORD OpenFork(const char *path, const char *leaf, LONG dirid, int perm, int rsrc, WORD *err)
@@ -620,6 +637,7 @@ static WORD OpenFork(const char *path, const char *leaf, LONG dirid, int perm, i
     if (!fh) {
         static int n;
         if (n++ < 20) Log("open %s fork \"%s\": not found (%s)\n", rsrc ? "resource" : "data", leaf, p);
+        NoteMiss(leaf, strlen(leaf), 0);
         *err = fnfErr; return 0;
     }
     FCB[i].fh = fh;
@@ -873,6 +891,7 @@ static void T_GetVInfo(Regs *r, UWORD t)
         else if (!(v == 10 && !strnicmp((char *)n + 1, "Execintosh", 10)) &&
                  !(v == 6 && !strnicmp((char *)n + 1, "WarMac", 6))) {   /* the old name still works */
             Log("GetVInfo: no volume \"%.*s\"\n", n[0], (char *)n + 1);
+            NoteMiss((char *)n + 1, v, 1);
             Done(r, nsvErr);
             return;
         }
@@ -924,7 +943,7 @@ static void T_GetVInfo(Regs *r, UWORD t)
     WW(pb + 62, 32768);                         /* free blocks: 128 MB */
     if (t & 0x200) {                            /* HFS: signature, drive number, driver refnum */
         WW(pb + 64, 0x4244);
-        if (cd) { WW(pb + 66, CDDRIVE); WW(pb + 68, CDDRVREF); } else WL(pb + 66, 0);
+        if (cd) { WW(pb + 66, CDDRIVE); WW(pb + 68, CDDRVREF); } else { WW(pb + 66, HDDRIVE); WW(pb + 68, HDDRVREF); }
     }
     Done(r, noErr);
 }
@@ -973,6 +992,14 @@ static int DirEntry(const char *dir, int index, char *name, int *isdir)
     strcpy(name, DirEnt[index - 1]);
     *isdir = DirEntIsDir[index - 1];
     return 1;
+}
+/* how many entries a directory has (ioDrNmFls) */
+static int DirCount(const char *dir)
+{
+    char nm[64];
+    int isdir;
+    DirEntry(dir, 1, nm, &isdir);
+    return NumDirEnt;
 }
 /* indexed form of a pb call: the entry's Amiga path and leaf, its name into ioNamePtr. 0 = no such entry */
 static int IndexedPath(ULONG pb, LONG d, int index, char *path, char *leaf)
@@ -1116,6 +1143,27 @@ static void T_Control(Regs *r, UWORD t)
         Done(r, e);
         return;
     }
+    if (SW(pb + PB_REF) == -1 && (SW(pb + 26) == 3 || SW(pb + 26) == 9) && RL(pb + 28)) {
+        /* the screen's video driver (gdRefNum), cscSetEntries / cscDirectSetEntries: csParam points to a
+         * VDSetEntryRecord (table, first entry or -1 for "by the value fields", count - 1). Caesar II
+         * cycles its colours this way, past the Palette Manager: without it they stayed magenta */
+        extern void QDSetClut(int i, int now, UWORD *rgb);
+        ULONG rec = RL(pb + 28), tab = RL(rec);
+        WORD start = SW(rec + 4), cnt = SW(rec + 6), i;
+        for (i = 0; tab && i <= cnt && i < 256; i++) {
+            ULONG e = tab + i * 8;
+            UWORD c[3] = { RW(e + 2), RW(e + 4), RW(e + 6) };
+            QDSetClut(start >= 0 ? start + i : RW(e), 1, c);
+        }
+        Done(r, noErr);
+        return;
+    }
+    if (SW(pb + PB_REF) == -1 && SW(pb + 26) == 4) {     /* cscSetGamma: taken, the picture stays as it is */
+        static int said;
+        if (!said++) Log("video driver SetGamma: not applied\n");
+        Done(r, noErr);
+        return;
+    }
     if (n++ < 8) Log("PBControl refnum %d csCode %d: no driver\n", SW(pb + PB_REF), SW(pb + 26));
     Done(r, controlErr);
 }
@@ -1123,6 +1171,20 @@ static void T_Status(Regs *r, UWORD t)
 {
     ULONG pb = r->a[0];
     static int n;
+    if (SW(pb + PB_REF) == -1 && SW(pb + 26) == 8 && RL(pb + 28)) {
+        /* the screen's video driver, cscGetGamma: csParam points to a VDGammaRecord that gets the
+         * address of the gamma table in use - a straight one here (one channel, 256 bytes). Dark
+         * Forces reads the table without looking at the error and went off through a wild pointer */
+        static ULONG gam;
+        if (!gam && (gam = MMNewPtr(12 + 256, 1))) {
+            int i;
+            WW(gam + 6, 1); WW(gam + 8, 256); WW(gam + 10, 8);   /* gChanCnt, gDataCnt, gDataWidth */
+            for (i = 0; i < 256; i++) WB(gam + 12 + i, i);
+        }
+        WL(RL(pb + 28), gam);
+        Done(r, gam ? noErr : statusErr);
+        return;
+    }
     if (n++ < 8) Log("PBStatus refnum %d csCode %d: no driver\n", SW(pb + PB_REF), SW(pb + 26));
     Done(r, statusErr);
 }
@@ -1192,6 +1254,9 @@ static void T_HFSDispatch(Regs *r, UWORD t)
         int rsrconly = 0;
         if (SW(pb + 28) < 0) {                          /* the directory itself */
             LONG id = DirFor(SW(pb + PB_VREF), RL(pb + PB_DIRID)), par = 1;
+            /* directory 1 is "above the root": nothing is there. Prince of Persia 2 builds its full path by
+             * asking for each parent until the call fails; answered, it asked for directory 1 forever */
+            if (id == 1) { Done(r, dirNFErr); break; }
             /* ioDrParID: the folder it is in (1 above the root). Always 1 left Civilization II's
              * full-path builder climbing from its Support folder forever (it stops at the root) */
             if (id > ROOTID && id < NumDirs && DirPath[id][0] && !(DirPath[id][0] == CDMARK && !DirPath[id][1])) {
@@ -1227,6 +1292,7 @@ static void T_HFSDispatch(Regs *r, UWORD t)
                 }
                 if (!md) md = 0xB0000000;
                 WL(pb + 72, md); WL(pb + 76, md);
+                WW(pb + 52, DirCount(dp));              /* ioDrNmFls */
             }
             Done(r, noErr);
             break;
@@ -1253,6 +1319,9 @@ static void T_HFSDispatch(Regs *r, UWORD t)
                 WB(pb + 30, 0x10);
                 WL(pb + PB_DIRID, DirID(rel));
                 WL(pb + 100, par);
+                /* ioDrNmFls, when the folder was asked for by name: Dark Forces lists a folder from 1
+                 * to that count (and went on to 2086, whatever was left in the block) */
+                if (SW(pb + 28) == 0) WW(pb + 52, DirCount(path));
             } else {
                 WB(pb + 30, 0);
                 FillFInfo(pb + 32, path, leaf);
@@ -1351,6 +1420,9 @@ static WORD MakeSpec(WORD vref, LONG dirID, ULONG name, ULONG spec)
     }
     WW(spec, vref == CDVREF ? CDVREF : VREF);
     WL(spec + 2, d);
+    /* "Disk:Folder:" names the folder: the spec is its parent and "Folder" (Dark Forces gives its data
+     * folders that way and then lists them; with an empty name it listed the folder above) */
+    if (k > 2 && n[k] == ':' && memchr(n + 1, ':', k - 1)) k--;
     for (s = k; s > 0 && n[s] != ':'; s--) ;
     WB(spec + 6, k - s);
     memcpy((void *)(spec + 7), n + s + 1, k - s);
@@ -1611,6 +1683,7 @@ static ULONG T_AliasDispatch(Regs *r, ULONG sp)
         }
         e = MakeSpec(0, 0, p + 10, target);
         Log("ResolveAlias \"%.*s\" -> %s\n", RB(p + 10), (char *)p + 11, e ? "not found" : "found");
+        if (e) { int v = 0, k = RB(p + 10); while (v < k && RB(p + 11 + v) != ':') v++; NoteMiss((char *)p + 11, v < k ? v : k, v < k); }
         WW(sp + 16, e);
         return sp + 16;
     }
@@ -1675,6 +1748,19 @@ void FileInstallTraps(void)
         ULONG ut = MMNewPtr(64 * 4, 1);
         if (ut) { WL(0x11C, ut); WW(0x1D2, 64); }
     }
+    {   /* the drive queue (DrvQHdr $308: qFlags, qHead, qTail) always holds the main volume's drive: a
+         * DrvQEl with 4 flag bytes before it (a fixed disk in place). Prince of Persia 2 takes the drive
+         * number of the volume its data files are on (PBHGetVInfo) and looks it up here to see whether
+         * it is a CD; not finding it was "Error = 10351 in OpenMohawkRsrcVerify()" */
+        ULONG dq = MMNewPtr(4 + 16, 1);
+        if (dq) {
+            ULONG el = dq + 4;
+            WL(dq, 0x00080000);
+            WL(el, 0); WW(el + 4, 1); WW(el + 6, HDDRIVE); WW(el + 8, HDDRVREF); WW(el + 10, 0);
+            WW(el + 12, 0xFFFF); WW(el + 14, 0x000F);
+            WW(0x308, 0); WL(0x30A, el); WL(0x30E, el);
+        }
+    }
     if (CDDir[0]) {
         /* a unit table (UTableBase $11C, UnitNtryCnt $1D2) whose entry for the CD volume's driver
          * refnum holds a DCE pointing at a driver header named ".AppleCD". Warcraft II 1.23 finds
@@ -1700,7 +1786,8 @@ void FileInstallTraps(void)
                 WL(dq, 0x00080000);                     /* flags: a non-ejectable disk in place */
                 WL(el, 0); WW(el + 4, 1); WW(el + 6, CDDRIVE); WW(el + 8, CDDRVREF); WW(el + 10, 0);
                 WW(el + 12, 0xFFFF); WW(el + 14, 0x000F);   /* size in blocks (low, high word): ~1 GB */
-                WW(0x308, 0); WL(0x30A, el); WL(0x30E, el);
+                if (RL(0x30E)) WL(RL(0x30E), el); else WL(0x30A, el);   /* after the main volume's drive */
+                WL(0x30E, el);
             }
         }
         {   /* the volume queue (VCBQHdr $356: qFlags, qHead, qTail) with a VCB for the CD: qLink,

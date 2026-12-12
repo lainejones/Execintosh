@@ -1346,7 +1346,7 @@ static void HLine(int x0, int x1, int y, int c)
     if (x0 < TextClipL) x0 = TextClipL;
     if (x1 > TextClipR) x1 = TextClipR;
     if (x1 > x0) ScreenDirty(x0, y, x1, y + 1);
-    for (; x0 < x1; x0++) Screen[y * SCRW + x0] = c;
+    if (x1 > x0) memset(Screen + y * SCRW + x0, c, x1 - x0);   /* (one call: byte writes to a card's memory are slow) */
 }
 static void Box(int l, int t, int rr, int b, int c) { for (; t < b; t++) HLine(l, rr, t, c); }
 /* the TextRaw functions take Mac Roman (text.c converts it for an Amiga font): a bounded copy */

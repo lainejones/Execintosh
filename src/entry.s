@@ -183,6 +183,17 @@ _SetCCR:	ds.w	1
 _CCRValue:	ds.w	1
 		section	code,code
 
+; for Supervisor(): the vector base register read into d0, and set from _NewVBR (68010 and up)
+		xdef	_GetVBRSup
+		xdef	_SetVBRSup
+		xdef	_NewVBR
+_GetVBRSup:	movec	vbr,d0
+		rte
+_SetVBRSup:	move.l	_NewVBR,d0
+		movec	d0,vbr
+		rte
+_NewVBR:	ds.l	1
+
 ; LONG RunMac(entry, a5, sp): run Mac code until MacExitAsm()
 _RunMac:	movem.l	d2-d7/a2-a6,-(sp)
 		move.l	sp,_SavedSP

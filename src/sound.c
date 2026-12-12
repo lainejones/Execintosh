@@ -33,13 +33,17 @@ typedef struct {
     ULONG amp;                      /* 0..255 */
     ULONG volL, volR;               /* 0..0x100 each */
     ULONG startTick;
-    /* SndPlayDoubleBuffer: buffer k plays from AHI sound slot Idx + k * MAXCH; the other buffer is queued
-     * behind it in AHI (AHISF_NONE), so there is no gap between buffers */
+    /* SndPlayDoubleBuffer: the program's buffers are copied into a ring that AHI loops (sound slot
+     * Idx + MAXCH), a little ahead of where it plays */
     ULONG dbh;                      /* SndDoubleBufferHeader, 0 = not double buffering */
     int dbCur, dbQ, dbNext;         /* buffer playing, buffer queued behind it (-1 = none), next to start */
-    UBYTE *dbBuf[2];
-    ULONG dbCap[2], dbFrames[2];
+    ULONG dbFrames[2];
     unsigned long long dbEnd;       /* E clock: the playing buffer's end */
+    UBYTE *dbRing;                  /* the looping AHI sound the buffers are copied into */
+    ULONG dbWp, dbFsz, dbHz;        /* write position (frames), bytes a frame, rate */
+    unsigned long long dbT0;        /* E clock when the ring started playing */
+    unsigned long long dbPre;       /* buffers are taken this much early (E clock): the reserve in the ring */
+    unsigned long long dbLastW;     /* E clock of the last write to the ring */
     /* SndStartFilePlay */
     ULONG fileDone;                 /* completion routine, called when the file has played out */
     int paused;                     /* SndPauseFilePlay: AHI frequency 0, remainE left to play */
@@ -271,42 +275,89 @@ static void PlayBuf(Chan *c, ULONG len, int nch, int bits, ULONG hz)
 extern unsigned long long ProfNow(void);
 extern ULONG EClockFreq(void);
 
+/* The buffers go to AHI through a ring: one looping dynamic sample per channel (sound slot Idx + MAXCH),
+ * written a little ahead of where AHI plays, as SoundHWTick does. Until 0.10.3 each buffer was an AHI
+ * sound of its own, started with AHI_SetSound and the next one queued behind it without AHISF_IMM: no
+ * sound at all came out of a real AHI that way (Dark Forces and Day of the Tentacle on a 68060 with the
+ * Paula driver, 2026-12-12). */
+#define DBRING 32768                    /* frames in the ring: 1.5 s at 22 kHz */
+#define DBGUARD 8192                    /* frames of silence kept after the write position */
+
 static void DbStop(Chan *c)
 {
-    int k;
-    if (AhiOK) {
-        AHI_SetSound(Idx(c), AHI_NOSOUND, 0, 0, Actrl, AHISF_IMM);
-        for (k = 0; k < 2; k++) if (c->dbBuf[k]) AHI_UnloadSound(Idx(c) + k * MAXCH, Actrl);
+    if (c->dbRing) {
+        if (AhiOK) {
+            AHI_SetSound(Idx(c), AHI_NOSOUND, 0, 0, Actrl, AHISF_IMM);
+            AHI_UnloadSound(Idx(c) + MAXCH, Actrl);
+        }
+        FreeVec(c->dbRing);
+        c->dbRing = 0;
     }
-    for (k = 0; k < 2; k++) { if (c->dbBuf[k]) FreeVec(c->dbBuf[k]); c->dbBuf[k] = 0; c->dbCap[k] = 0; }
     c->dbh = 0;
     c->dbCur = c->dbQ = -1;
 }
 
-/* buffer k into its AHI slot; 0 if it cannot be played */
+/* the ring for this header's format, playing; 0 if AHI will not have it */
+static int DbRingOpen(Chan *c, int nch, int bits, ULONG hz)
+{
+    struct AHISampleInfo si;
+    c->dbFsz = nch * (bits / 8);
+    c->dbHz = hz;
+    if (!(c->dbRing = AllocVec(DBRING * c->dbFsz, MEMF_PUBLIC | MEMF_CLEAR))) return 0;
+    si.ahisi_Type = SampleType(nch, bits);
+    si.ahisi_Address = c->dbRing;
+    si.ahisi_Length = DBRING;
+    if (AHI_LoadSound(Idx(c) + MAXCH, AHIST_DYNAMICSAMPLE, &si, Actrl)) {
+        Log("sound: AHI_LoadSound (double buffer ring) failed\n");
+        FreeVec(c->dbRing); c->dbRing = 0;
+        return 0;
+    }
+    c->playing = 1;
+    AHI_SetFreq(Idx(c), hz, Actrl, AHISF_IMM);
+    SetVol(c);
+    AHI_SetSound(Idx(c), Idx(c) + MAXCH, 0, 0, Actrl, AHISF_IMM);      /* loops */
+    c->dbT0 = ProfNow();
+    c->dbWp = hz / 12;
+    c->dbPre = 0; c->dbLastW = 0;
+    return 1;
+}
+
+/* buffer k is taken: its samples go into the ring behind the last ones; 0 if it is empty */
 static int DbLoad(Chan *c, int k)
 {
     ULONG h = c->dbh, b = RL(h + 12 + 4 * k);
-    int nch = SW(h), bits = SW(h + 2);
-    ULONG frames = RL(b), bytes = frames * nch * (bits / 8);
+    int bits = SW(h + 2);
+    ULONG frames = RL(b), src = b + 16, left, pp, ahead, w, n;
+    unsigned long long now;
+    static ULONG ef;
     if (!frames) return 0;
-    if (bytes > c->dbCap[k]) {
-        struct AHISampleInfo si;
-        if (c->dbBuf[k]) { AHI_UnloadSound(Idx(c) + k * MAXCH, Actrl); FreeVec(c->dbBuf[k]); }
-        c->dbBuf[k] = AllocVec(bytes, MEMF_PUBLIC);
-        c->dbCap[k] = c->dbBuf[k] ? bytes : 0;
-        if (!c->dbBuf[k]) return 0;
-        si.ahisi_Type = SampleType(nch, bits);
-        si.ahisi_Address = c->dbBuf[k];
-        si.ahisi_Length = frames;
-        if (AHI_LoadSound(Idx(c) + k * MAXCH, AHIST_SAMPLE, &si, Actrl)) {
-            Log("sound: AHI_LoadSound (double buffer) failed\n");
-            FreeVec(c->dbBuf[k]); c->dbBuf[k] = 0; c->dbCap[k] = 0;
-            return 0;
+    c->dbFrames[k] = frames;
+    if (!AhiOK || !c->dbRing) return 1;                     /* silent: only its length counts */
+    if (!ef) ef = EClockFreq();
+    if (frames > DBRING / 2) frames = DBRING / 2;
+    now = ProfNow();
+    pp = (ULONG)(((now - c->dbT0) * c->dbHz / ef) % DBRING);
+    ahead = (c->dbWp + DBRING - pp) % DBRING;
+    if (ahead < c->dbHz / 50 || ahead > DBRING / 2) {       /* fell behind, or a pause */
+        c->dbWp = (pp + c->dbHz / 12) % DBRING;
+        /* behind in a running stream (the program was busy, nobody polled): keep a bigger reserve from
+         * now on, up to 0.3 s. SimCity 2000's music stuttered while its city view was drawing */
+        if (c->dbLastW && now - c->dbLastW < ef / 2 && c->dbPre < (unsigned long long)ef * 3 / 10) {
+            c->dbPre += ef / 20;
+            Log("sound: the stream ran dry, reserve now %lu ms\n", (ULONG)(c->dbPre * 1000 / ef));
         }
     }
-    ConvertSamples(c->dbBuf[k], b + 16, bytes, bits);
-    c->dbFrames[k] = frames;
+    c->dbLastW = now;
+    w = c->dbWp;
+    for (left = frames; left; left -= n, w = (w + n) % DBRING, src += n * c->dbFsz) {
+        n = DBRING - w < left ? DBRING - w : left;
+        ConvertSamples(c->dbRing + w * c->dbFsz, src, n * c->dbFsz, bits);
+    }
+    c->dbWp = w;
+    for (left = DBGUARD; left; left -= n, w = (w + n) % DBRING) {      /* silence behind it, in case nothing follows */
+        n = DBRING - w < left ? DBRING - w : left;
+        memset(c->dbRing + w * c->dbFsz, 0, n * c->dbFsz);
+    }
     return 1;
 }
 
@@ -322,36 +373,27 @@ static void DbPoll(Chan *c)
             int k = c->dbNext;
             ULONG b = RL(h + 12 + 4 * k);
             if (!(RL(b + 4) & dbBufferReady) || !DbLoad(c, k)) return;
-            AHI_SetFreq(Idx(c), hz, Actrl, AHISF_IMM);
             c->playing = 1;
-            SetVol(c);
-            AHI_SetSound(Idx(c), Idx(c) + k * MAXCH, 0, c->dbFrames[k], Actrl, AHISF_IMM);
-            AHI_SetSound(Idx(c), AHI_NOSOUND, 0, 0, Actrl, AHISF_NONE);
             c->dbCur = k; c->dbQ = -1;
             c->dbEnd = ProfNow() + (unsigned long long)c->dbFrames[k] * ef / hz;
             c->startTick = RL(LM_Ticks);
         }
-        if (c->dbQ < 0 && !(RL(RL(h + 12 + 4 * c->dbCur) + 4) & dbLastBuffer)) {   /* queue the other one behind it */
+        if (c->dbQ < 0 && !(RL(RL(h + 12 + 4 * c->dbCur) + 4) & dbLastBuffer)) {   /* the other one goes in behind it */
             int k = 1 - c->dbCur;
             ULONG b = RL(h + 12 + 4 * k);
-            if ((RL(b + 4) & dbBufferReady) && DbLoad(c, k)) {
-                AHI_SetSound(Idx(c), Idx(c) + k * MAXCH, 0, c->dbFrames[k], Actrl, AHISF_NONE);
-                c->dbQ = k;
-            }
+            if ((RL(b + 4) & dbBufferReady) && DbLoad(c, k)) c->dbQ = k;
         }
-        if (ProfNow() < c->dbEnd) return;
-        {   /* the playing buffer has ended */
+        if (ProfNow() + c->dbPre < c->dbEnd) return;
+        {   /* the playing buffer has ended (taken early by the reserve) */
             int f = c->dbCur;
             ULONG b = RL(h + 12 + 4 * f), fl = RL(b + 4);
             if (fl & dbLastBuffer) { DbStop(c); c->playing = 0; return; }
             WL(b + 4, fl & ~dbBufferReady);
-            if (c->dbQ >= 0) {                          /* AHI is already playing the queued one */
+            if (c->dbQ >= 0) {                          /* the other one follows without a gap */
                 c->dbCur = c->dbQ; c->dbQ = -1;
                 c->dbEnd += (unsigned long long)c->dbFrames[c->dbCur] * ef / hz;
-                AHI_SetSound(Idx(c), AHI_NOSOUND, 0, 0, Actrl, AHISF_NONE);    /* not looped if nothing follows in time */
             } else {                                    /* ran dry */
                 c->dbCur = -1; c->dbNext = 1 - f;
-                AHI_SetSound(Idx(c), AHI_NOSOUND, 0, 0, Actrl, AHISF_IMM);
             }
             if (RL(h + 20)) {                           /* doubleBack(chan, buffer): fills it again */
                 ULONG args[2];
@@ -372,7 +414,9 @@ static void DbStart(Chan *c, ULONG h)
     if (!said++) Log("SndPlayDoubleBuffer: %d channel(s), %d bits, rate $%08lX, compression %d, doubleBack $%08lX\n",
                      nch, bits, RL(h + 8), SW(h + 4), RL(h + 20));
     StopSound(c);
-    if (!AhiOK || (nch != 1 && nch != 2) || (bits != 8 && bits != 16) || SW(h + 4)) return;
+    /* without AHI the buffers still "play" in silence, in real time, and doubleBack is called: Prince of
+     * Persia 2's music synth drives the timing of its title sequence, which waited forever for it */
+    if ((nch != 1 && nch != 2) || (bits != 8 && bits != 16) || SW(h + 4)) return;
     {   /* ENV:ExecintoshNoDB set: double buffers are not played (test switch) */
         static int off = -1;
         if (off < 0) { char v[4]; off = GetVar((STRPTR)"ExecintoshNoDB", (STRPTR)v, sizeof v, 0) >= 0; if (off) Log("sound: double buffers off (ENV:ExecintoshNoDB)\n"); }
@@ -381,6 +425,7 @@ static void DbStart(Chan *c, ULONG h)
     c->dbh = h;
     c->dbCur = c->dbQ = -1;
     c->dbNext = 0;
+    if (AhiOK) { ULONG hz = RL(h + 8) >> 16; DbRingOpen(c, nch, bits, hz < 1000 ? 22254 : hz); }
     DbPoll(c);
 }
 

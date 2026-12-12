@@ -22,7 +22,7 @@ static ULONG VerifyAt, MenuPollAt;
 static int HaveMenus;
 static UWORD Mods;              /* Mac modifiers, without the button bit */
 static int ButtonDown;
-static struct { UWORD what; ULONG msg, when, where; UWORD mods; } Q[32];
+static struct { UWORD what; ULONG msg, when, where; UWORD mods; ULONG el; } Q[32];   /* el: the queue element PPostEvent gave the program */
 static int QHead, QTail;
 static int LastKey = -1;
 
@@ -62,14 +62,17 @@ ULONG MacKeyChar(UWORD code)
     return 0;
 }
 
+int InputSeen;          /* a mouse click or a key has reached the program (main.c: did it quit by itself?) */
 static void Push(UWORD what, ULONG msg)
 {
     int n = (QTail + 1) & 31;
+    if (what == 1 || what == 3) InputSeen = 1;
     if (!(RW(LM_SysEvtMask) & (1 << what))) return;   /* as PostEvent: only the kinds SysEvtMask allows (keyUp is off unless the program turns it on) */
     if (n == QHead) return;                     /* full: drop */
     Q[QTail].what = what; Q[QTail].msg = msg; Q[QTail].when = RL(LM_Ticks);
     Q[QTail].where = RL(LM_Mouse);
     Q[QTail].mods = Mods | (ButtonDown ? 0 : 0x80);
+    Q[QTail].el = 0;
     QTail = n;
 }
 
@@ -78,6 +81,28 @@ int InputPost(UWORD what, ULONG msg)
 {
     if (what > 15 || !(RW(LM_SysEvtMask) & (1 << what))) return 1;
     Push(what, msg);
+    return 0;
+}
+
+/* PPostEvent: as PostEvent, and the address of the event's queue element (an EvQEl) comes back, for the
+ * program to change the event before it is read. Prince of Persia 2 posts an event and then writes all its
+ * fields there; with nothing returned it wrote them over the exception vectors at address 7 */
+int InputPPost(UWORD what, ULONG msg, ULONG *el)
+{
+    extern MacPtr MMNewPtr(ULONG size, int clear);
+    static ULONG mem;
+    static int next;
+    int slot = QTail;
+    *el = 0;
+    if (what > 15 || !(RW(LM_SysEvtMask) & (1 << what))) return 1;
+    Push(what, msg);
+    if (slot == QTail) return 1;                /* queue full */
+    if (!mem && !(mem = MMNewPtr(32 * 22, 1))) return 0;
+    *el = mem + 22 * (next++ & 31);
+    WL(*el, 0); WW(*el + 4, 5);                 /* qLink, qType evType */
+    WW(*el + 6, Q[slot].what); WL(*el + 8, Q[slot].msg); WL(*el + 12, Q[slot].when);
+    WL(*el + 16, Q[slot].where); WW(*el + 20, Q[slot].mods);
+    Q[slot].el = *el;
     return 0;
 }
 
@@ -400,6 +425,11 @@ int InputEvent(ULONG e, UWORD mask, int peek)
     int i;
     InputPoll();
     for (i = QHead; i != QTail; i = (i + 1) & 31) {
+        if (Q[i].el) {                          /* posted with PPostEvent: as the program left the element */
+            ULONG q = Q[i].el;
+            Q[i].what = RW(q + 6) & 15; Q[i].msg = RL(q + 8); Q[i].when = RL(q + 12);
+            Q[i].where = RL(q + 16); Q[i].mods = RW(q + 20);
+        }
         if (!(mask & (1 << Q[i].what))) continue;
         WW(e, Q[i].what); WL(e + 2, Q[i].msg); WL(e + 6, Q[i].when);
         WL(e + 10, Q[i].where); WW(e + 14, Q[i].mods);

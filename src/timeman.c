@@ -56,7 +56,12 @@ static void T_RmvTime(Regs *r, UWORD trap)
     int i = Find(t);
     if (i >= 0) {
         if (TM[i].active) {
-            unsigned long long n = Now();
+            /* inside a Time Manager task the clock stands at the moment that task was due (as PrimeTime
+             * counts there). Prince of Persia 2's sound scheduler times its own callback with a second
+             * task (PrimeTime, call, RmvTime) and adds the microseconds it measured to the next delay as
+             * milliseconds: a callback of 9 ms put the next music event 9 seconds away, and the title
+             * sequence waited for its music cue forever. On a Mac that callback takes next to nothing. */
+            unsigned long long n = InTask && CurDue ? CurDue : Now();
             LONG left = TM[i].due > n ? (LONG)((TM[i].due - n) * 1000000ULL / EFreq) : 0;
             WL(t + 10, (ULONG)-left);                   /* remaining time, in microseconds (negative) */
         } else WL(t + 10, 0);
@@ -72,7 +77,7 @@ static void T_PrimeTime(Regs *r, UWORD trap)
     unsigned long long d = c >= 0 ? (unsigned long long)c * EFreq / 1000 : (unsigned long long)(-c) * EFreq / 1000000;
     int i = Find(t);
     if (i < 0) { r->d[0] = 0; return; }
-    TM[i].due = (InTask && CurDue && TM[i].task == t ? CurDue : Now()) + d;
+    TM[i].due = (InTask && CurDue ? CurDue : Now()) + d;
     TM[i].active = 1;
     WW(t + 4, RW(t + 4) | 0x8000);
     r->d[0] = 0;

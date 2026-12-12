@@ -549,10 +549,13 @@ static void HWPriv(Regs *r, UWORD trap)
 }
 
 /* SwapMMUMode: d0.b = the mode wanted, returns the previous one. Always 32-bit here (SimCity 2000's
- * music VBL task switches to 32-bit and back around its work) */
+ * music VBL task switches to 32-bit and back around its work). The whole of d0, as the ROM gives it:
+ * Prince of Persia 2's picture decoder loads a width into d0.w right after this call and counts it
+ * down as a long; with the old upper half left in d0 one row ran on for megabytes, over the stack
+ * and the jump table */
 static void SwapMMUMode(Regs *r, UWORD trap)
 {
-    r->d[0] = (r->d[0] & ~0xFFUL) | 1;
+    r->d[0] = 1;
 }
 
 /* ---- Segment Loader ---- */
@@ -598,9 +601,24 @@ static ULONG T_UnloadSeg(Regs *r, ULONG sp)
  * running, so it fails with memFullErr and the caller carries on without it. Microsoft Excel 5.0
  * starts "Microsoft OLE Extension" this way when the file is in its folder; with the trap missing the
  * call went through the program's own segment-loader patch into nowhere and the Amiga reset */
+char LaunchWanted[64];      /* the program the last LaunchApplication asked for (main.c names it if the caller then quits) */
 static ULONG T_LaunchApplication(Regs *r, ULONG sp)
 {
-    Log("LaunchApplication: not possible here, memFullErr\n");
+    ULONG pb = r->a[0], nm = 0;
+    if (pb && !(pb & 1) && TypeOfMem((APTR)pb)) {
+        if (RW(pb + 6) == 0x4C43) { ULONG fs = RL(pb + 16); if (fs && !(fs & 1) && TypeOfMem((APTR)fs)) nm = fs + 6; }   /* extended block: an FSSpec */
+        else nm = RL(pb);                                                                           /* the old one: a name */
+    }
+    LaunchWanted[0] = 0;
+    if (nm && TypeOfMem((APTR)nm) && TypeOfMem((APTR)(nm + 63))) {      /* (only a name that lies in real memory) */
+        int n = RB(nm), i, c = 0;
+        const UBYTE *s = (const UBYTE *)nm;
+        if (n > 62) n = 62;
+        for (i = n; i > 0 && s[i] != ':'; i--) ;                 /* the last part of a path */
+        for (i++; i <= n; i++) LaunchWanted[c++] = s[i] >= 32 && s[i] < 127 ? s[i] : '?';
+        LaunchWanted[c] = 0;
+    }
+    Log("LaunchApplication \"%s\": not possible here, memFullErr\n", LaunchWanted);
     r->d[0] = (ULONG)(LONG)-108;
     return sp;
 }

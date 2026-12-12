@@ -30,7 +30,7 @@
 #include "mac.h"
 
 extern struct ExecBase *SysBase;
-static const char Version[] __attribute__((used)) = "$VER: Execintosh 0.10.3 (10.12.2026)";
+static const char Version[] __attribute__((used)) = "$VER: Execintosh 0.11 (12.12.2026)";
 
 ULONG MacA5, MacStackLo, MacStackHi;
 ULONG PollLo, PollHi;           /* the running stack, for the VBlank poll (entry.s, thread.c) */
@@ -53,6 +53,46 @@ void Say(const char *text)
 APTR OldTrapCode;
 
 static UBYTE *SavedLow;
+
+/* The exception vectors move out of the Mac program's way. A Mac program runs in supervisor mode on a
+ * Mac and a write through a NULL pointer into the vectors goes unnoticed there; here it broke the
+ * Amiga at the next exception. Prince of Persia 2 writes a long at address $20 (the privilege
+ * violation vector, which exec uses for every Supervisor() call) when its intro ends. With the vector
+ * base register pointing at a copy of the table, what is written at 0..$3FF is harmless. Only where
+ * the table is still at address 0 (nothing else has moved it); it goes back at exit. */
+extern ULONG GetVBRSup(void), SetVBRSup(void);
+extern ULONG NewVBR;
+static APTR OurVectors;
+static void VectorsAway(void)
+{
+    if (!(SysBase->AttnFlags & AFF_68010)) return;
+    if (!(OurVectors = AllocMem(1024, MEMF_PUBLIC))) return;
+    Disable();
+    if (Supervisor((APTR)GetVBRSup) == 0) {
+        CopyMem((APTR)0, OurVectors, 1024);
+        NewVBR = (ULONG)OurVectors;
+        Supervisor((APTR)SetVBRSup);
+        Enable();
+    } else {
+        Enable();
+        FreeMem(OurVectors, 1024); OurVectors = NULL;
+    }
+}
+/* back to address 0, with the vectors as they are now (called with the old contents of 0..$FF not yet
+ * restored: the table's own copy is the good one) */
+static void VectorsBack(void)
+{
+    if (!OurVectors) return;
+    Disable();
+    if (Supervisor((APTR)GetVBRSup) == (ULONG)OurVectors) {
+        CopyMem((UBYTE *)OurVectors + 8, (APTR)8, 0x100 - 8);
+        NewVBR = 0;
+        Supervisor((APTR)SetVBRSup);
+        Enable();
+        FreeMem(OurVectors, 1024);
+    } else Enable();                        /* someone else has taken the register since: the table stays */
+    OurVectors = NULL;
+}
 static APTR A5Block, StackBlock;
 static ULONG A5Size, StackSize = 256 * 1024;
 static struct Task *Me;
@@ -64,6 +104,8 @@ static struct EClockVal Start;
 static ULONG EFreq;
 
 static ULONG ExitTicks, ShotEvery, TraceAt;
+static int TimedOut;        /* ended by TIME=, not by the program */
+static char QuitNote[420];  /* what to tell the user after the screen is closed (the program quit at once) */
 int ProfOn;
 unsigned long long Prof[10];         /* see PR_ in mac.h */
 unsigned long long ProfNow(void);
@@ -139,6 +181,7 @@ void TimeCheck(void)
     }
     if (TraceAt && t >= TraceAt) { TraceAt = 0; TraceStart(); }
     if (ExitTicks && t >= ExitTicks) {
+        TimedOut = 1;
         Log("TIME is up (%ld s; Mac TickCount %ld s)\n", ExitTicks / 60, (long)(RL(LM_Ticks) / 60));
         { extern void DumpMenus(void); DumpMenus(); }
         MacExit(0);
@@ -146,6 +189,35 @@ void TimeCheck(void)
 }
 
 /* Ticks: 60 per second since start */
+/* The program ended by itself within 20 seconds, before a key or a mouse click reached it: from
+ * Workbench that is a screen that flashes and nothing else, and nobody knows why (a missing file or
+ * CD, a loader that wants to start the real program, something Execintosh lacks). Say so. */
+unsigned long long RunT0;
+unsigned long long ProfNow(void);
+ULONG EClockFreq(void);
+static void QuitCheck(void)
+{
+    extern int InputSeen, LastMissVol; extern char LaunchWanted[], LastMiss[];
+    ULONG secs = (ULONG)((ProfNow() - RunT0) / EClockFreq());
+    if (TimedOut || InputSeen || secs >= 20) return;
+    Log("the program ended by itself after %lu s without any input\n", secs);
+    if (LaunchWanted[0])
+        sprintf(QuitNote, "The Mac program ended by itself within %lu seconds.\n\n"
+                          "It tried to start another program, \"%s\",\nwhich Execintosh cannot do. "
+                          "If that program is in the\ndrawer, start it instead (APP=name or its own icon).", secs + 1, LaunchWanted);
+    else if (LastMiss[0] && LastMissVol)
+        sprintf(QuitNote, "The Mac program ended by itself within %lu seconds.\n\n"
+                          "It looked for a disk named \"%s\" and did not find it.\nIf that is its CD, give it to Execintosh: add the game\n"
+                          "again with its CD, or use CD= (see the README).", secs + 1, LastMiss);
+    else if (LastMiss[0])
+        sprintf(QuitNote, "The Mac program ended by itself within %lu seconds.\n\n"
+                          "The last file it looked for and did not find was\n\"%s\".\n"
+                          "If that file belongs to the program, copy it into the\ndrawer; LOG=RAM:Execintosh.log shows more.", secs + 1, LastMiss);
+    else
+        sprintf(QuitNote, "The Mac program ended by itself within %lu seconds,\nbefore any key or mouse click.\n\n"
+                          "A file or its CD may be missing, or it needs something\nExecintosh does not have yet. "
+                          "To find out, start it with\nLOG=RAM:Execintosh.log and look at the end of that file.", secs + 1);
+}
 unsigned long long ProfNow(void)
 {
     struct EClockVal v;
@@ -167,12 +239,28 @@ static ULONG T_TickCount(Regs *r, ULONG sp)
     return sp;
 }
 
+/* The FPU's control register belongs to the task and can arrive with any rounding mode: a Shell on a
+ * 68060 machine handed over $10 (toward zero), the math libraries then gave 10^-1 just under 0.1, and
+ * Dark Forces' 3D object reader (SANE decimal conversion) rejected its own files. Mac programs start
+ * with 0: to nearest, extended precision. The old value goes back at exit. */
+static ULONG OldFPCR;
+static int HaveFPCR;
+static ULONG GetFPCR(void) { register ULONG d0 __asm("d0"); __asm volatile(".word 0xF200,0xB000" : "=r"(d0)); return d0; }
+static void SetFPCR(ULONG v) { register ULONG d0 __asm("d0") = v; __asm volatile(".word 0xF200,0x9000" : : "r"(d0)); }
+static void RestoreFPCR(void) { if (HaveFPCR) { SetFPCR(OldFPCR); HaveFPCR = 0; } }
+
 static int CheckMachine(void)
 {
     struct MemHeader *chip;
     if (!(SysBase->AttnFlags & AFF_68020)) {
         Say("Execintosh needs a 68020 or better.");
         return 0;
+    }
+    if (SysBase->AttnFlags & (AFF_68881 | AFF_68882 | AFF_FPU40)) {
+        OldFPCR = GetFPCR();
+        HaveFPCR = 1;
+        atexit(RestoreFPCR);
+        SetFPCR(0);
     }
     Forbid();
     chip = (struct MemHeader *)FindName(&SysBase->MemList, "chip memory");
@@ -544,6 +632,7 @@ int main(void)
     SavedLow = AllocMem(LM_END, MEMF_ANY);
     if (!SavedLow) goto out;
     CopyMem((APTR)0, SavedLow, LM_END);     /* (put back at exit) */
+    VectorsAway();
 
     SetupLowMem();                          /* first: it clears low memory, MemInit sets the zone globals */
     if (!MemInit(heap * 1024)) { Say("Not enough memory for the Mac heap (HEAP= in KB, default 16384)."); goto out_low; }
@@ -603,7 +692,9 @@ int main(void)
     Me->tc_TrapCode = (APTR)TrapCode;
     TrapsOn = 1;
     { extern volatile UWORD MacOn; MacOn = 0xFF00; }   /* (byte test in entry.s: high byte) */
+    { extern unsigned long long RunT0; RunT0 = ProfNow(); }
     rc = RunMac(MacA5 + jtoff + 2, MacA5, MacStackLo + StackSize - 64);
+    QuitCheck();
     { extern volatile UWORD MacOn; MacOn = 0; }
     Me->tc_TrapCode = OldTrapCode;
     TrapsOn = 0;
@@ -618,6 +709,7 @@ out_heap:
     { extern void NetCleanup(void); NetCleanup(); }
     { void TextCleanup(void); TextCleanup(); }   /* before DisplayClose: it closes graphics.library */
     DisplayClose();
+    if (QuitNote[0]) Say(QuitNote);
     FileCleanup();
     QDCleanup();
     ResCleanup();
@@ -627,6 +719,7 @@ out_heap:
     if (StackBlock) FreeMem(StackBlock, StackSize + A5Size);   /* (A5Block is inside it) */
 out_low:
     Disable();
+    VectorsBack();
     CopyMem(SavedLow + 0x100, (APTR)0x100, LM_END - 0x100);
     CopyMem(SavedLow, (APTR)0, 4);          /* address 0 (the NIL handle sink) */
     Enable();

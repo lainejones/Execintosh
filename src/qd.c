@@ -2799,10 +2799,13 @@ int QDPicPlay(UWORD op, const UBYTE *d)
 
 /* ---- GWorlds (QDExtensions, selector in d0: high word = argument bytes) ---- */
 
-static ULONG NewGW(R4 *b, int depth, ULONG ctab)
+static ULONG NewGW(R4 *b, int depth, ULONG ctab, ULONG flags)
 {
     ULONG p = MMNewPtr(108 + 64, 1), pmh, pm, buf, cth;
-    LONG w = b->r - b->l, h = b->b - b->t, rb = (w + 3) & ~3;
+    /* rows as QuickDraw makes them: padded to 16 bytes plus 16 more (512 pixels wide: 528 bytes a row).
+     * Prince of Persia 2 keeps a precomputed dissolve table in its options file, made on a Mac, with the
+     * source offsets for that row length; with rows of exactly 512 its dissolves came out sheared */
+    LONG w = b->r - b->l, h = b->b - b->t, rb = ((w + 15) & ~15) + 16;
     if (!p) return 0;
     /* 1-bit: a real 1-bit pixmap. Photoshop 4's Type Tool draws its text into one at 4x size and
      * reads the bits itself to make the anti-aliased text */
@@ -2826,6 +2829,12 @@ static ULONG NewGW(R4 *b, int depth, ULONG ctab)
         WW(pm + 32, 1); WW(pm + 34, 1); WW(pm + 36, 1);
         cth = MMNewHandle(8 + 2 * 8, 1);            /* white, black */
         if (cth) { ULONG t = RL(cth); WW(t + 6, 1); WW(t + 8, 0); WW(t + 10, 0xFFFF); WW(t + 12, 0xFFFF); WW(t + 14, 0xFFFF); WW(t + 16, 1); }
+    } else if ((flags & 2) && MainCT) {
+        /* noNewDevice: no device of its own, so the screen's colour table itself (the same handle, as
+         * on the Mac). Prince of Persia 2 makes its back buffer this way and animates the screen's
+         * palette: with a table of its own the buffer's pixels were matched to the nearest screen
+         * colours at every copy, and with all of those animated only black and white were left */
+        cth = MainCT;
     } else if (ctab && RL(ctab) && (depth == 0 || depth == 8)) {
         ULONG n = MMGetHandleSize(ctab);
         cth = MMNewHandle(n, 0);
@@ -2844,7 +2853,7 @@ static ULONG T_QDExtensions(Regs *r, ULONG sp)
     case 0x00: {                                    /* NewGWorld */
         R4 b; ULONG save = ThePort(), gw;
         RdRect(RL(sp + 12), &b);
-        gw = NewGW(&b, SW(sp + 16), RL(sp + 8));
+        gw = NewGW(&b, SW(sp + 16), RL(sp + 8), RL(sp));
         SetThePort(save);
         WL(RL(sp + 18), gw);
         WW(sp + 22, gw ? 0 : memFullErr);
@@ -2858,7 +2867,7 @@ static ULONG T_QDExtensions(Regs *r, ULONG sp)
         DbgLog(r, "UpdateGWorld", ct, RL(sp));
         if (gw && ct && RL(ct) && RL(gw + 2) && RL(RL(gw + 2))) {
             ULONG pm = RL(RL(gw + 2)), cth = RL(pm + 42), n = MMGetHandleSize(ct);
-            if (cth && cth != ct && !MMSetHandleSize(cth, n)) memcpy((void *)RL(cth), (void *)RL(ct), n);
+            if (cth && cth != ct && cth != MainCT && !MMSetHandleSize(cth, n)) memcpy((void *)RL(cth), (void *)RL(ct), n);
         }
         WL(sp + 22, 0);
         break;
@@ -2870,7 +2879,7 @@ static ULONG T_QDExtensions(Regs *r, ULONG sp)
         pmh = RL(gw + 2);
         if (pmh && (pm = RL(pmh))) {
             if (RL(pm)) MMDisposePtr(RL(pm));
-            if (RL(pm + 42)) MMDisposeHandle(RL(pm + 42));
+            if (RL(pm + 42) && RL(pm + 42) != MainCT) MMDisposeHandle(RL(pm + 42));   /* (not the screen's: noNewDevice) */
         }
         QDFreePortParts(gw, 1);
         MMDisposePtr(gw);
