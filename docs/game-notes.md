@@ -1,4 +1,6 @@
-# Notes on the games
+# Notes on the programs
+
+## Games
 
 These are the commands that were tested, run in the Execintosh drawer. Use your own image
 names and paths.
@@ -51,3 +53,12 @@ names and paths.
   move and turn, D to fire, Space to use); Maelstrom's are in its "Configure the game controls"
   screen. Maelstrom's status line needs the Mac's Geneva 9 (see [Mac fonts](fonts.md)); without it the labels
   overlap.
+
+## Microsoft Excel 5.0
+
+Excel 5.0 looks for its helper files next to the program: copy the contents of its
+`extensions for system folder` and `VBA Ext 68k` folders into the Excel folder itself. It warns once
+at start-up that object linking and embedding is not available; press Return.
+
+This is how to set it up, not a fault: since 0.10.1 the `Microsoft OLE Extension` file can stay in the
+folder.

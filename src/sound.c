@@ -33,6 +33,7 @@ typedef struct {
     ULONG amp;                      /* 0..255 */
     ULONG volL, volR;               /* 0..0x100 each */
     ULONG startTick;
+    ULONG lingerTick;               /* a sound that has ended by the clock stays loaded in AHI until this tick */
     /* SndPlayDoubleBuffer: the program's buffers are copied into a ring that AHI loops (sound slot
      * Idx + MAXCH), a little ahead of where it plays */
     ULONG dbh;                      /* SndDoubleBufferHeader, 0 = not double buffering */
@@ -57,6 +58,25 @@ static struct AHIRequest *AhiIO;
 static int AhiOK;
 struct Library *AHIBase;
 static struct AHIAudioCtrl *Actrl;
+
+/* AHI scales each channel by 1/channels so a full mix never clips: with MAXCH + 1 channels that is
+ * very quiet. The master volume makes up for it by the most channels this program has had sounding
+ * at once: all of it for one channel (Day of the Tentacle and Dark Forces mix their own single
+ * stream, and Dark Forces' only reaches a tenth of full scale), half for two, and 3.0 from three on
+ * (Warcraft rarely plays more than 3-4 sounds at once). It only ever goes down, so nothing pumps. */
+static int LoudMost, LoudHw;
+static void Loudness(void)
+{
+    int i, n = LoudHw;
+    struct AHIEffMasterVolume mv;
+    for (i = 0; i < MAXCH; i++) if (Ch[i].chan && Ch[i].playing) n++;
+    if (n < 1) n = 1;
+    if (n <= LoudMost || !Actrl) return;
+    LoudMost = n;
+    mv.ahie_Effect = AHIET_MASTERVOLUME;
+    mv.ahiemv_Volume = n >= 3 ? 0x30000 : (ULONG)(MAXCH + 1) * 0x10000 / n;
+    AHI_SetEffect(&mv, Actrl);
+}
 static int NLog;
 
 #define quietCmd 3
@@ -108,13 +128,7 @@ static void SoundOpen(void)
         name[0] = 0;
         AHI_GetAudioAttrs(AHI_INVALID_ID, Actrl, AHIDB_Name, (ULONG)name, AHIDB_BufferLen, sizeof name, TAG_DONE);
         if (AHI_ControlAudio(Actrl, AHIC_Play, TRUE, TAG_DONE)) { AHI_FreeAudio(Actrl); Actrl = 0; Log("sound: AHI cannot play\n"); return; }
-        {   /* AHI scales each channel by 1/channels so a full mix never clips: with 8 channels that is
-             * very quiet, and Warcraft rarely plays more than 3-4 sounds at once. Master volume 3.0. */
-            struct AHIEffMasterVolume mv;
-            mv.ahie_Effect = AHIET_MASTERVOLUME;
-            mv.ahiemv_Volume = 0x30000;
-            AHI_SetEffect(&mv, Actrl);
-        }
+        Loudness();
         Log("sound: AHI \"%s\", %d channels\n", name, MAXCH);
     }
     AhiOK = 1;
@@ -170,6 +184,7 @@ static void StopSound(Chan *c)
     c->fileDone = 0;
     if (c->buf) FreeVec(c->buf);
     c->buf = 0;
+    c->lingerTick = 0;
 }
 
 /* AHI sample type for Mac samples; 8-bit Mac samples are offset binary (converted to signed),
@@ -248,6 +263,7 @@ static void PlayBuf(Chan *c, ULONG len, int nch, int bits, ULONG hz)
         if (AHI_LoadSound(Idx(c), AHIST_SAMPLE, &si, Actrl)) { Log("sound: AHI_LoadSound failed\n"); FreeVec(c->buf); c->buf = 0; return; }
     }
     c->playing = 1;
+    Loudness();
     c->hz = hz;
     AHI_SetFreq(Idx(c), hz, Actrl, AHISF_IMM);
     SetVol(c);
@@ -313,6 +329,7 @@ static int DbRingOpen(Chan *c, int nch, int bits, ULONG hz)
         return 0;
     }
     c->playing = 1;
+    Loudness();
     AHI_SetFreq(Idx(c), hz, Actrl, AHISF_IMM);
     SetVol(c);
     AHI_SetSound(Idx(c), Idx(c) + MAXCH, 0, 0, Actrl, AHISF_IMM);      /* loops */
@@ -374,6 +391,7 @@ static void DbPoll(Chan *c)
             ULONG b = RL(h + 12 + 4 * k);
             if (!(RL(b + 4) & dbBufferReady) || !DbLoad(c, k)) return;
             c->playing = 1;
+            Loudness();
             c->dbCur = k; c->dbQ = -1;
             c->dbEnd = ProfNow() + (unsigned long long)c->dbFrames[k] * ef / hz;
             c->startTick = RL(LM_Ticks);
@@ -463,12 +481,17 @@ void SoundPoll(void)
         int guard = 0;
         if (!c->chan) continue;
         if (c->dbh) { DbPoll(c); continue; }
+        if (c->lingerTick && !c->playing && (LONG)(RL(LM_Ticks) - c->lingerTick) >= 0) StopSound(c);
         if (c->playing && !c->paused && (LONG)(RL(LM_Ticks) - c->endLo) >= 0) {   /* near its end: now look exactly
                                                                      * (SoundPoll runs some 4000 times a second under Settlers II) */
             extern unsigned long long ProfNow(void);
             if (ProfNow() >= c->endE) {
                 ULONG fn = c->fileDone;
-                StopSound(c);
+                /* over by the clock, but AHI starts a sound a mixing buffer late and is still playing
+                 * its end: stopping it here cut that much off, which was all of Caesar II's 43 ms
+                 * click on a real Amiga. It runs into the silence queued behind it; unloaded later. */
+                c->playing = 0; c->paused = 0; c->fileDone = 0;
+                c->lingerTick = RL(LM_Ticks) + 20;
                 if (fn) FileDone(c->chan, fn);
                 if (!c->chan) continue;
             }
@@ -867,6 +890,7 @@ void SoundHWTick(void)
             }
         }
         AHI_SetFreq(MAXCH, HwRate, Actrl, AHISF_IMM);
+        LoudHw = 1; Loudness();
         AHI_SetVol(MAXCH, 0x10000, 0x8000, Actrl, AHISF_IMM);
         AHI_SetSound(MAXCH, 2 * MAXCH, 0, 0, Actrl, AHISF_IMM);   /* loops */
         HwT0 = ProfNow();

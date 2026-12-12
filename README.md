@@ -42,7 +42,7 @@ The full list, and how far each one gets, is [at the end of this page](#programs
 
 ## More
 
-* [Notes on the games](docs/game-notes.md): the install commands that were tested, keys, quirks
+* [Notes on the programs](docs/game-notes.md): the install commands that were tested, keys, set-up steps
 * [Getting a game onto the Amiga, with pictures](docs/getting-games.md)
 * [Adding a game](docs/adding-games.md): every way to bring Mac files over, the Shell installer, MacBrowse
 * [Start options](docs/options.md): `WINDOW`, `VRAM`, `HEAP`, screen mode, two players, tool types
@@ -114,16 +114,12 @@ Saving and loading, game by game: [docs/save-load.md](docs/save-load.md).
 |---|---|
 | Microsoft Word 5.1 | typing, formatting dialogs, tables, Find/Replace, Save/Open, Print Preview |
 | Microsoft Excel 4.0 | worksheets, formulas, menus and dialogs, Save/Open |
-| Microsoft Excel 5.0 (68k) | workbooks with sheet tabs, toolbars, formulas, Format Cells, Save (see the note under the table) |
+| Microsoft Excel 5.0 (68k) | workbooks with sheet tabs, toolbars, formulas, Format Cells, Save ([setup note](docs/game-notes.md#microsoft-excel-50)) |
 | ClarisWorks 2.1 | word processing, spreadsheet, drawing, painting, database |
 | ClarisWorks 5.0 | word processing, spreadsheet, drawing, painting, database, assistants; save, close and reopen |
 | ClarisImpact 2.0 | starts, opens a drawing and draws |
 | Adobe Photoshop 4.0 | painting, selections, layers, filters with plug-ins, Save/Open in its own dialogs |
 | Adobe Photoshop 2.0.1 and 3.0.4 | start, make and paint an image; 2.0.1 saves and reopens |
-
-Microsoft Excel 5.0 looks for its helper files next to the program: copy the contents of its
-`extensions for system folder` and `VBA Ext 68k` folders into the Excel folder itself. It warns once
-at start-up that object linking and embedding is not available; press Return.
 
 ## Licence
 

@@ -304,6 +304,20 @@ static int StubPatch(RRef *r, RFile *f)
  * A2 = the map entry and expects the loaded resource's handle in A0 (StubPatch has put it at entry+8) */
 static void T_ResourceStub(Regs *r, UWORD t) { r->a[0] = r->a[2] ? RL(r->a[2] + 8) : 0; }
 
+/* resource names compare without regard to case, as on the Mac (RelString): Caesar II asks for its
+ * sounds as "fanfare.wav" and the file has "FANFARE.WAV" */
+static int Up(int c) { return c >= 'a' && c <= 'z' ? c - 32 : c; }
+/* noinline, and no byte-sized temporaries: written with two UBYTE variables folded in place and inlined
+ * into Find, gcc 6.5.0b -O2 compared nothing and took the first name of the same length (Caesar II's
+ * click played DEATH.WAV) */
+static int __attribute__((noinline)) NameSame(const UBYTE *a, const UBYTE *b)
+{
+    int i, n = a[0];
+    if (b[0] != n) return 0;
+    for (i = 1; i <= n; i++)
+        if (Up(a[i]) != Up(b[i])) return 0;
+    return 1;
+}
 static RRef *Find(ResType type, WORD id, const UBYTE *name, int one, RFile **ff)
 {
     int i, j;
@@ -312,7 +326,7 @@ static RRef *Find(ResType type, WORD id, const UBYTE *name, int one, RFile **ff)
         for (j = 0; j < f->nrefs; j++) {
             RRef *r = &f->refs[j];
             if (r->type != type) continue;
-            if (name ? (r->name[0] == name[0] && !memcmp(r->name + 1, name + 1, name[0])) : r->id == id) {
+            if (name ? NameSame(r->name, name) : r->id == id) {
                 *ff = f;
                 return r;
             }
@@ -512,7 +526,9 @@ static ULONG T_Get1Resource(Regs *r, ULONG sp)
 }
 static ULONG T_GetNamedResource(Regs *r, ULONG sp)
 {
-    WL(sp + 8, Get(RL(sp + 4), 0, (UBYTE *)RL(sp), 0));
+    MacHandle h = Get(RL(sp + 4), 0, (UBYTE *)RL(sp), 0);
+    if (TraceOn) Log("  GetNamedResource '%s' \"%.*s\" -> %08lX\n", TypeStr(RL(sp + 4)), (int)RB(RL(sp)), (char *)RL(sp) + 1, h);
+    WL(sp + 8, h);
     return sp + 8;
 }
 static ULONG T_Get1NamedResource(Regs *r, ULONG sp)
