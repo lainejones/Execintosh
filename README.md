@@ -15,6 +15,10 @@ The full list, and how far each one gets, is [at the end of this page](#programs
 
 * AmigaOS 3.1 or newer (tested mostly on 3.2) with a 68020 or better. A 68030 or 68060 is
   recommended.
+* The lowest 8 KB of memory kept free from boot: the Mac's global variables live there, as
+  for ShapeShifter. Put `ReserveLow` (it comes with ShapeShifter 3.20), `PrepareEmul`, `RsrvWarm` or
+  `RsrvCold` at the start of `S:Startup-Sequence`; with the MMU libraries, `MuMove4K PREPAREEMUL`
+  does it. Without one of them Execintosh says so and stops.
 * An 8-bit 640x480 screen: RTG or AGA. For RTG we suggest PrismRTG, the RTG system Execintosh is
   tested with on real Amigas; Picasso96 and CyberGraphX work too. On AGA, Execintosh does its own
   chunky-to-planar conversion. Or, with `WINDOW`, a window on the Workbench screen (see [Start options](docs/options.md)).
