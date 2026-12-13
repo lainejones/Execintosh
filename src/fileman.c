@@ -794,6 +794,11 @@ static void T_Write(Regs *r, UWORD t)
     ULONG pb = r->a[0];
     int i = FcbIndex(SW(pb + PB_REF));
     LONG pos, got;
+    if (SW(pb + PB_REF) == -4) {                /* the Sound Driver (.Sound): sound.c plays it */
+        extern int SoundDrvWrite(ULONG pb, int async);
+        r->d[0] = (ULONG)(LONG)SoundDrvWrite(pb, t & 0x0400);
+        return;
+    }
     if (i < 0) { Done(r, rfNumErr); return; }
     pos = NewPos(i, pb);
     Seek(FCB[i].fh, pos, OFFSET_BEGINNING);
@@ -1133,6 +1138,15 @@ static void CatMove(Regs *r)
     Done(r, MoveFile3(from, to));
 }
 static void T_FlushVol(Regs *r, UWORD t) { Done(r, noErr); }
+/* KillIO ($A006): only the Sound Driver has anything in progress to stop */
+static void T_KillIO(Regs *r, UWORD t)
+{
+    ULONG pb = r->a[0];
+    extern void SoundDrvKill(void);
+    if (SW(pb + PB_REF) == -4) SoundDrvKill();
+    WW(pb + PB_RESULT, noErr);
+    r->d[0] = noErr;
+}
 static void T_Control(Regs *r, UWORD t)
 {
     ULONG pb = r->a[0];
@@ -1812,6 +1826,7 @@ void FileInstallTraps(void)
     SetOS(0xA002, T_Read);
     SetOS(0xA003, T_Write);
     SetOS(0xA004, T_Control);
+    SetOS(0xA006, T_KillIO);
     SetOS(0xA005, T_Status);
     SetOS(0xA007, T_GetVInfo);
     SetOS(0xA008, T_Create);

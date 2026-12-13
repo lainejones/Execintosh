@@ -539,6 +539,44 @@ static ULONG T_ShowCursor(Regs *r, ULONG sp)
 }
 static ULONG T_Pop4(Regs *r, ULONG sp) { return sp + 4; }
 
+/* CalcMask(srcPtr, dstPtr: Ptr; srcRow, dstRow, height, words: INTEGER): the mask of a 1-bit picture
+ * as the lasso would take it - everything except the white that touches the edge (Defender of the
+ * Crown makes its sprite masks with it). The white is flooded in from the four edges. */
+static ULONG T_CalcMask(Regs *r, ULONG sp)
+{
+    int words = SW(sp), h = SW(sp + 2), drow = SW(sp + 4), srow = SW(sp + 6);
+    UBYTE *dst = (UBYTE *)RL(sp + 8), *src = (UBYTE *)RL(sp + 12);
+    int w = words * 16, x, y, top = 0;
+    UBYTE *seen;
+    ULONG *st;
+    if (w <= 0 || h <= 0 || !src || !dst) return sp + 16;
+    seen = AllocVec((ULONG)w * h, MEMF_ANY | MEMF_CLEAR);
+    st = AllocVec((ULONG)w * h * 4 + 16, MEMF_ANY);
+    if (seen && st) {
+#define CM_WHITE(X, Y) (!(src[(Y) * srow + ((X) >> 3)] & (0x80 >> ((X) & 7))))
+#define CM_PUSH(X, Y) do { if (!seen[(Y) * w + (X)] && CM_WHITE(X, Y)) { seen[(Y) * w + (X)] = 1; st[top++] = ((ULONG)(Y) << 16) | (X); } } while (0)
+        for (x = 0; x < w; x++) { CM_PUSH(x, 0); CM_PUSH(x, h - 1); }
+        for (y = 0; y < h; y++) { CM_PUSH(0, y); CM_PUSH(w - 1, y); }
+        while (top) {
+            ULONG v = st[--top];
+            x = v & 0xFFFF; y = v >> 16;
+            if (x > 0) CM_PUSH(x - 1, y);
+            if (x < w - 1) CM_PUSH(x + 1, y);
+            if (y > 0) CM_PUSH(x, y - 1);
+            if (y < h - 1) CM_PUSH(x, y + 1);
+        }
+        for (y = 0; y < h; y++) {
+            for (x = 0; x < words * 2; x++) dst[y * drow + x] = 0;
+            for (x = 0; x < w; x++) if (!seen[y * w + x]) dst[y * drow + (x >> 3)] |= 0x80 >> (x & 7);
+        }
+#undef CM_WHITE
+#undef CM_PUSH
+    }
+    if (seen) FreeVec(seen);
+    if (st) FreeVec(st);
+    return sp + 16;
+}
+
 /* Munger(h, offset, ptr1, len1, ptr2, len2): LONG (Photoshop's window titles). Finds ptr1/len1 in h
  * from offset (ptr1 NIL: the target is len1 bytes at offset; len1 < 0: up to the end); ptr2 NIL
  * returns where the target is; otherwise it is replaced by ptr2/len2 and the offset after the
@@ -1288,6 +1326,7 @@ static ULONG T_AAA3(Regs *r, ULONG sp)
 void MiscInstallTraps(void)
 {
     SetTB(0xAAAA, T_Movies);
+    SetTB(0xA838, T_CalcMask);
     SetTB(0xAAA3, T_AAA3);
     SetTB(0xA82A, T_Component);
     SetOS(0xA08B, T_CommToolbox);

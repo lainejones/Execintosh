@@ -1158,11 +1158,40 @@ static ULONG T_SetPortPix(Regs *r, ULONG sp)
     if (p && IsCPort(p) && pm) WL(p + 2, pm);
     return sp + 4;
 }
+static struct { ULONG port, own, off; } PBSave[8];     /* colour ports drawing into a BitMap: their own PixMap handle, and the one for the BitMap */
 static ULONG T_SetPortBits(Regs *r, ULONG sp)
 {
     ULONG p = ThePort();
     if (p && !IsCPort(p)) memcpy((void *)(p + 2), (void *)RL(sp), 14);
-    else if (p) Once("SetPortBits on a colour port");
+    else if (p && RL(p + 2) && RL(RL(p + 2))) {
+        /* a colour port: every window here is one, also those of programs written for the first
+         * Macs, which draw a window's picture into a BitMap of their own this way (The King of
+         * Chicago builds each scene so). The port gets a second PixMap that describes the BitMap,
+         * until the program gives the port its old bits back: the screen's, or the 14 bytes it
+         * saved from the port. Those 14 bytes hold the port's own PixMap handle, and the program
+         * also copies to the screen through them while the port draws elsewhere - so the port's
+         * own PixMap must stay what it was */
+        ULONG bm = RL(sp);
+        int i, f = -1;
+        for (i = 0; i < 8; i++) { if (PBSave[i].port == p) break; if (!PBSave[i].port && f < 0) f = i; }
+        if ((RW(bm + 4) & 0xC000) == 0xC000 || (UBYTE *)RL(bm) == Screen) {
+            if (i < 8) { WL(p + 2, PBSave[i].own); PBSave[i].port = 0; }
+        } else {
+            if (i == 8 && f >= 0) {
+                i = f;
+                if (!PBSave[i].off) PBSave[i].off = NewPixMapH();
+                if (PBSave[i].off) { PBSave[i].port = p; PBSave[i].own = RL(p + 2); } else i = 8;
+            }
+            if (i < 8) {
+                ULONG pm = RL(PBSave[i].off);
+                memcpy((void *)pm, (void *)RL(PBSave[i].own), 50);
+                WL(pm, RL(bm)); WW(pm + 4, (RW(bm + 4) & 0x3FFF) | 0x8000);
+                memcpy((void *)(pm + 6), (void *)(bm + 6), 8);
+                WW(pm + 32, 1); WW(pm + 34, 1); WW(pm + 36, 1); WL(pm + 42, 0);
+                WL(p + 2, PBSave[i].off);
+            } else Once("SetPortBits: more than 8 colour ports drawing into BitMaps");
+        }
+    }
     return sp + 4;
 }
 static ULONG T_PortSize(Regs *r, ULONG sp)

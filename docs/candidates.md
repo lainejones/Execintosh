@@ -13,7 +13,7 @@ The scan found 1217 68k applications, 91 fat ones and 73 PowerPC-only ones. The 
 `ref/mac-collection-cpu.tsv`, with one line per application: folder, file, application, class
 and the number of CODE resources.
 
-## Status in 0.11.1 (2026-12-12)
+## Status in 0.11.2 (2026-12-12)
 
 Run with Execintosh by now, from this collection or its sources:
 
@@ -22,6 +22,9 @@ Run with Execintosh by now, from this collection or its sources:
 | Civilization, Colonization, Railroad Tycoon | run to their maps; Civilization to the city screen |
 | Civilization II (68K build on its CD) | a new game to the map and the first city |
 | Lemmings 1.4.2 | plays, with music |
+| Gauntlet | runs its first level, with sound and speech; the controls are not worked out yet |
+| Defender of the Crown | runs with music to the map and its menus; start it with `SIZE=512x342` |
+| The King of Chicago | plays; start it with `SIZE=512x342` |
 | Marathon 1.2, Marathon 2, Marathon Infinity | play (Marathon 2 with music) |
 | The Ultimate DOOM | plays, sound effects (no music: QuickTime) |
 | Dark Castle 3.0.2, Maelstrom 1.0 | play, with sound |

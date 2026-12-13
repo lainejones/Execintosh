@@ -855,13 +855,16 @@ static ULONG T_SoundDispatch(Regs *r, ULONG sp)
  * appends them to a looping AHI sound on a channel of its own (channel MAXCH, sound slot 2*MAXCH), a few
  * ticks ahead of where AHI plays. Which bytes the program fills is found out first: the buffer is
  * filled with a marker and the changed even offsets of HWLEARN ticks give the range. */
-#define HWRING 16384                    /* samples in the looping AHI sound (0.74 s) */
+#define HWRING 32768                    /* samples in the looping AHI sound (1.5 s) */
 #define HWLEARN 20
 #define HWMARK 0x5A
 static UBYTE *HwRing;
 static int HwState;                     /* 0 = marker not yet set, 1 = learning, 2 = playing, 3 = off */
 static int HwLo = 0x7FFF, HwHi = -1, HwTicks, HwN;
 static ULONG HwWp, HwRate;
+static int HwPre = 4;                   /* ticks the write position is put ahead of AHI: grows when it ran dry */
+static ULONG HwDry;
+int SoundHWActive(void) { return HwState == 2; }
 static unsigned long long HwT0;
 void SoundHWTick(void)
 {
@@ -894,33 +897,158 @@ void SoundHWTick(void)
         AHI_SetVol(MAXCH, 0x10000, 0x8000, Actrl, AHISF_IMM);
         AHI_SetSound(MAXCH, 2 * MAXCH, 0, 0, Actrl, AHISF_IMM);   /* loops */
         HwT0 = ProfNow();
-        HwWp = 4 * HwN;
+        HwWp = HwPre * HwN;
         HwState = 2;
         Log("sound: the program fills the Mac sound buffer itself (SoundBase+$%X..$%X, %d samples a tick): played at %lu Hz\n",
             HwLo, HwHi, HwN, HwRate);
         return;
     }
-    {   /* playing: this tick's samples at the write position, kept 2..12 ticks ahead of AHI */
+    {   /* playing: this tick's samples go in at the write position, which stays HwPre ticks or more
+         * ahead of where AHI plays. The ticks do not come evenly: while the program sits in one long
+         * Toolbox call (Gauntlet's "Level 1" copies the whole screen to and fro) none come, and then
+         * up to 16 at once (VBLRun). When AHI got past the write position the reserve was too small:
+         * it grows, to at most 16 ticks (0.27 s). Everything behind the samples is silence, so a
+         * longer stop gives a pause and not the same half second of sound over and over. */
         static ULONG ef;
         ULONG pp, ahead, w;
+        int off, quiet = 1;
         if (!ef) ef = EClockFreq();
         pp = (ULONG)(((ProfNow() - HwT0) * HwRate / ef) % HWRING);
         ahead = (HwWp + HWRING - pp) % HWRING;
-        if (ahead < (ULONG)HwN || ahead > (ULONG)(12 * HwN)) HwWp = (pp + 4 * HwN) % HWRING;
+        if (ahead < (ULONG)HwN || ahead > (ULONG)(40 * HwN)) {
+            if (HwPre < 16) HwPre += 4;
+            HwDry++;
+            memset(HwRing, 0, HWRING);
+            HwWp = (pp + HwPre * HwN) % HWRING;
+            ahead = HwPre * HwN;
+        }
+        off = (RB(RL(0x1D4)) & 0x80) != 0;                  /* VIA vBufB bit 7 set: sound off */
+        if (!off) {
+            UBYTE s0 = RB(sb + HwLo);
+            for (i = 1; i < HwN && quiet; i++) if (RB(sb + HwLo + 2 * i) != s0) quiet = 0;
+        }
+        /* a tick of silence is left out while the reserve is larger than wanted (after a burst of
+         * late ticks): the sound comes back in step with the picture */
+        if (quiet && ahead > (ULONG)((HwPre + 2) * HwN)) return;
         w = HwWp;
-        if (RB(RL(0x1D4)) & 0x80) {                         /* VIA vBufB bit 7 set: sound off */
+        if (off) {
             for (i = 0; i < HwN; i++) { HwRing[w] = 0; w = (w + 1) % HWRING; }
         } else
             for (i = 0; i < HwN; i++) { HwRing[w] = RB(sb + HwLo + 2 * i) ^ 0x80; w = (w + 1) % HWRING; }
         HwWp = w;
-        for (i = 0; i < 6 * HwN; i++) { HwRing[w] = 0; w = (w + 1) % HWRING; }   /* silence after it, in case
-                                                               the ticks stop coming */
+        w = (w + 43 * HwN) % HWRING;                        /* the 44 ticks after the samples stay silent */
+        for (i = 0; i < HwN; i++) { HwRing[w] = 0; w = (w + 1) % HWRING; }
+    }
+}
+
+/* ---- the Sound Driver (.Sound, refnum -4): how programs made sound before the Sound Manager ----
+ * PBWrite hands it a synthesizer record: mode word, then for the free-form synthesizer (mode 0) a
+ * Fixed count (wave bytes per output sample) and the wave bytes, for the square-wave synthesizer
+ * (mode -1) triplets of count, amplitude and duration in ticks. The real driver puts 370 samples into
+ * the Mac sound buffer at every vertical retrace and counts ioActCount up as it goes; a program's own
+ * VBL task may watch that and swap ioBuffer and ioReqCount under it to chain sounds (Gauntlet does,
+ * with a VBL routine it assembles at run time). So the same is done here, once a tick before the VBL
+ * tasks, and SoundHWTick plays what lands in the buffer. */
+static ULONG DrvPb, DrvFrac, DrvSqAcc;
+static int DrvUsed, DrvSqHi, DrvSqTicks, DrvFtOn;
+static ULONG DrvFt[4];
+static void DrvDone(ULONG pb, WORD err)
+{
+    ULONG comp = RL(pb + 12);
+    WW(pb + 16, err);
+    if (DrvPb == pb) DrvPb = 0;
+    if (comp && err == noErr) { extern ULONG Call68k(ULONG addr, ULONG a0, ULONG a1, ULONG d0); Call68k(comp, pb, 0, 0); }
+}
+int SoundDrvWrite(ULONG pb, int async)
+{
+    if (!RL(0x266)) { WW(pb + 16, noErr); return noErr; }
+    if (!DrvUsed) { DrvUsed = 1; Log("sound: the program uses the Sound Driver (.Sound)\n"); }
+    if (DrvPb && DrvPb != pb) WW(DrvPb + 16, noErr);        /* one at a time: the new one takes over */
+    WL(pb + 40, 0);
+    WW(pb + 16, 1);                                         /* in progress */
+    DrvPb = pb; DrvFrac = 0; DrvSqAcc = 0; DrvSqHi = 0; DrvSqTicks = 0; DrvFtOn = 0;
+    if (!async) {                                           /* synchronous: back when it has played */
+        extern void TimeRun(void); extern void TimeCheck(void);
+        int guard = 0;
+        /* (until ioResult says done: a free-form request that ran out stays the current one, see SoundDrvTick) */
+        while (DrvPb == pb && SW(pb + 16) > 0 && guard++ < 3000) { Delay(1); TimeRun(); TimeCheck(); }
+        if (DrvPb == pb) { DrvPb = 0; WW(pb + 16, noErr); }
+    }
+    return noErr;
+}
+void SoundDrvKill(void)
+{
+    if (DrvPb) { WW(DrvPb + 16, -27); DrvPb = 0; }           /* abortErr */
+}
+void SoundDrvTick(void)
+{
+    UBYTE *sb = (UBYTE *)RL(0x266);
+    ULONG pb = DrvPb, buf, req, i;
+    if (!sb || !DrvUsed) return;
+    if (!pb) { for (i = 0; i < 370; i++) sb[2 * i] = 0x80; return; }     /* silence */
+    buf = RL(pb + 32); req = RL(pb + 36);
+    if (!buf || req < 6) { for (i = 0; i < 370; i++) sb[2 * i] = 0x80; DrvDone(pb, noErr); return; }
+    if (SW(buf) == 0) {                                     /* free-form: ioActCount counts wave bytes */
+        ULONG cnt = RL(buf + 2), n = req - 6, pos = RL(pb + 40);
+        /* out of samples: silence, and the request is reported done once - but it is still looked at
+         * every tick. Gauntlet writes one request and then keeps it going for good from its VBL task,
+         * which puts the next buffer and length into the parameter block and clears ioActCount, at
+         * times a tick after the samples ran out. */
+        if (pos >= n) {
+            for (i = 0; i < 370; i++) sb[2 * i] = 0x80;
+            if (SW(pb + 16) > 0) { ULONG comp = RL(pb + 12); WW(pb + 16, noErr); if (comp) { extern ULONG Call68k(ULONG addr, ULONG a0, ULONG a1, ULONG d0); Call68k(comp, pb, 0, 0); } }
+            return;
+        }
+        for (i = 0; i < 370; i++) {
+            sb[2 * i] = pos < n ? RB(buf + 6 + pos) : 0x80;
+            DrvFrac += cnt; pos += DrvFrac >> 16; DrvFrac &= 0xFFFF;
+        }
+        if (pos > n) pos = n;
+        WL(pb + 40, pos);
+    } else if (SW(buf) == -1) {                             /* square wave: 783360 / count Hz */
+        ULONG pos = RL(pb + 40), t = buf + 2 + pos, cnt, amp;
+        if (pos + 6 > req - 2 || !RW(t)) { for (i = 0; i < 370; i++) sb[2 * i] = 0x80; DrvDone(pb, noErr); return; }
+        cnt = RW(t); amp = RW(t + 2) & 0xFF;
+        if (!DrvSqTicks) DrvSqTicks = RW(t + 4) ? RW(t + 4) : 1;
+        for (i = 0; i < 370; i++) {                         /* a half wave lasts count / 70.4 samples */
+            DrvSqAcc += 18022;
+            if (DrvSqAcc >= cnt * 256) { DrvSqAcc -= cnt * 256; DrvSqHi ^= 1; }
+            sb[2 * i] = DrvSqHi ? 0x80 + amp / 2 : 0x80 - amp / 2;
+        }
+        if (!--DrvSqTicks) WL(pb + 40, pos + 6);
+    } else if (SW(buf) == 1 && RL(buf + 2)) {
+        /* four-tone (Defender of the Crown's music): the record holds a duration in ticks, then for
+         * each of four voices a Fixed step through its 256-byte wave and a start phase, then the four
+         * wave pointers. The program changes rates and duration while it plays, so all of it is
+         * read anew every tick; the voices are averaged. */
+        ULONG rec = RL(buf + 2), rate[4], wave[4];
+        UWORD dur = RW(rec);                                /* unsigned: Defender of the Crown gives $FFFF and
+                                                             * changes the rates as its tune goes */
+        int v;
+        if (!dur) { for (i = 0; i < 370; i++) sb[2 * i] = 0x80; DrvDone(pb, noErr); return; }
+        if (!DrvFtOn) { for (v = 0; v < 4; v++) DrvFt[v] = (RL(rec + 6 + 8 * v) & 0xFF) << 16; DrvFtOn = 1; }
+        for (v = 0; v < 4; v++) { rate[v] = RL(rec + 2 + 8 * v); wave[v] = RL(rec + 34 + 4 * v); }
+        for (i = 0; i < 370; i++) {
+            ULONG sum = 0;
+            for (v = 0; v < 4; v++) {
+                sum += wave[v] ? RB(wave[v] + ((DrvFt[v] >> 16) & 0xFF)) : 0x80;
+                DrvFt[v] += rate[v];
+            }
+            sb[2 * i] = (UBYTE)(sum >> 2);
+        }
+        WW(rec, dur - 1);
+    } else {
+        static int said;
+        if (!said++) Log("sound: Sound Driver synthesizer mode %d: not played\n", SW(buf));
+        for (i = 0; i < 370; i++) sb[2 * i] = 0x80;
+        DrvDone(pb, noErr);
     }
 }
 
 void SoundCleanup(void)
 {
     int i;
+    if (HwDry) Log("sound: the Mac sound buffer ran dry %lu times (reserve now %d ticks)\n", HwDry, HwPre);
     if (HwRing) {
         if (AhiOK) { AHI_SetSound(MAXCH, AHI_NOSOUND, 0, 0, Actrl, AHISF_IMM); AHI_UnloadSound(2 * MAXCH, Actrl); }
         FreeVec(HwRing); HwRing = 0;

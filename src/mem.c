@@ -641,7 +641,7 @@ int MemInit(ULONG size)
      * ApplLimit > HeapEnd and said "not enough memory" with the two equal (MaxApplZone is a no-op
      * here, so the room is never used) */
     HeapAlloc = size + 0x10000;
-    HeapLo = (ULONG)AllocMem(HeapAlloc, MEMF_ANY | MEMF_CLEAR);
+    { extern ULONG Mem24; HeapLo = (ULONG)AllocMem(HeapAlloc, MEMF_ANY | MEMF_CLEAR | Mem24); }
     if (!HeapLo) return 0;
     HeapHi = HeapLo + size;
     WL(HeapLo, HeapHi);                 /* bkLim */

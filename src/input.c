@@ -13,6 +13,7 @@
 
 static struct Window *Win;
 static int WinSkipY;                 /* WINDOW: rows of the Mac screen hidden at the top (display.c) */
+void InputOrigin(int x, int y);
 static int WinOX, WinOY, InWin;      /* WINDOW: the Mac screen's corner inside the Workbench window */
 /* Intuition menus (amenu.c) */
 void AMenuPoll(void); void AMenuSync(void); int AMenuReady(void); int AMenuOpen(struct Window *w); void AMenuClose(void);
@@ -68,7 +69,14 @@ static void Push(UWORD what, ULONG msg)
     int n = (QTail + 1) & 31;
     if (what == 1 || what == 3) InputSeen = 1;
     if (!(RW(LM_SysEvtMask) & (1 << what))) return;   /* as PostEvent: only the kinds SysEvtMask allows (keyUp is off unless the program turns it on) */
-    if (n == QHead) return;                     /* full: drop */
+    if (n == QHead) {                           /* full: the oldest one goes, as on the Mac. Dropping the
+                                                 * new one left Defender of the Crown deaf: it only ever
+                                                 * asks for mouse-downs and key-downs, and the mouse-ups
+                                                 * and other events nobody took had filled the queue */
+        static int said;
+        if (!said++) Log("event queue full (first is a %d, new one a %d): the oldest is dropped\n", Q[QHead].what, what);
+        QHead = (QHead + 1) & 31;
+    }
     Q[QTail].what = what; Q[QTail].msg = msg; Q[QTail].when = RL(LM_Ticks);
     Q[QTail].where = RL(LM_Mouse);
     Q[QTail].mods = Mods | (ButtonDown ? 0 : 0x80);
@@ -525,3 +533,6 @@ void InputClose(void)
     Win = 0;
     if (BlankPtr) { FreeMem(BlankPtr, 12); BlankPtr = 0; }
 }
+
+/* full screen with a smaller Mac screen (SIZE=): its corner on the Amiga screen */
+void InputOrigin(int x, int y) { WinOX = x; WinOY = y; }

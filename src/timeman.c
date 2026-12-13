@@ -92,6 +92,8 @@ void DisplayRefresh(int force);
 #define MAXVBL 16
 static ULONG VBL[MAXVBL];
 static ULONG VBLTicks;
+static ULONG VBLLate;
+static int VBLLateMost;
 /* the tasks also form the Mac's VBL queue (VBLQueue: QHdr at $160, qHead $162, qTail $166), linked by
  * qLink: Lemmings walks it after VInstall to find its task ("Could not locate the vbl just installed in
  * the sys queue!") */
@@ -118,6 +120,19 @@ static void T_VInstall(Regs *r, UWORD trap)
     VBL[fr] = t;
     VBLLink();
     if (!VBLTicks) VBLTicks = RL(LM_Ticks);
+    {   /* Gauntlet (1989) assembles its VBL routine at run time, and its "nothing asked for" branch
+         * lands two bytes into an instruction: what runs there is ori.b #$BC,(a0)+ on the routine's
+         * own pointer block, then rts. A Mac of its day ignores the top byte of an address; here the
+         * pointer to the VBL task was gone after two ticks and the routine never ran again (the game
+         * waits on it for ever after the title). The branch goes to the rts it was meant for. */
+        ULONG a = RL(t + 6);
+        if (a && RW(a) == 0x207C && RW(a + 0x28) == 0x6746 && RL(a + 0x6E) == 0x22680018 &&
+            RL(a + 0x72) == 0x22BC0000 && RW(a + 0x78) == 0x4E75) {
+            WW(a + 0x28, 0x674E);
+            CacheClearU();
+            Log("VInstall: Gauntlet's VBL routine: branch at +$28 put right (it relied on 24-bit addresses)\n");
+        }
+    }
     { static int n; if (n++ < 8) Log("%s: task $%08lX, routine $%08lX, count %d\n", (trap & 0xFF) == 0x6F ? "SlotVInstall" : "VInstall", t, RL(t + 6), RW(t + 10)); }
     r->d[0] = 0;
 }
@@ -133,10 +148,17 @@ static void VBLRun(void)
     ULONG now = RL(LM_Ticks);
     int i, k, n = (int)(now - VBLTicks);
     if (n <= 0) return;
-    if (n > 4) n = 4;                                   /* far behind: no flood of catch-up runs */
+    {   /* far behind: no flood of catch-up runs - but a program that makes its sound a tick at a time
+         * (the Mac sound buffer, the Sound Driver) loses every tick left out here as a hole in the
+         * sound, so then more are made up */
+        extern int SoundHWActive(void);
+        int most = SoundHWActive() ? 16 : 4;
+        if (n > most) { VBLLate++; if (n > VBLLateMost) VBLLateMost = n; n = most; }
+    }
     VBLTicks = now;
     for (k = 0; k < n; k++) {
-        extern void SoundHWTick(void);
+        extern void SoundHWTick(void), SoundDrvTick(void);
+        SoundDrvTick();                                 /* the Sound Driver's own retrace work comes first */
         for (i = 0; i < MAXVBL; i++) {
             ULONG t = VBL[i];
             WORD c;
@@ -281,6 +303,7 @@ void TimeCleanup(void)
         FreeSignal(ExceptSig);
         ExceptSig = -1;
         if (ExceptPolls) Log("asynchronous polls (Mac code without trap calls): %lu\n", ExceptPolls);
+        if (VBLLate) Log("VBL tasks: %lu times too far behind to make up every tick (most: %d ticks)\n", VBLLate, VBLLateMost);
         { extern ULONG PollSkips, PollSkipSP, PollSkipsW, PollAmiga, PollLo, PollHi; if (PollSkips || PollSkipsW || PollAmiga) Log("asynchronous polls: %lu on Execintosh's process stack; skipped %lu with a7 outside every stack (last a7 $%08lX, Mac stack $%08lX-$%08lX), %lu while Execintosh waited\n", PollAmiga, PollSkips, PollSkipSP, PollLo, PollHi, PollSkipsW); }
     }
 }

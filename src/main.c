@@ -30,7 +30,7 @@
 #include "mac.h"
 
 extern struct ExecBase *SysBase;
-static const char Version[] __attribute__((used)) = "$VER: Execintosh 0.11.1 (12.12.2026)";
+static const char Version[] __attribute__((used)) = "$VER: Execintosh 0.11.2 (12.12.2026)";
 
 ULONG MacA5, MacStackLo, MacStackHi;
 ULONG PollLo, PollHi;           /* the running stack, for the VBlank poll (entry.s, thread.c) */
@@ -132,6 +132,7 @@ void DisplayClose(void);
 void DisplayRefresh(int force);
 extern int AutoStub;
 static ULONG Ticks(void);
+ULONG Mem24;                            /* MEMF_24BITDMA with the MEM24 option, else 0 */
 
 void MacExit(int code)
 {
@@ -424,7 +425,7 @@ static int SetIcon(const char *cd, LONG *heap)
 }
 int main(void)
 {
-    static LONG args[24];
+    static LONG args[25];
     struct RDArgs *rda;
     ULONG heap = 16 * 1024, above, below, jtsize, jtoff, code0;
     MacHandle h0;
@@ -439,7 +440,7 @@ int main(void)
         static char tt[512];
         if (_WBenchMsg) {               /* Workbench: Execintosh's own tool types make the argument line */
             static const char *keys[] = { "DIR", "HEAP", "PEER", "NETPORT", "LOG", "TIME", "SCRIPT", "SHOTS", "TRACEAT", "APP", "CD", "CUE", "SIZE", "MODEID", 0 };
-            static const char *sw[] = { "TRACE", "STRICT", "PROF", "WINDOW", "VRAM", "VRAMLOCK", 0 };
+            static const char *sw[] = { "TRACE", "STRICT", "PROF", "WINDOW", "VRAM", "VRAMLOCK", "MEM24", 0 };
             struct Library *IconBase = OpenLibrary("icon.library", 36);
             struct WBArg *wa = _WBenchMsg->sm_ArgList;
             FromWB = 1;
@@ -472,7 +473,7 @@ int main(void)
         src->RDA_Source.CS_Buffer = line;
         src->RDA_Source.CS_Length = n;
         src->RDA_Source.CS_CurChr = 0;
-        rda = ReadArgs("DIR,HEAP/K/N,TRACE/S,TIME/K/N,STRICT/S,LOG/K,SCRIPT/K,SHOTS/K/N,TRACEAT/K/N,PROF/S,PEER/K,NETPORT/K/N,APP/K,CD/K,CUE/K,SETICON/S,DRAWERNAME/S,LAUNCHER/S,GAMENAME/S,WINDOW/S,SIZE/K,VRAM/S,MODEID/K,VRAMLOCK/S", args, src);
+        rda = ReadArgs("DIR,HEAP/K/N,TRACE/S,TIME/K/N,STRICT/S,LOG/K,SCRIPT/K,SHOTS/K/N,TRACEAT/K/N,PROF/S,PEER/K,NETPORT/K/N,APP/K,CD/K,CUE/K,SETICON/S,DRAWERNAME/S,LAUNCHER/S,GAMENAME/S,WINDOW/S,SIZE/K,VRAM/S,MODEID/K,VRAMLOCK/S,MEM24/S", args, src);
         if (!rda) {
             char m[200];
             Fault(IoErr(), (STRPTR)"Execintosh", (STRPTR)m, sizeof m);
@@ -590,6 +591,9 @@ int main(void)
         return e;
     }
     if (args[1]) heap = *(LONG *)args[1];
+    /* MEM24: heap, stack and globals below 16 MB, for programs of the 24-bit days that keep flags in
+     * the top byte of an address or mask it off (The King of Chicago's loader does) */
+    if (args[24]) { Mem24 = MEMF_24BITDMA; Log("MEM24: the Mac's memory is taken from below 16 MB\n"); }
     if (args[2]) SetVar("ExecintoshTrace", "1", 1, GVF_LOCAL_ONLY);
     if (args[3]) ExitTicks = *(LONG *)args[3] * 60;
     if (args[4]) AutoStub = 0;
@@ -635,7 +639,7 @@ int main(void)
     VectorsAway();
 
     SetupLowMem();                          /* first: it clears low memory, MemInit sets the zone globals */
-    if (!MemInit(heap * 1024)) { Say("Not enough memory for the Mac heap (HEAP= in KB, default 16384)."); goto out_low; }
+    if (!MemInit(heap * 1024)) { Say(Mem24 ? "Not enough memory below 16 MB for the Mac heap (MEM24; try a smaller HEAP=, in KB)." : "Not enough memory for the Mac heap (HEAP= in KB, default 16384)."); goto out_low; }
     TrapInit();
     { extern void WatchdogStart(void); WatchdogStart(); }
     MemInstallTraps();
@@ -670,7 +674,7 @@ int main(void)
     /* one block, as on the Mac: [stack] [globals] A5 [above]. CurStackBase is both the top of the
      * stack and the start of the globals: MPW's data initialisation (Civilization) unpacks DATA 0
      * from CurStackBase up to A5 and never stops if that is not where the globals begin */
-    StackBlock = AllocMem(StackSize + A5Size, MEMF_ANY | MEMF_CLEAR);
+    StackBlock = AllocMem(StackSize + A5Size, MEMF_ANY | MEMF_CLEAR | Mem24);
     if (!StackBlock) { Say("Not enough memory."); goto out_heap; }
     A5Block = (UBYTE *)StackBlock + StackSize;
     MacA5 = (ULONG)A5Block + below;

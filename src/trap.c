@@ -204,6 +204,11 @@ int PrivEmu(ULONG *r, UBYTE *f)
     else if (op == 0x007C) { v = cur | *(UWORD *)(pc + 2); pc += 4; }                    /* ori #imm,sr */
     else if (op == 0x027C) { v = cur & *(UWORD *)(pc + 2); pc += 4; }                    /* andi #imm,sr */
     else if (op == 0x0A7C) { v = cur ^ *(UWORD *)(pc + 2); pc += 4; }                    /* eori #imm,sr */
+    else if (op == 0x4E73) {                            /* rte: a 68000 Mac's own frame, SR then PC. The
+                                                         * King of Chicago ends a routine that pushed SR
+                                                         * itself this way (jsr; move sr,-(sp); ...; rte) */
+        v = *(UWORD *)PrivUSP; pc = *(ULONG *)(PrivUSP + 2); PrivUSP += 6;
+    }
     else return 0;
     PrivIPL = (v >> 8) & 7;
     *sr = (*sr & 0xFF00) | (v & 0x1F);                          /* only the condition codes really change */
@@ -338,11 +343,14 @@ static ULONG TrapDispatch2(Regs *r, UWORD *wout)
     ULONG pc = r->pc & ~1UL, sp = (ULONG)&r->pc + 4;
     int stub = r->pc & 1;
     UWORD w = RW(pc);
+    if (w == 0xAFFE) w = (UWORD)r->d[1];        /* "the trap in D1": put in by LoadRef (res.c) for glue that
+                                                 * built the trap word on the stack */
     *wout = w;
     Ring[RingPos].trap = w; Ring[RingPos].pc = pc; Ring[RingPos].d0 = r->d[0];
     Ring[RingPos].a0 = r->a[0]; Ring[RingPos].s0 = RL(sp); Ring[RingPos].s1 = RL(sp + 4);
     RingPos = (RingPos + 1) & (RING - 1);
     r->extra = 0;
+    if (w == 0xAFFD) { CacheClearU(); r->pc = RL(sp); return sp + 4; }     /* "clear the caches and rts": put in by LoadRef (res.c) at the end of a routine that decrypts code */
     if (PrivFlush) { PrivFlush = 0; CacheClearU(); }
     if (!(++TrapCalls & 1023)) TimeCheck();
     if (TimePoll && PollAllowed()) {    /* not inside the Mac code's "interrupts off" (SimCity 2000's

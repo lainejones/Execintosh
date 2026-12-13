@@ -64,6 +64,7 @@ struct Library *CyberGfxBase;
 static struct Window *WWin;
 static struct RastPort *OutRP;
 static int OffX, OffY, WDeep;
+static int FsX, FsY;                    /* full screen with SIZE=: where the smaller Mac screen sits on the Amiga screen */
 static ULONG WLut[256];
 static LONG WPen[256];
 static UBYTE WPenOf[256];
@@ -76,7 +77,7 @@ static int WinSkip, WinAgain;    /* rows of the Mac screen not shown at the top 
 /* the changed block out to the display: rows y0..y1-1, columns xl..xl+xw-1 of the Mac screen */
 static void Out(int xl, int y0, int xw, int y1)
 {
-    if (!WindowMode) { WriteChunkyPixels(OutRP, xl, y0, xl + xw - 1, y1 - 1, Screen + y0 * SCRW + xl, SCRW); return; }
+    if (!WindowMode) { WriteChunkyPixels(OutRP, FsX + xl, FsY + y0, FsX + xl + xw - 1, FsY + y1 - 1, Screen + y0 * SCRW + xl, SCRW); return; }
     if (y0 < WinSkip) y0 = WinSkip;         /* the Mac menu bar is not shown: the Amiga menus stand for it */
     if (y0 >= y1) return;
     if (WDeep) {
@@ -196,7 +197,7 @@ static int C2P(int l, int t, int r, int b)
         int y;
         for (y = t; y < b; y++)
             n += C2PRow((const ULONG *)(Screen + y * SCRW + l), (ULONG *)(Shadow + y * SCRW + l),
-                        (Top + y) * bm->BytesPerRow + (l >> 3), (UBYTE **)bm->Planes, (r - l) >> 5);
+                        (Top + y) * bm->BytesPerRow + ((FsX + l) >> 3), (UBYTE **)bm->Planes, (r - l) >> 5);
         return n;
     }
     struct BitMap *bm = Scr->RastPort.BitMap;
@@ -205,7 +206,7 @@ static int C2P(int l, int t, int r, int b)
     for (y = t; y < b; y++) {
         const ULONG *src = (const ULONG *)(Screen + y * SCRW + l);
         ULONG *sh = (ULONG *)(Shadow + y * SCRW + l);
-        ULONG off = (Top + y) * bpr + (l >> 3);
+        ULONG off = (Top + y) * bpr + ((FsX + l) >> 3);
         ULONG *p0 = (ULONG *)(bm->Planes[0] + off), *p1 = (ULONG *)(bm->Planes[1] + off);
         ULONG *p2 = (ULONG *)(bm->Planes[2] + off), *p3 = (ULONG *)(bm->Planes[3] + off);
         ULONG *p4 = (ULONG *)(bm->Planes[4] + off), *p5 = (ULONG *)(bm->Planes[5] + off);
@@ -241,6 +242,7 @@ static int C2P(int l, int t, int r, int b)
 int DisplayOpen(void)
 {
     ULONG mode;
+    int aw, ah;
     IntuitionBase = (struct IntuitionBase *)OpenLibrary("intuition.library", 39);
     GfxBase = (struct GfxBase *)OpenLibrary("graphics.library", 40);
     if (!IntuitionBase || !GfxBase) return 0;
@@ -256,12 +258,23 @@ int DisplayOpen(void)
      * is there (PrismRTG, Picasso96, CyberGraphX); else what the mode database offers. BestModeID alone
      * picked an AGA mode on an A1200 with both AGA and a Radeon (reported on EAB): the game then ran
      * through our planar conversion, much slower than on the card. */
+    /* SIZE=WxH without WINDOW: a smaller Mac screen in the middle of a 640x480 Amiga screen, for
+     * programs made for the 512x342 of the first Macs that draw to the screen's corner whatever its
+     * size (Defender of the Crown). The width is a multiple of 32, as the planar conversion needs. */
+    aw = SCRW; ah = SCRH;
+    if (WantW > 0 && WantH > 0 && WantW <= 640 && WantH <= 480) {
+        ScrW = (WantW + 31) & ~31; ScrH = WantH;
+        if (ScrW > 640) ScrW = 640;
+        aw = 640; ah = 480;
+        FsX = ((aw - ScrW) / 2) & ~31; FsY = (ah - ScrH) / 2;
+        Log("display: Mac screen %dx%d at %d,%d of a %dx%d screen (SIZE)\n", ScrW, ScrH, FsX, FsY, aw, ah);
+    }
     mode = WantModeID ? WantModeID : INVALID_ID;
     if (mode == INVALID_ID && (CyberGfxBase || (CyberGfxBase = OpenLibrary("cybergraphics.library", 40)))) {
-        mode = BestCModeIDTags(CYBRBIDTG_NominalWidth, SCRW, CYBRBIDTG_NominalHeight, SCRH, CYBRBIDTG_Depth, 8, TAG_DONE);
+        mode = BestCModeIDTags(CYBRBIDTG_NominalWidth, aw, CYBRBIDTG_NominalHeight, ah, CYBRBIDTG_Depth, 8, TAG_DONE);
         if (mode != INVALID_ID && !IsCyberModeID(mode)) mode = INVALID_ID;
     }
-    if (mode == INVALID_ID) mode = BestModeID(BIDTAG_NominalWidth, SCRW, BIDTAG_NominalHeight, SCRH, BIDTAG_Depth, 8, TAG_DONE);
+    if (mode == INVALID_ID) mode = BestModeID(BIDTAG_NominalWidth, aw, BIDTAG_NominalHeight, ah, BIDTAG_Depth, 8, TAG_DONE);
     if (mode == INVALID_ID) mode = HIRESLACE_KEY;
     {
         struct NameInfo ni;
@@ -270,15 +283,16 @@ int DisplayOpen(void)
             Log("display: screen mode $%08lX \"%s\"%s\n", mode, ni.Name, WantModeID ? " (MODEID)" : "");
         else Log("display: screen mode $%08lX%s\n", mode, WantModeID ? " (MODEID)" : "");
     }
-    Scr = OpenScreenTags(0, SA_Width, SCRW, SA_Height, SCRH, SA_Depth, 8, SA_DisplayID, mode,
+    Scr = OpenScreenTags(0, SA_Width, aw, SA_Height, ah, SA_Depth, 8, SA_DisplayID, mode,
                          SA_Quiet, TRUE, SA_ShowTitle, FALSE, SA_Type, CUSTOMSCREEN, SA_Title, (ULONG)"Execintosh",
                          TAG_DONE);
     if (!Scr) { Log("display: cannot open a 640x480x8 screen\n"); return 0; }
     InputOpen(Scr);
+    { extern void InputOrigin(int x, int y); InputOrigin(FsX, FsY); }
     OutRP = &Scr->RastPort;
     Shadow = AllocVec(SCRW * SCRH, MEMF_ANY);
     if (Shadow) memset(Shadow, 0, SCRW * SCRH);         /* what the new screen shows: colour 0 everywhere */
-    Top = 0;
+    Top = FsY;
     {
         struct BitMap *bm = Scr->RastPort.BitMap;
         UseC2P = GetBitMapAttr(bm, BMA_DEPTH) == 8 && (GetBitMapAttr(bm, BMA_FLAGS) & BMF_STANDARD) && !(bm->BytesPerRow & 3);
@@ -456,7 +470,7 @@ void DisplayCheck(void)
     if (!Scr || !Screen || !Shadow || !UseC2P) return;
     bm = Scr->RastPort.BitMap;
     for (y = 0; y < SCRH; y++) {
-        ULONG off = (Top + y) * bm->BytesPerRow;
+        ULONG off = (Top + y) * bm->BytesPerRow + (FsX >> 3);
         for (x = 0; x < SCRW; x++) {
             int k, v = 0, i = y * SCRW + x;
             UBYTE m = 0x80 >> (x & 7);
@@ -476,7 +490,7 @@ void DisplayCheck(void)
  * they differ (the "box round the pointer") */
 static int PlaneAt(struct BitMap *bm, int x, int y)
 {
-    ULONG off = (Top + y) * bm->BytesPerRow + (x >> 3);
+    ULONG off = (Top + y) * bm->BytesPerRow + ((FsX + x) >> 3);
     UBYTE m = 0x80 >> (x & 7);
     int k, v = 0;
     for (k = 0; k < 8; k++) if (bm->Planes[k][off] & m) v |= 1 << k;
@@ -532,7 +546,7 @@ static void CurBlocks(int x0, int y0, const UBYTE *mask)
             int xx = x0 + x;
             if (xx >= l && xx < r && mask[y * 16 + x]) t[xx - l] = Screen[yy * SCRW + xx];
         }
-        C2PRow(tmp, (ULONG *)(Shadow + yy * SCRW + l), (Top + yy) * bm->BytesPerRow + (l >> 3), (UBYTE **)bm->Planes, w >> 5);
+        C2PRow(tmp, (ULONG *)(Shadow + yy * SCRW + l), (Top + yy) * bm->BytesPerRow + ((FsX + l) >> 3), (UBYTE **)bm->Planes, w >> 5);
     }
 }
 

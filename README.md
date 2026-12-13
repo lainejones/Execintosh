@@ -96,6 +96,9 @@ Other 68k Mac programs may run, but expect missing pieces.
 | Railroad Tycoon | runs to its game map; laying track works |
 | Sid Meier's Pirates! Gold | a new career: era, nationality, the sword duel, towns and taverns, sailing the Caribbean |
 | Lemmings (1.4.2) | plays, with music |
+| Gauntlet | runs its first level, with sound and speech; the controls are not worked out yet |
+| Defender of the Crown | runs with music to the map and its menus; start it with `SIZE=512x342` |
+| The King of Chicago | plays; start it with `SIZE=512x342` |
 | Marathon (1.2) | plays, with sound effects (no music) |
 | Marathon 2: Durandal | plays, with music and sound |
 | Marathon Infinity | plays |

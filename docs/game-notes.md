@@ -46,6 +46,14 @@ names and paths.
   Execute InstallGame Work:Transfer/Civ2 Work:Games APP "Civilization II"
   ```
 
+* **Gauntlet, Defender of the Crown, The King of Chicago**: black-and-white games for the first
+  Macs, from their folders with **Add from folder...**. Defender of the Crown and The King of
+  Chicago need the tool type `SIZE=512x342` (the screen of those Macs, shown in the middle of the
+  Amiga's). Gauntlet starts a game with a held click on its title, then New Game from its
+  menus (Command-N). In Defender of the Crown click a lord's name, not his picture. The King of Chicago
+  starts from its Projector menu, Start the Show (or by itself after a minute); click a thought
+  balloon to choose.
+
 * **Lemmings, Dark Castle, Maelstrom, Marathon, Marathon 2, Marathon Infinity, The Ultimate
   DOOM**: from their folders (unpacked from their archives, see [Adding a game](adding-games.md)), with **Add from folder...**; none of them needs its CD. On a graphics card add the
   `VRAM` tool type for Marathon and DOOM: it makes them noticeably faster. Marathon 2 asks for its

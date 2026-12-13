@@ -24,6 +24,11 @@ Programs:
   Sid Meier's Pirates! Gold                 a new career: era, nationality, the sword duel, towns
                                             and taverns, sailing the Caribbean
   Lemmings (1.4.2)                          plays, with music
+  Gauntlet                                  runs its first level, with sound and speech; the
+                                            controls are not worked out yet
+  Defender of the Crown                     runs with music to the map and its menus; start it
+                                            with SIZE=512x342
+  The King of Chicago                       plays; start it with SIZE=512x342
   Marathon (1.2)                            plays, with sound effects (no music)
   Marathon 2: Durandal                      plays, with music and sound
   Marathon Infinity                         plays
@@ -301,7 +306,7 @@ icon in a drawer and set the icon up with SETICON (below).
 
 Starting Execintosh
 
-Execintosh [DIR] [APP=name] [CD=...] [HEAP=kbytes] [CUE=file.cue] [WINDOW] [SIZE=WxH|MAX] [VRAM|VRAMLOCK] [MODEID=hex] [PEER=host[:port]] [NETPORT=n] [LOG=file] [SETICON] [DRAWERNAME] [GAMENAME] [LAUNCHER]
+Execintosh [DIR] [APP=name] [CD=...] [HEAP=kbytes] [CUE=file.cue] [WINDOW] [SIZE=WxH|MAX] [MEM24] [VRAM|VRAMLOCK] [MODEID=hex] [PEER=host[:port]] [NETPORT=n] [LOG=file] [SETICON] [DRAWERNAME] [GAMENAME] [LAUNCHER]
 
 * DIR: the drawer with the game. The default is the drawer Execintosh is in.
 * APP: the application's file name, which may be an AmigaDOS pattern. The default is
@@ -335,6 +340,13 @@ Execintosh [DIR] [APP=name] [CD=...] [HEAP=kbytes] [CUE=file.cue] [WINDOW] [SIZE
   VRAMLOCK is the same, but keeps the screen's bitmap locked for the whole run. Only PrismRTG allows
   that (it is for cards with too little memory, where a screen in the back is moved out of video
   memory); Picasso96 and CyberGraphX freeze with it.
+* SIZE without WINDOW: a smaller Mac screen in the middle of the 640x480 screen.
+  SIZE=512x342 is the screen of the first Macs. Black-and-white programs written for it that
+  draw straight to the screen need it: without it Defender of the Crown sits in the top-left
+  corner and shows only part of its title.
+* MEM24: takes the Mac's memory from below 16 MB. Programs of the 24-bit days that cut the top
+  byte off addresses need it (The King of Chicago). It needs that much free memory there, so use
+  a small HEAP, such as HEAP=1024.
 * MODEID: the screen mode for the Mac screen, as a hexadecimal mode ID (for example
   MODEID=7A000001; ScreenMode prefs and most mode lists show it). Without it, Execintosh takes
   the graphics card's 640x480 8-bit mode when there is a card (cybergraphics.library: PrismRTG,
@@ -392,6 +404,14 @@ names and paths.
   It needs about 10 MB of heap: HEAP=16384 is fine.
 
   Execute InstallGame Work:Transfer/Civ2 Work:Games APP "Civilization II"
+
+* Gauntlet, Defender of the Crown, The King of Chicago: black-and-white games for the first
+  Macs, from their folders with Add from folder.... Defender of the Crown and The King of
+  Chicago need the tool type SIZE=512x342 (the screen of those Macs, shown in the middle of the
+  Amiga's). Gauntlet starts a game with a held click on its title, then New Game from its
+  menus (Command-N). In Defender of the Crown click a lord's name, not his picture. The King of Chicago
+  starts from its Projector menu, Start the Show (or by itself after a minute); click a thought
+  balloon to choose.
 
 * Lemmings, Dark Castle, Maelstrom, Marathon, Marathon 2, Marathon Infinity, The Ultimate
   DOOM: from their folders (unpacked from their archives, see "Getting the Mac files onto the

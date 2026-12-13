@@ -247,6 +247,44 @@ static int LoadRef(RRef *r, RFile *f)
         if (!r->h) return 0;
     } else if (MMSetHandleSize(r->h, r->len)) return 0;
     memcpy((void *)RL(r->h), f->buf + r->off, r->len);
+    if (r->type == 0x434F4445 && r->len > 16) {
+        /* old run-time glue calls a trap whose number is in D1 by building "trap word; rts" on the stack
+         * and jumping there: move.w #$4E75,-(sp); move.w d1,-(sp); jsr (sp); addq.l #4,sp. A 68040 or
+         * 68060 may still have the stack's old contents in its instruction cache (Defender of the
+         * Crown: illegal instruction on the A4000's 68060, fine on a 68030). In its place goes the
+         * private trap $AFFE, "the trap in D1" (trap.c), and four nops. */
+        static const UWORD pat[5] = { 0x3F3C, 0x4E75, 0x3F01, 0x4E97, 0x588F };
+        UWORD *c = (UWORD *)RL(r->h);
+        ULONG k, nw = r->len / 2, hits = 0;
+        for (k = 0; k + 5 <= nw; k++)
+            if (c[k] == pat[0] && c[k + 1] == pat[1] && c[k + 2] == pat[2] && c[k + 3] == pat[3] && c[k + 4] == pat[4]) {
+                c[k] = 0xAFFE; c[k + 1] = c[k + 2] = c[k + 3] = c[k + 4] = 0x4E71;
+                hits++; k += 4;
+            }
+        if (hits) Log("CODE %d: %lu trap calls built on the stack replaced (they fail with a 68040/68060 cache)\n", r->id, hits);
+        /* a start-up routine of the 24-bit days takes CODE 1's address from its handle and cuts the
+         * top byte off (the Mac kept flags there): GetResource; move.l (sp)+,a2; move.l (a2),d6;
+         * and.l #$00FFFFFF,d6; addq.l #4,d6. Above 16 MB that address is then wrong (The King of
+         * Chicago: illegal instruction). The mask goes; MEM24 is the other way, and slow where only
+         * chip memory lies below 16 MB */
+        for (k = 0, hits = 0; k + 7 <= nw; k++)
+            if (c[k] == 0xA9A0 && c[k + 1] == 0x245F && c[k + 2] == 0x2C12 && c[k + 3] == 0xCCBC && c[k + 4] == 0x00FF && c[k + 5] == 0xFFFF && c[k + 6] == 0x5886) {
+                c[k + 3] = c[k + 4] = c[k + 5] = 0x4E71;
+                hits++; k += 6;
+            }
+        /* (and: move.l (An),-(sp); clr.b (sp); move.l (sp)+,Am - a master pointer with its flag byte
+         * cleared, which The King of Chicago then calls: its CODE 2) */
+        for (k = 0; k + 3 <= nw; k++)
+            if ((c[k] & 0xFFF8) == 0x2F10 && c[k + 1] == 0x4217 && (c[k + 2] & 0xF1FF) == 0x205F) { c[k + 1] = 0x4E71; hits++; k += 2; }
+        if (hits) Log("CODE %d: %lu places that cut an address down to 24 bits corrected\n", r->id, hits);
+        /* code that decrypts itself (The King of Chicago's CODE 2, its copy protection): eor.b d1,(a0)+;
+         * cmpa.l a2,a0; blt; movem.l (sp)+,..; rts. A 68040 or 68060 can still hold the bytes from
+         * before in its instruction cache (illegal instruction on the A4000). The rts becomes the
+         * private trap $AFFD, "clear the caches and rts" (trap.c) */
+        for (k = 0, hits = 0; k + 6 <= nw; k++)
+            if (c[k] == 0xB318 && c[k + 1] == 0xB1CA && (c[k + 2] & 0xFF00) == 0x6D00 && c[k + 3] == 0x4CDF && c[k + 5] == 0x4E75) { c[k + 5] = 0xAFFD; hits++; k += 5; }
+        if (hits) Log("CODE %d: a routine that decrypts code now clears the caches\n", r->id);
+    }
     CacheClearE((APTR)RL(r->h), r->len, CACRF_ClearI | CACRF_ClearD);   /* it may be code (CODE, MDEF, the game's own loader): 040/060 copyback */
     MMSetFlags(r->h, MPF_RSRC | ((r->attrs & 0x04) ? MPF_LOCK : 0) | ((r->attrs & 0x20) ? MPF_PURGE : 0), 0);
     return StubPatch(r, f);
