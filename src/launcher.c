@@ -182,6 +182,10 @@ static int ChooseFrom(const char *title, Item *it, int n)
     UWORD fh = Scr->Font->ta_YSize;
     int i, sel = -1, done = 0, bw = 90, ww = 380, lh = fh * 10 + 4;
     ULONG s0 = 0, m0 = 0;
+    static char ttl[160];
+    sprintf(ttl, "%.120s (double-click)", title);
+    i = TextLength(&Scr->RastPort, (STRPTR)ttl, strlen(ttl)) + 90;   /* the whole title readable */
+    if (i > ww) ww = i < Scr->Width - 40 ? i : Scr->Width - 40;
     ListInit(&l);
     for (i = 0; i < n; i++) { it[i].n.ln_Name = it[i].name; AddTail(&l, &it[i].n); }
     if (!(g = CreateContext(&gl))) return -1;
@@ -196,9 +200,12 @@ static int ChooseFrom(const char *title, Item *it, int n)
     ng.ng_LeftEdge = ww - 8 - bw; ng.ng_GadgetText = (UBYTE *)"Cancel"; ng.ng_GadgetID = G_CANCEL;
     g = CreateGadget(BUTTON_KIND, g, &ng, TAG_DONE);
     if (!g) { FreeGadgets(gl); return -1; }
-    w = OpenWindowTags(0, WA_Left, Win ? Win->LeftEdge + 20 : 60, WA_Top, Win ? Win->TopEdge + 20 : 40,
+    i = Win ? Win->LeftEdge + 20 : 60;                  /* on the screen, whole */
+    if (i + ww + 24 > Scr->Width) i = Scr->Width - ww - 24;
+    if (i < 0) i = 0;
+    w = OpenWindowTags(0, WA_Left, i, WA_Top, Win ? Win->TopEdge + 20 : 40,
                        WA_InnerWidth, ww, WA_InnerHeight, 6 + lh + 6 + fh + 6 + 8,
-                       WA_Title, (ULONG)title, WA_Gadgets, (ULONG)gl, WA_PubScreen, (ULONG)Scr,
+                       WA_Title, (ULONG)ttl, WA_Gadgets, (ULONG)gl, WA_PubScreen, (ULONG)Scr,
                        WA_DragBar, TRUE, WA_DepthGadget, TRUE, WA_CloseGadget, TRUE, WA_Activate, TRUE,
                        WA_IDCMP, IDCMP_CLOSEWINDOW | IDCMP_REFRESHWINDOW | LISTVIEWIDCMP | BUTTONIDCMP, TAG_DONE);
     if (!w) { FreeGadgets(gl); return -1; }
@@ -336,35 +343,68 @@ static void AddFromImage(void)
         AddFrom(img, "Choose the game's folder on the image");
 }
 
+/* Is there a Mac CD in drive d? 0 yes; otherwise why holds the reason in plain words.
+ * MacBrowse ERRTOOUT puts its "MacBrowse: ..." error line in the output file. */
+static int MacCDIn(const char *d, char *why)
+{
+    static char cmd[200], line[160];
+    BPTR fh;
+    int rc;
+    sprintf(cmd, "MacBrowse \"%s\" INFO ERRTOOUT", d);
+    rc = RunWait(cmd, "T:ExecintoshCD.txt");
+    why[0] = 0;
+    if (rc && (fh = Open((STRPTR)"T:ExecintoshCD.txt", MODE_OLDFILE))) {
+        while (FGets(fh, (STRPTR)line, sizeof line))
+            if (!strncmp(line, "MacBrowse: ", 11)) {
+                char *e;
+                strncpy(why, line + 11, 100); why[100] = 0;
+                if ((e = strchr(why, '\n'))) *e = 0;
+            }
+        Close(fh);
+    }
+    DeleteFile((STRPTR)"T:ExecintoshCD.txt");
+    if (!rc) return 0;
+    if (strstr(why, "no disk")) strcpy(why, "no CD in the drive");
+    else if (strstr(why, "HFS")) strcpy(why, "this CD has no Mac part (the PC version?)");
+    else if (!why[0]) strcpy(why, "MacBrowse could not read it");
+    return 1;
+}
+
 /* Add from CD: the CD drives are the mounted devices with 2048-byte blocks (CD0: and the like).
- * MacBrowse reads the Mac CD in one straight from the drive, whatever its filesystem makes of it. */
+ * MacBrowse reads the Mac CD in one straight from the drive, whatever its filesystem makes of it.
+ * Every drive is tried: the one with the Mac CD in it is used, so nobody needs to know its name. */
 static void AddFromCD(void)
 {
-    static Item drv[8];
-    static char d[48], cmd[200];
+    static Item drv[8], mac[8];
+    static char why[128], msg[1200];
     struct DosList *dl;
-    int n = 0, i;
+    int n = 0, i, nm;
     dl = LockDosList(LDF_DEVICES | LDF_READ);
     while (n < 8 && (dl = NextDosEntry(dl, LDF_DEVICES))) {
         struct FileSysStartupMsg *fs = (struct FileSysStartupMsg *)BADDR(dl->dol_misc.dol_handler.dol_Startup);
         struct DosEnvec *de;
-        UBYTE *nm = BADDR(dl->dol_Name);
+        UBYTE *nam = BADDR(dl->dol_Name);
         if ((ULONG)fs < 1024 || !TypeOfMem(fs) || !(de = BADDR(fs->fssm_Environ)) || !TypeOfMem(de)) continue;
-        if (de->de_TableSize < DE_SIZEBLOCK || de->de_SizeBlock != 512 || !nm || nm[0] > 30) continue;   /* 512 longwords: 2048 bytes */
-        memcpy(drv[n].name, nm + 1, nm[0]); strcpy(drv[n].name + nm[0], ":");
+        if (de->de_TableSize < DE_SIZEBLOCK || de->de_SizeBlock != 512 || !nam || nam[0] > 30) continue;   /* 512 longwords: 2048 bytes */
+        memcpy(drv[n].name, nam + 1, nam[0]); strcpy(drv[n].name + nam[0], ":");
         n++;
     }
     UnLockDosList(LDF_DEVICES | LDF_READ);
     if (!n) { Ask("OK", "There is no CD drive (CD0: or the like) mounted.%s", ""); return; }
-    i = n == 1 ? 0 : ChooseFrom("Choose the CD drive", drv, n);
-    if (i < 0) return;
-    strcpy(d, drv[i].name);
     for (;;) {
-        sprintf(cmd, "MacBrowse \"%s\" INFO >NIL:", d);
-        if (RunWait(cmd, "NIL:") == 0) break;
-        if (Ask("Retry|Cancel", "There is no Mac CD in %s.\nPut the game's Mac CD in and click Retry.", d) != 1) return;
+        msg[0] = 0;
+        for (i = nm = 0; i < n; i++) {
+            if (!MacCDIn(drv[i].name, why)) mac[nm++] = drv[i];
+            else sprintf(msg + strlen(msg), "\n%s %s", drv[i].name, why);
+        }
+        if (nm) break;
+        if (Ask("Retry|Cancel", "There is no Mac CD in the CD drive:%s\n\n"
+                "Execintosh runs Mac programs only. Put the game's Mac CD in\n"
+                "and click Retry.", msg) != 1) return;
     }
-    AddFrom(d, "Choose the game's folder on the CD");
+    i = nm == 1 ? 0 : ChooseFrom("There is a Mac CD in each: which one?", mac, nm);
+    if (i < 0) return;
+    AddFrom(mac[i].name, "Choose the game's folder on the CD");
 }
 
 static void AddFromFolder(void)
@@ -372,7 +412,7 @@ static void AddFromFolder(void)
     static char dir[300], cmd[1000], cdimg[300], src[300];
     BPTR l, gl, up;
     struct FileInfoBlock *fib;
-    int n = 0, i, cd, appl = 0;
+    int n = 0, i, cd, appl = 0, pc = 0;
     if (!FileReq("Choose the game's Mac folder", 1, dir, sizeof dir)) return;
     if (!(l = Lock((STRPTR)dir, ACCESS_READ))) return;
     if (!(fib = AllocDosObject(DOS_FIB, 0))) { UnLock(l); return; }
@@ -390,6 +430,7 @@ static void AddFromFolder(void)
             char *s = (char *)fib->fib_FileName;
             int ln = strlen(s), a;
             if (fib->fib_DirEntryType > 0 || s[0] == '.' || (ln > 5 && (!stricmp(s + ln - 5, ".info") || !stricmp(s + ln - 5, ".rsrc")))) continue;
+            if (ln > 4 && (!stricmp(s + ln - 4, ".exe") || !stricmp(s + ln - 4, ".com") || !stricmp(s + ln - 4, ".bat"))) pc++;
             a = !strncmp((char *)fib->fib_Comment, "APPL", 4);
             if (appl && !a) continue;
             if (a && !appl) { appl = 1; n = 0; }
@@ -398,8 +439,14 @@ static void AddFromFolder(void)
     }
     FreeDosObject(DOS_FIB, fib);
     UnLock(l);
+    if (!appl && pc) {
+        Ask("OK", "%s\nholds a PC (DOS or Windows) game: its programs end in .EXE.\n"
+            "Execintosh runs Mac programs only: it needs the Mac version of the game.", dir);
+        return;
+    }
     if (!n) { Ask("OK", "There are no files in\n%s", dir); return; }
-    i = (n == 1 && appl) ? 0 : ChooseFrom("Choose the program that starts the game", Its, n);
+    i = (n == 1 && appl) ? 0 : ChooseFrom(appl ? "Choose the program that starts the game"
+                                             : "Nothing is marked as a Mac program: choose one", Its, n);
     if (i < 0) return;
     if (!(cd = NeedsCD(Its[i].name))) return;
     if (cd == 1 && !FileReq("Choose the game's CD image (or its drawer)", 0, cdimg, sizeof cdimg)) return;

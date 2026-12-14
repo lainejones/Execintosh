@@ -168,8 +168,10 @@ Step by step: from the Mac CD in the CD drive
 
 1. Put the game's Mac CD in the Amiga's CD drive. (Workbench may show it as an unreadable disk, or
    by its Mac name; either is fine.)
-2. Double-click Execintosh in the Execintosh drawer and click Add from CD.... With more
-   than one CD drive, a list asks which one.
+2. Double-click Execintosh in the Execintosh drawer and click Add from CD.... Every CD drive
+   is looked at and the one with a Mac CD in it is used. If there is none, it says why for each
+   drive: no CD in it, or a CD without a Mac part (a PC-only CD, such as the DOS version of
+   a game).
 3. A list shows the folders on the CD. From here on it is the same as from an image (steps 5 to 9
    below). If the game needs its CD while it plays, answer Yes: the game then reads it from the
    drive, so leave the CD in when you play.
