@@ -15,6 +15,7 @@
 #include <exec/memory.h>
 #include <dos/dos.h>
 #include <dos/rdargs.h>
+#include <dos/dostags.h>
 #include <devices/timer.h>
 #include <proto/exec.h>
 #include <proto/dos.h>
@@ -30,7 +31,7 @@
 #include "mac.h"
 
 extern struct ExecBase *SysBase;
-static const char Version[] __attribute__((used)) = "$VER: Execintosh 0.11.3 (14.12.2026)";
+static const char Version[] __attribute__((used)) = "$VER: Execintosh 0.11.4 (14.12.2026)";
 
 ULONG MacA5, MacStackLo, MacStackHi;
 ULONG PollLo, PollHi;           /* the running stack, for the VBlank poll (entry.s, thread.c) */
@@ -250,6 +251,49 @@ static ULONG GetFPCR(void) { register ULONG d0 __asm("d0"); __asm volatile(".wor
 static void SetFPCR(ULONG v) { register ULONG d0 __asm("d0") = v; __asm volatile(".word 0xF200,0x9000" : : "r"(d0)); }
 static void RestoreFPCR(void) { if (HaveFPCR) { SetFPCR(OldFPCR); HaveFPCR = 0; } }
 
+/* The low memory is not kept free. With ReserveLow next to Execintosh (it is in the package), offer to
+ * reserve it now: ReserveLow puts its small module into memory and restarts the Amiga, and from then on
+ * the memory is free at every reset until the Amiga is switched off. If ReserveLow comes back, it did
+ * not restart: its own words say why. */
+static void ReserveAndRestart(void)
+{
+    static const char *how = "Put ReserveLow (or PrepareEmul) at the start of S:Startup-Sequence.";
+    struct EasyStruct es = { sizeof(struct EasyStruct), 0, (UBYTE *)"Execintosh",
+        (UBYTE *)"Execintosh needs the lowest memory of the Amiga kept free from the start,\n"
+                 "as ShapeShifter does: the Mac's own variables go there.\n\n"
+                 "Execintosh can reserve it now with ReserveLow and restart the Amiga.\n"
+                 "It then stays reserved until the Amiga is switched off. To have it\n"
+                 "every time, put ReserveLow at the start of S:Startup-Sequence.",
+        (UBYTE *)"Reserve and restart|Cancel" };
+    BPTR l = Lock((STRPTR)"PROGDIR:ReserveLow", ACCESS_READ), in, out;
+    char msg[400], txt[300], cmd[300];
+    LONG n;
+    /* (by its full name: the Shell that SystemTags starts has no PROGDIR: of its own) */
+    if (l && !NameFromLock(l, (STRPTR)cmd + 1, sizeof cmd - 2)) { UnLock(l); l = 0; }
+    if (!l) {
+        sprintf(msg, "Execintosh needs the low 8 KB of memory reserved at boot.\n%s", how);
+        Say(msg);
+        return;
+    }
+    UnLock(l);
+    if (!EasyRequestArgs(0, &es, 0, 0)) return;
+    in = Open((STRPTR)"NIL:", MODE_OLDFILE);
+    out = Open((STRPTR)"T:ExecintoshRL.txt", MODE_NEWFILE);
+    cmd[0] = '"'; strcat(cmd, "\"");
+    SystemTags((STRPTR)cmd, SYS_Input, (ULONG)in, SYS_Output, (ULONG)out, TAG_DONE);
+    if (in) Close(in);
+    if (out) Close(out);
+    txt[0] = 0;                                 /* still here: it did not restart */
+    if ((out = Open((STRPTR)"T:ExecintoshRL.txt", MODE_OLDFILE))) {
+        n = Read(out, txt, sizeof txt - 1);
+        txt[n > 0 ? n : 0] = 0;
+        Close(out);
+    }
+    DeleteFile((STRPTR)"T:ExecintoshRL.txt");
+    sprintf(msg, "The low memory could not be reserved:\n\n%s\n%s", txt[0] ? txt : "(ReserveLow said nothing)\n", how);
+    Say(msg);
+}
+
 static int CheckMachine(void)
 {
     struct MemHeader *chip;
@@ -267,8 +311,7 @@ static int CheckMachine(void)
     chip = (struct MemHeader *)FindName(&SysBase->MemList, "chip memory");
     Permit();
     if (!chip || (ULONG)chip < LM_END) {
-        Say("Execintosh needs the low 8 KB of memory reserved at boot:\n"
-            "put ReserveLow (or PrepareEmul) at the start of S:Startup-Sequence.");
+        ReserveAndRestart();
         return 0;
     }
     return 1;
