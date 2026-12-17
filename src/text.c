@@ -652,7 +652,7 @@ int TextDraw(const UBYTE *s0, int n0)
  * straight into the screen buffer in colour col, top-left at (x, y), clipped to the TextClip box;
  * returns the width. Font: Chicago 12, the Mac's menu font, from FONTS:Mac when there; otherwise
  * family 0's Amiga stand-in (helvetica) at size, bold if face & 1. */
-extern UBYTE *Screen;
+#define Screen (*ScreenP())
 int TextClipL = 0, TextClipT = 0, TextClipR = 640, TextClipB = 480;
 /* size: 13 = the menu font; family * 256 + size = that Mac font (a control drawn in its window's font) */
 #define RAWFAM(size) ((size) >= 256 ? (size) >> 8 : 0)

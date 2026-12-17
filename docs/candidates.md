@@ -13,7 +13,7 @@ The scan found 1217 68k applications, 91 fat ones and 73 PowerPC-only ones. The 
 `ref/mac-collection-cpu.tsv`, with one line per application: folder, file, application, class
 and the number of CODE resources.
 
-## Status in 0.11.2 (2026-12-12)
+## Status in 0.11.5 (2026-12-17)
 
 Run with Execintosh by now, from this collection or its sources:
 
@@ -21,10 +21,16 @@ Run with Execintosh by now, from this collection or its sources:
 |---|---|
 | Civilization, Colonization, Railroad Tycoon | run to their maps; Civilization to the city screen |
 | Civilization II (68K build on its CD) | a new game to the map and the first city |
-| Lemmings 1.4.2 | plays, with music |
+| Lemmings 1.4.2, Xmas Lemmings, Holiday Lemmings 1993 | play |
+| Oh No! More Lemmings | asks for a number from its manual; the demo plays |
+| Lode Runner: The Legend Returns 1.0 and 1.1.4, and the 1984 Lode Runner | play |
+| Oids 1.3, Beyond Dark Castle (neither in this collection) | play |
+| Pirates! (the original) | a new career through the story and the opening duel |
+| The Secret of Monkey Island | intro, walking about the harbour |
 | Gauntlet | runs its first level, with sound and speech; the controls are not worked out yet |
-| Defender of the Crown | runs with music to the map and its menus; start it with `SIZE=512x342` |
-| The King of Chicago | plays; start it with `SIZE=512x342` |
+| Defender of the Crown | runs with music to the map and its menus |
+| The King of Chicago | plays |
+| Goblins 3 (1.00) | the first level plays, with music; saves and loads |
 | Marathon 1.2, Marathon 2, Marathon Infinity | play (Marathon 2 with music) |
 | The Ultimate DOOM | plays, sound effects (no music: QuickTime) |
 | Dark Castle 3.0.2, Maelstrom 1.0 | play, with sound |
@@ -36,8 +42,8 @@ Run with Execintosh by now, from this collection or its sources:
 | Dark Forces Special Edition (CD image; needs `HEAP=8192`) | intro, menus, first mission |
 | X-Wing (CD) | intro, concourse, Proving Ground flight |
 
-Next candidates, nearest first: Beyond Dark Castle (Dark Castle's engine), Pirates! (the original),
-The Secret of Monkey Island, Comanche (fat, its image reads since MacBrowse 1.4).
+Next candidates: Monkey Island 2 (a disk image, not started yet), Comanche (fat, its image reads since
+MacBrowse 1.4).
 
 "Fits" says how close a game is to what already runs. Warcraft I and II, The Settlers II and
 SimCity 2000 are 2D games on QuickDraw and the Window/Dialog/Sound Managers, with some direct

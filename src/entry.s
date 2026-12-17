@@ -253,7 +253,13 @@ CrashStackTop:	ds.l	4
 		xref	_MacA5
 
 ; ULONG Call68k(addr, a0, a1, d0): call Mac code as a subroutine (A5 = Mac A5), result d0
-_Call68k:	movem.l	d2-d7/a2-a6,-(sp)
+		xref	_DepthOn
+		xref	_DepthStale
+		xref	_DepthOut
+_Call68k:	tst.l	_DepthOn		; what a trap drew so far goes to the program's low-colour screen
+		beq.s	.nd
+		jsr	_DepthOut
+.nd:		movem.l	d2-d7/a2-a6,-(sp)
 		move.l	4+44(sp),a2
 		move.l	8+44(sp),a0
 		move.l	12+44(sp),a1
@@ -261,11 +267,15 @@ _Call68k:	movem.l	d2-d7/a2-a6,-(sp)
 		move.l	_MacA5,a5
 		jsr	(a2)
 		movem.l	(sp)+,d2-d7/a2-a6
+		move.l	_DepthOn,_DepthStale
 		rts
 
 ; ULONG Call68kStack(addr, args, nbytes): push nbytes of arguments (Pascal order as laid out in
 ; memory: lowest address = last pushed) and call a Pascal routine, which pops them
-_Call68kStack:	movem.l	d2-d7/a2-a6,-(sp)
+_Call68kStack:	tst.l	_DepthOn
+		beq.s	.nd
+		jsr	_DepthOut
+.nd:		movem.l	d2-d7/a2-a6,-(sp)
 		move.l	4+44(sp),a2
 		move.l	8+44(sp),a3
 		move.l	12+44(sp),d2
@@ -281,6 +291,7 @@ _Call68kStack:	movem.l	d2-d7/a2-a6,-(sp)
 		move.l	(sp),d0			; a Pascal function's result (if the caller left room for one)
 		move.l	d3,sp
 		movem.l	(sp)+,d2-d7/a2-a6
+		move.l	_DepthOn,_DepthStale
 		rts
 
 ; void Call68kRegs(addr, regs): call 68k code with d0-d7/a0-a4/a6 from regs[0..12], regs[14]

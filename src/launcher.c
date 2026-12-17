@@ -143,7 +143,7 @@ static void Play(int i)
         if (OpenWorkbenchObject((STRPTR)p, TAG_DONE)) return;
     }
     {   /* no workbench.library 44 (OS 3.1): run it from a Shell with its tool types */
-        static const char *keys[] = { "DIR", "HEAP", "PEER", "NETPORT", "LOG", "APP", "CD", "CUE", 0 };
+        static const char *keys[] = { "DIR", "HEAP", "PEER", "NETPORT", "LOG", "APP", "CD", "CUE", "SIZE", "MODEID", "DEPTH", 0 };
         static char cmd[900];
         struct DiskObject *d = GetDiskObject((STRPTR)p);
         BPTR in, out;
@@ -155,7 +155,7 @@ static void Play(int i)
                 if (v && *v && strlen(cmd) + strlen((char *)v) < 860) sprintf(cmd + strlen(cmd), " %s=\"%s\"", keys[k], (char *)v);
             }
             {   /* and the switches */
-                static const char *sw[] = { "WINDOW", "VRAM", "VRAMLOCK", 0 };
+                static const char *sw[] = { "WINDOW", "VRAM", "VRAMLOCK", "MEM24", 0 };
                 for (k = 0; sw[k]; k++)
                     if (FindToolType(d->do_ToolTypes, (STRPTR)sw[k]) && strlen(cmd) < 880) sprintf(cmd + strlen(cmd), " %s", sw[k]);
             }

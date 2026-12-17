@@ -642,7 +642,19 @@ int MemInit(ULONG size)
      * here, so the room is never used) */
     HeapAlloc = size + 0x10000;
     { extern ULONG Mem24; HeapLo = (ULONG)AllocMem(HeapAlloc, MEMF_ANY | MEMF_CLEAR | Mem24); }
-    if (!HeapLo) return 0;
+    if (!HeapLo) {
+        /* not in one piece: the largest piece there is, when it is not much smaller. A program started by
+         * a starter program (Beyond Dark Castle) comes second, and AmigaOS keeps small blocks of its own
+         * where the first heap was */
+        extern ULONG Mem24;
+        ULONG big = AvailMem(MEMF_ANY | MEMF_LARGEST | Mem24), want = size;
+        size = big > 0x90000 ? (big - 0x90000) & ~0xFFFFUL : 0;        /* (the 64 KB above, and half a MB for the rest) */
+        if (size > want || size < want / 4 * 3) return 0;
+        HeapAlloc = size + 0x10000;
+        HeapLo = (ULONG)AllocMem(HeapAlloc, MEMF_ANY | MEMF_CLEAR | Mem24);
+        if (!HeapLo) return 0;
+        Log("the Mac heap is %lu KB, not %lu: that is the largest piece of free memory\n", size / 1024, want / 1024);
+    }
     HeapHi = HeapLo + size;
     WL(HeapLo, HeapHi);                 /* bkLim */
     WW(HeapLo + 0x16, MPBLOCK);         /* moreMast */

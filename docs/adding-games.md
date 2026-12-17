@@ -59,6 +59,11 @@ Pick the way that fits what you have:
 * **Files on a real Mac.** Copy them the same way, to a FAT card or stick or an SMB share, and use
   **Add from folder...**.
 
+* **A Mac installer** (Installer VISE): some run in Execintosh. Start the installer with Execintosh like
+  any program, press Return for its Install button, and it unpacks the game into a folder beside
+  itself; add that folder. Lode Runner: The Legend Returns 1.1.4 was installed this way. Its message
+  boxes have no text yet; Return closes them.
+
 Copying with a tool that does not know about `._` files (a ZIP made on Windows, for example) loses
 the resource forks. When in doubt, look for the `._` files on the Amiga before adding the game.
 
@@ -180,7 +185,7 @@ its CD, add `CDIMAGE Work:Images/game.cdr` (an image, or a drawer with the CD's 
 
 ### Images MacBrowse can read
 
-MacBrowse 1.5, MacMount and MacHFS-Handler come with Execintosh (from the MacBrowse project,
+MacBrowse 1.6, MacMount and MacHFS-Handler come with Execintosh (from the MacBrowse project,
 GPL-3.0, https://github.com/lainejones/MacBrowse). They read Mac disk images, and Mac disks in a
 drive (`CD0:`, or an exec device and unit such as `scsi.device/2`), without a Mac:
 

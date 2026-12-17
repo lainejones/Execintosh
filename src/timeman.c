@@ -9,6 +9,7 @@
 #include <devices/timer.h>
 #include <proto/exec.h>
 #include <proto/timer.h>
+#include <string.h>
 #include "mac.h"
 
 extern struct Device *TimerBase;
@@ -147,6 +148,7 @@ static void VBLRun(void)
 {
     ULONG now = RL(LM_Ticks);
     int i, k, n = (int)(now - VBLTicks);
+    UBYTE once[MAXVBL];
     if (n <= 0) return;
     {   /* far behind: no flood of catch-up runs - but a program that makes its sound a tick at a time
          * (the Mac sound buffer, the Sound Driver) loses every tick left out here as a hole in the
@@ -156,17 +158,28 @@ static void VBLRun(void)
         if (n > most) { VBLLate++; if (n > VBLLateMost) VBLLateMost = n; n = most; }
     }
     VBLTicks = now;
+    memset(once, 0, sizeof once);
     for (k = 0; k < n; k++) {
         extern void SoundHWTick(void), SoundDrvTick(void);
         SoundDrvTick();                                 /* the Sound Driver's own retrace work comes first */
         for (i = 0; i < MAXVBL; i++) {
             ULONG t = VBL[i];
             WORD c;
-            if (!t || !RL(t + 6)) continue;
+            if (!t || !RL(t + 6) || once[i]) continue;
             c = SW(t + 10);
             if (c <= 0) continue;                       /* inactive until the program sets the count */
+            if (DepthOn && k >= 2 && c >= 2) continue;  /* (see below: a rest of 5 ticks is at least 3 polls) */
             WW(t + 10, --c);
-            if (!c) Call68k(RL(t + 6), t, 0, 0);
+            if (!c) {
+                Call68k(RL(t + 6), t, 0, 0);
+                /* it wants to rest some ticks: not again while ticks are made up, and the ticks that pass
+                 * while one trap draws do not all count. On a Mac the program's own code runs in between,
+                 * and counts on it: Beyond Dark Castle changes its two picture buffers here and has 5 ticks
+                 * to show one and take its drawings back. Changed twice before that was done, the list of
+                 * drawings grew over its end: a hang or a crash, now and then. (Only with DEPTH=: programs
+                 * of the first Macs; others may keep music in such a task) */
+                if (DepthOn && VBL[i] == t && SW(t + 10) >= 3) once[i] = 1;
+            }
         }
         SoundHWTick();                                  /* what a VBL task put in the Mac sound buffer */
     }

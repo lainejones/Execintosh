@@ -31,7 +31,7 @@
 #include "mac.h"
 
 extern struct ExecBase *SysBase;
-static const char Version[] __attribute__((used)) = "$VER: Execintosh 0.11.4 (14.12.2026)";
+static const char Version[] __attribute__((used)) = "$VER: Execintosh 0.11.5 (17.12.2026)";
 
 ULONG MacA5, MacStackLo, MacStackHi;
 ULONG PollLo, PollHi;           /* the running stack, for the VBlank poll (entry.s, thread.c) */
@@ -197,11 +197,12 @@ void TimeCheck(void)
 unsigned long long RunT0;
 unsigned long long ProfNow(void);
 ULONG EClockFreq(void);
+static char ChainName[64];      /* the program that takes over when this one ends (ChainTo) */
 static void QuitCheck(void)
 {
     extern int InputSeen, LastMissVol; extern char LaunchWanted[], LastMiss[];
     ULONG secs = (ULONG)((ProfNow() - RunT0) / EClockFreq());
-    if (TimedOut || InputSeen || secs >= 20) return;
+    if (TimedOut || InputSeen || secs >= 20 || ChainName[0]) return;   /* (a starter program's end is as it should be) */
     Log("the program ended by itself after %lu s without any input\n", secs);
     if (LaunchWanted[0])
         sprintf(QuitNote, "The Mac program ended by itself within %lu seconds.\n\n"
@@ -219,6 +220,89 @@ static void QuitCheck(void)
         sprintf(QuitNote, "The Mac program ended by itself within %lu seconds,\nbefore any key or mouse click.\n\n"
                           "A file or its CD may be missing, or it needs something\nExecintosh does not have yet. "
                           "To find out, start it with\nLOG=RAM:Execintosh.log and look at the end of that file.", secs + 1);
+}
+/* a starter program: the program it launches takes its place. Execintosh cleans up, ends, and runs itself
+ * again with APP= the new one, the other options and the screen of the first */
+static LONG WantDepth;
+static char OrigLine[2048];
+int ChainTo(const char *name)
+{
+    char p[400];
+    BPTR l;
+    if (!stricmp(name, AppName) || strlen(name) > 31) return 0;
+    strcpy(p, AppDir); AddPart((STRPTR)p, (STRPTR)name, sizeof p - 8); strcat(p, ".rsrc");
+    if (!(l = Lock((STRPTR)p, ACCESS_READ))) {
+        char a[40];
+        sprintf(a, "._%s", name);
+        strcpy(p, AppDir); AddPart((STRPTR)p, (STRPTR)a, sizeof p);
+        if (!(l = Lock((STRPTR)p, ACCESS_READ))) return 0;
+    }
+    UnLock(l);
+    strcpy(ChainName, name);
+    return 1;
+}
+static void ChainRun(void)
+{
+    extern int WantW, WantH;
+    static char cmd[2600];
+    char me[300], *s = OrigLine, *d;
+    const char *nm;
+    char cli[108];
+    BPTR in, out;
+    if (!NameFromLock(GetProgramDir(), (STRPTR)me, sizeof me)) return;
+    if (FromWB) nm = (const char *)_WBenchMsg->sm_ArgList->wa_Name;
+    else { if (!GetProgramName((STRPTR)cli, sizeof cli)) strcpy(cli, "Execintosh"); nm = (const char *)FilePart((STRPTR)cli); }
+    AddPart((STRPTR)me, (STRPTR)nm, sizeof me);
+    sprintf(cmd, "\"%s\" ", me);
+    d = cmd + strlen(cmd);
+    while (*s && *s != '\n') {          /* the options again, without APP= */
+        char *e = s;
+        int q = 0;
+        while (*e == ' ') e++;
+        s = e;
+        while (*e && *e != '\n' && (q || *e != ' ')) { if (*e == '"') q = !q; e++; }
+        if (e > s && strnicmp(s, "APP=", 4) && strnicmp(s, "\"APP=", 5)) { memcpy(d, s, e - s); d += e - s; *d++ = ' '; }
+        s = e;
+    }
+    sprintf(d, "APP=\"%s\"", ChainName);
+    if (!WantDepth && ScrBits != 8) sprintf(d + strlen(d), " DEPTH=%d", ScrBits);
+    if (WantW > 0 && !strstr(cmd, "SIZE=")) sprintf(d + strlen(d), " SIZE=%dx%d", WantW, WantH);
+    if (!FromWB) { SystemTags((STRPTR)cmd, NP_StackSize, 65536, TAG_DONE); return; }
+    in = Open((STRPTR)"NIL:", MODE_OLDFILE);
+    out = Open((STRPTR)"CON:20/30/600/120/Execintosh/AUTO/CLOSE/WAIT", MODE_NEWFILE);
+    if (SystemTags((STRPTR)cmd, SYS_Input, (ULONG)in, SYS_Output, (ULONG)out, SYS_Asynch, TRUE, NP_StackSize, 65536, TAG_DONE) == -1) {
+        if (in) Close(in);
+        if (out) Close(out);
+    }
+}
+
+/* the Mac screen a program needs, when no SIZE= or DEPTH= says otherwise: known by its creator code (the
+ * first long of its 'BNDL') */
+static void ScreenFor(void)
+{
+    static const struct { ULONG creator; UWORD bits, w, h; } known[] = {
+        { 0x4F696473, 4, 0, 0 },            /* 'Oids': 2 or 16 colours */
+        { 0x6463326A, 1, 512, 342 },        /* 'dc2j' Beyond Dark Castle: 2 colours, rows of 64 bytes */
+        { 0x44464452, 0, 512, 342 },        /* 'DFDR' Defender of the Crown */
+        { 0x4B494E47, 0, 512, 342 },        /* 'KING' The King of Chicago */
+    };
+    extern int WantW, WantH;
+    static const WORD ids[] = { 128, 132, 0 };
+    int i, k;
+    ScrBits = WantDepth == 1 || WantDepth == 4 ? WantDepth : 8;
+    if (WantDepth && ScrBits != WantDepth && WantDepth != 8) Log("DEPTH=%ld: only 1, 4 and 8 are there\n", WantDepth);
+    for (i = 0; i < 3; i++) {
+        MacHandle h = ResGet(0x424E444C, ids[i], 1);
+        ULONG c;
+        if (!h || !RL(h) || MMGetHandleSize(h) < 4) continue;
+        c = RL(RL(h));
+        for (k = 0; k < (int)(sizeof known / sizeof known[0]); k++) if (known[k].creator == c) {
+            if (known[k].bits && !WantDepth) ScrBits = known[k].bits;
+            if (known[k].w && !WantW && !WantH) { WantW = known[k].w; WantH = known[k].h; }
+            Log("this program is known: screen %dx%d, %d bits\n", WantW ? WantW : 640, WantH ? WantH : 480, ScrBits);
+        }
+        return;
+    }
 }
 unsigned long long ProfNow(void)
 {
@@ -468,7 +552,7 @@ static int SetIcon(const char *cd, LONG *heap)
 }
 int main(void)
 {
-    static LONG args[25];
+    static LONG args[26];
     struct RDArgs *rda;
     ULONG heap = 16 * 1024, above, below, jtsize, jtoff, code0;
     MacHandle h0;
@@ -482,7 +566,7 @@ int main(void)
         int n;
         static char tt[512];
         if (_WBenchMsg) {               /* Workbench: Execintosh's own tool types make the argument line */
-            static const char *keys[] = { "DIR", "HEAP", "PEER", "NETPORT", "LOG", "TIME", "SCRIPT", "SHOTS", "TRACEAT", "APP", "CD", "CUE", "SIZE", "MODEID", 0 };
+            static const char *keys[] = { "DIR", "HEAP", "PEER", "NETPORT", "LOG", "TIME", "SCRIPT", "SHOTS", "TRACEAT", "APP", "CD", "CUE", "SIZE", "MODEID", "DEPTH", 0 };
             static const char *sw[] = { "TRACE", "STRICT", "PROF", "WINDOW", "VRAM", "VRAMLOCK", "MEM24", 0 };
             struct Library *IconBase = OpenLibrary("icon.library", 36);
             struct WBArg *wa = _WBenchMsg->sm_ArgList;
@@ -512,11 +596,12 @@ int main(void)
         memcpy(line, a ? (char *)a : "", n);
         if (!n || line[n - 1] != '\n') line[n++] = '\n';
         line[n] = 0;
+        strcpy(OrigLine, line);
         if (!src) return 20;
         src->RDA_Source.CS_Buffer = line;
         src->RDA_Source.CS_Length = n;
         src->RDA_Source.CS_CurChr = 0;
-        rda = ReadArgs("DIR,HEAP/K/N,TRACE/S,TIME/K/N,STRICT/S,LOG/K,SCRIPT/K,SHOTS/K/N,TRACEAT/K/N,PROF/S,PEER/K,NETPORT/K/N,APP/K,CD/K,CUE/K,SETICON/S,DRAWERNAME/S,LAUNCHER/S,GAMENAME/S,WINDOW/S,SIZE/K,VRAM/S,MODEID/K,VRAMLOCK/S,MEM24/S", args, src);
+        rda = ReadArgs("DIR,HEAP/K/N,TRACE/S,TIME/K/N,STRICT/S,LOG/K,SCRIPT/K,SHOTS/K/N,TRACEAT/K/N,PROF/S,PEER/K,NETPORT/K/N,APP/K,CD/K,CUE/K,SETICON/S,DRAWERNAME/S,LAUNCHER/S,GAMENAME/S,WINDOW/S,SIZE/K,VRAM/S,MODEID/K,VRAMLOCK/S,MEM24/S,DEPTH/K/N", args, src);
         if (!rda) {
             char m[200];
             Fault(IoErr(), (STRPTR)"Execintosh", (STRPTR)m, sizeof m);
@@ -668,6 +753,7 @@ int main(void)
             WantW = w; WantH = h;
         }
     }
+    WantDepth = args[25] ? *(LONG *)args[25] : 0;
     FreeArgs(rda); FreeDosObject(DOS_RDARGS, rda);   /* (our own RDArgs: FreeArgs leaves it) */
 
     if (!CheckMachine()) { FileCleanup(); return 20; }
@@ -733,6 +819,7 @@ int main(void)
            heap, HeapLo, MacA5, below, above, StackSize / 1024);
     CacheClearU();
 
+    ScreenFor();
     DisplayOpen();
     Me = FindTask(0);
     OldTrapCode = Me->tc_TrapCode;
@@ -775,5 +862,7 @@ out:
     FileCleanup();                          /* (again after out_heap: it does nothing the second time) */
     CloseDevice((struct IORequest *)&TimeReq);
     if (LogFH) Close(LogFH);
+    LogFH = 0;
+    if (ChainName[0]) ChainRun();
     return rc;
 }

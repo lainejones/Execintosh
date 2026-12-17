@@ -1,7 +1,7 @@
 # Start options
 
 ```
-Execintosh [DIR] [APP=name] [CD=...] [HEAP=kbytes] [CUE=file.cue] [WINDOW] [SIZE=WxH|MAX] [MEM24] [VRAM|VRAMLOCK] [MODEID=hex] [PEER=host[:port]] [NETPORT=n] [LOG=file] [SETICON] [DRAWERNAME] [GAMENAME] [LAUNCHER]
+Execintosh [DIR] [APP=name] [CD=...] [HEAP=kbytes] [CUE=file.cue] [WINDOW] [SIZE=WxH|MAX] [DEPTH=1|4|8] [MEM24] [VRAM|VRAMLOCK] [MODEID=hex] [PEER=host[:port]] [NETPORT=n] [LOG=file] [SETICON] [DRAWERNAME] [GAMENAME] [LAUNCHER]
 ```
 
 * `DIR`: the drawer with the game. The default is the drawer Execintosh is in.
@@ -39,7 +39,12 @@ Execintosh [DIR] [APP=name] [CD=...] [HEAP=kbytes] [CUE=file.cue] [WINDOW] [SIZE
 * `SIZE` without `WINDOW`: a smaller Mac screen in the middle of the 640x480 screen.
   `SIZE=512x342` is the screen of the first Macs. Black-and-white programs written for it that
   draw straight to the screen need it: without it Defender of the Crown sits in the top-left
-  corner and shows only part of its title.
+  corner and shows only part of its title. Execintosh knows Defender of the Crown, The King of
+  Chicago and Beyond Dark Castle and does this by itself.
+* `DEPTH`: the colours of the Mac screen: `DEPTH=1` is black and white, `DEPTH=4` is 16 colours,
+  and the default is 256. A few programs accept nothing else, and tell you to change the Monitors
+  control panel. Execintosh knows Beyond Dark Castle (black and white) and Oids (16 colours;
+  `DEPTH=1` works too) and does this by itself. `VRAM` does not go with it.
 * `MEM24`: takes the Mac's memory from below 16 MB. Programs of the 24-bit days that cut the top
   byte off addresses need it (The King of Chicago). It needs that much free memory there, so use
   a small `HEAP`, such as `HEAP=1024`.

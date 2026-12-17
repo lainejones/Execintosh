@@ -326,6 +326,7 @@ ULONG TrapDispatch(Regs *r)
         WatchPix("in", w, pc);
         return res;
     }
+    if (DepthOn) { res = TrapDispatch2(r, &w); DepthOut(); return res; }
     if (!ProfOn) return TrapDispatch2(r, &w);
     t0 = ProfNow();
     res = TrapDispatch2(r, &w);
@@ -350,6 +351,7 @@ static ULONG TrapDispatch2(Regs *r, UWORD *wout)
     Ring[RingPos].a0 = r->a[0]; Ring[RingPos].s0 = RL(sp); Ring[RingPos].s1 = RL(sp + 4);
     RingPos = (RingPos + 1) & (RING - 1);
     r->extra = 0;
+    DepthStale = DepthOn;
     if (w == 0xAFFD) { CacheClearU(); r->pc = RL(sp); return sp + 4; }     /* "clear the caches and rts": put in by LoadRef (res.c) at the end of a routine that decrypts code */
     if (PrivFlush) { PrivFlush = 0; CacheClearU(); }
     if (!(++TrapCalls & 1023)) TimeCheck();
@@ -605,7 +607,10 @@ static ULONG T_UnloadSeg(Regs *r, ULONG sp)
     return sp + 4;                                      /* keep everything loaded */
 }
 
-/* LaunchApplication (A0 = launch parameter block): no second program can be started beside the one
+/* LaunchApplication (A0 = launch parameter block). The first Macs' call (a name) never came back: the
+ * new program took the caller's place. Beyond Dark Castle's icon is such a starter for "BDC Data A".
+ * When that program is in the drawer, Execintosh ends here and starts again with it (main.c). Otherwise
+ * no second program can be started beside the one
  * running, so it fails with memFullErr and the caller carries on without it. Microsoft Excel 5.0
  * starts "Microsoft OLE Extension" this way when the file is in its folder; with the trap missing the
  * call went through the program's own segment-loader patch into nowhere and the Amiga reset */
@@ -613,10 +618,12 @@ char LaunchWanted[64];      /* the program the last LaunchApplication asked for 
 static ULONG T_LaunchApplication(Regs *r, ULONG sp)
 {
     ULONG pb = r->a[0], nm = 0;
+    int old;
     if (pb && !(pb & 1) && TypeOfMem((APTR)pb)) {
         if (RW(pb + 6) == 0x4C43) { ULONG fs = RL(pb + 16); if (fs && !(fs & 1) && TypeOfMem((APTR)fs)) nm = fs + 6; }   /* extended block: an FSSpec */
         else nm = RL(pb);                                                                           /* the old one: a name */
     }
+    old = nm && RW(pb + 6) != 0x4C43;
     LaunchWanted[0] = 0;
     if (nm && TypeOfMem((APTR)nm) && TypeOfMem((APTR)(nm + 63))) {      /* (only a name that lies in real memory) */
         int n = RB(nm), i, c = 0;
@@ -625,6 +632,10 @@ static ULONG T_LaunchApplication(Regs *r, ULONG sp)
         for (i = n; i > 0 && s[i] != ':'; i--) ;                 /* the last part of a path */
         for (i++; i <= n; i++) LaunchWanted[c++] = s[i] >= 32 && s[i] < 127 ? s[i] : '?';
         LaunchWanted[c] = 0;
+    }
+    if (old && LaunchWanted[0]) {
+        extern int ChainTo(const char *);
+        if (ChainTo(LaunchWanted)) { Log("LaunchApplication \"%s\": it takes this program's place\n", LaunchWanted); LaunchWanted[0] = 0; MacExit(0); }
     }
     Log("LaunchApplication \"%s\": not possible here, memFullErr\n", LaunchWanted);
     r->d[0] = (ULONG)(LONG)-108;
@@ -741,7 +752,7 @@ void TrapReport(void)
 void TrapCleanup(void)
 {
     if (TraceFH) { BPTR f = TraceFH; TraceFH = 0; Close(f); }
-    if (Stubs) FreeMem(Stubs, 1280 * 4);
+    if (Stubs) FreeMem(Stubs, 1280 * 4 + 32);     /* (the 32 were left behind at every run, right after the heap: no second 16 MB in one piece) */
     Stubs = 0;
 }
 

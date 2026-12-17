@@ -122,6 +122,18 @@ extern int ScrW, ScrH;
 #define SCRW ScrW
 #define SCRH ScrH
 
+/* depth.c: DEPTH=1 and 4, the program's own low-colour screen beside the 8-bit one (Screen) */
+extern UBYTE *Screen, *MacScreen;
+extern int ScrBits, DepthOn, DepthStale, MacRow;
+int DepthInit(UBYTE *screen, const UBYTE *near);
+void DepthFree(void);
+void DepthMark(int l, int t, int r, int b);
+void DepthIn(void);
+void DepthOut(void);
+static __inline UBYTE **ScreenP(void) { if (DepthStale) DepthIn(); return &Screen; }
+#define SCRBASE ((ULONG)(DepthOn ? MacScreen : Screen))     /* the screen's address and row length as the program sees them */
+#define SCRROW (DepthOn ? MacRow : SCRW)
+
 void SetTB(UWORD trap, TBProc p);
 void SetOS(UWORD trap, OSProc p);
 ULONG TrapDispatch(Regs *r);

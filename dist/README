@@ -24,11 +24,23 @@ Programs:
   Sid Meier's Pirates! Gold                 a new career: era, nationality, the sword duel, towns
                                             and taverns, sailing the Caribbean
   Lemmings (1.4.2)                          plays, with music
+  Xmas Lemmings (1.4.4), Holiday Lemmings 1993 (1.5.3)
+                                            play
+  Oh No! More Lemmings (1.0)                starts and asks for a number from its manual; its
+                                            demo plays
+  Lode Runner: The Legend Returns (1.0, 1.1.4)
+                                            the first level plays; 1.1.4 from its own Mac
+                                            installer, run in Execintosh
+  Lode Runner (the 1984 original)           plays
+  Oids (1.3)                                plays, in 16 colours
+  Beyond Dark Castle                        the Ante Room and the Computer Room play
+  Pirates! (1988)                           a new career through the story and the opening duel
+  The Secret of Monkey Island               intro, and walking about Melee Island's harbour
   Gauntlet                                  runs its first level, with sound and speech; the
                                             controls are not worked out yet
-  Defender of the Crown                     runs with music to the map and its menus; start it
-                                            with SIZE=512x342
-  The King of Chicago                       plays; start it with SIZE=512x342
+  Defender of the Crown                     runs with music to the map and its menus
+  The King of Chicago                       plays
+  Goblins 3 (1.00)                          the first level plays, with music; saves and loads
   Marathon (1.2)                            plays, with sound effects (no music)
   Marathon 2: Durandal                      plays, with music and sound
   Marathon Infinity                         plays
@@ -74,7 +86,7 @@ What you need
 * AmigaOS 3.1 or newer (tested mostly on 3.2) with a 68020 or better. A 68030 or 68060 is
   recommended.
 * The lowest 8 KB of memory kept free from boot: the Mac's global variables live there, as
-  for ShapeShifter. Put ReserveLow (it comes with ShapeShifter 3.20), PrepareEmul, RsrvWarm or
+  for ShapeShifter. Put ReserveLow (in the Execintosh drawer), PrepareEmul, RsrvWarm or
   RsrvCold at the start of S:Startup-Sequence; with the MMU libraries, MuMove4K PREPAREEMUL
   does it. Without one of them Execintosh offers to reserve it with the ReserveLow that comes
   in its drawer and restart the Amiga; it then stays reserved until the Amiga is switched off.
@@ -267,7 +279,7 @@ its CD, add CDIMAGE Work:Images/game.cdr (an image, or a drawer with the CD's fi
 
 Images MacBrowse can read
 
-MacBrowse 1.5, MacMount and MacHFS-Handler come with Execintosh (from the MacBrowse project,
+MacBrowse 1.6, MacMount and MacHFS-Handler come with Execintosh (from the MacBrowse project,
 GPL-3.0, https://github.com/lainejones/MacBrowse). They read Mac disk images, and Mac disks in a
 drive (CD0:, or an exec device and unit such as scsi.device/2), without a Mac:
 
@@ -309,7 +321,7 @@ icon in a drawer and set the icon up with SETICON (below).
 
 Starting Execintosh
 
-Execintosh [DIR] [APP=name] [CD=...] [HEAP=kbytes] [CUE=file.cue] [WINDOW] [SIZE=WxH|MAX] [MEM24] [VRAM|VRAMLOCK] [MODEID=hex] [PEER=host[:port]] [NETPORT=n] [LOG=file] [SETICON] [DRAWERNAME] [GAMENAME] [LAUNCHER]
+Execintosh [DIR] [APP=name] [CD=...] [HEAP=kbytes] [CUE=file.cue] [WINDOW] [SIZE=WxH|MAX] [DEPTH=1|4|8] [MEM24] [VRAM|VRAMLOCK] [MODEID=hex] [PEER=host[:port]] [NETPORT=n] [LOG=file] [SETICON] [DRAWERNAME] [GAMENAME] [LAUNCHER]
 
 * DIR: the drawer with the game. The default is the drawer Execintosh is in.
 * APP: the application's file name, which may be an AmigaDOS pattern. The default is
@@ -346,7 +358,12 @@ Execintosh [DIR] [APP=name] [CD=...] [HEAP=kbytes] [CUE=file.cue] [WINDOW] [SIZE
 * SIZE without WINDOW: a smaller Mac screen in the middle of the 640x480 screen.
   SIZE=512x342 is the screen of the first Macs. Black-and-white programs written for it that
   draw straight to the screen need it: without it Defender of the Crown sits in the top-left
-  corner and shows only part of its title.
+  corner and shows only part of its title. Execintosh knows Defender of the Crown, The King of
+  Chicago and Beyond Dark Castle and does this by itself.
+* DEPTH: the colours of the Mac screen: DEPTH=1 is black and white, DEPTH=4 is 16 colours, and
+  the default is 256. A few programs accept nothing else, and tell you to change the Monitors
+  control panel. Execintosh knows Beyond Dark Castle (black and white) and Oids (16 colours;
+  DEPTH=1 works too) and does this by itself. VRAM does not go with it.
 * MEM24: takes the Mac's memory from below 16 MB. Programs of the 24-bit days that cut the top
   byte off addresses need it (The King of Chicago). It needs that much free memory there, so use
   a small HEAP, such as HEAP=1024.
@@ -410,11 +427,23 @@ names and paths.
 
 * Gauntlet, Defender of the Crown, The King of Chicago: black-and-white games for the first
   Macs, from their folders with Add from folder.... Defender of the Crown and The King of
-  Chicago need the tool type SIZE=512x342 (the screen of those Macs, shown in the middle of the
-  Amiga's). Gauntlet starts a game with a held click on its title, then New Game from its
+  Chicago use the screen of those Macs, 512x342, shown in the middle of the Amiga's. Gauntlet starts a game with a held click on its title, then New Game from its
   menus (Command-N). In Defender of the Crown click a lord's name, not his picture. The King of Chicago
   starts from its Projector menu, Start the Show (or by itself after a minute); click a thought
   balloon to choose.
+
+* Beyond Dark Castle: put its four files, Beyond Dark Castle, BDC Prefs, BDC Data A (disk 1) and
+  BDC Data B (disk 2), in one folder and pick "Beyond Dark Castle". A and D walk, W and S go up and
+  down, E ducks, Q opens doors and works switches, the mouse aims and throws; its Options change the
+  keys. The lower left door of the Ante Room leads to the room with the save
+  switches (saving has not been tested yet).
+
+* Oids: keep its galaxy files in the program's folder, with their ._ files (or their Mac types):
+  without the types the list of galaxies is empty.
+
+* Lode Runner: The Legend Returns 1.1.4: its Mac installer runs in Execintosh (start it with
+  APP= and its name, and press Return). It unpacks the game into a folder beside itself; add that
+  folder as the game. The numeric keypad moves the runner.
 
 * Lemmings, Dark Castle, Maelstrom, Marathon, Marathon 2, Marathon Infinity, The Ultimate
   DOOM: from their folders (unpacked from their archives, see "Getting the Mac files onto the
@@ -430,7 +459,7 @@ Known limits
 * No CD audio (music tracks): games that play their music from the CD are silent.
 * No QuickTime: movies are skipped, and music played through QuickTime (Marathon, DOOM) is silent.
 * No printing.
-* Without WINDOW, only one screen mode (640x480, 256 colours).
+* Without WINDOW, the Mac screen is 640x480 or smaller (SIZE), in 2, 16 or 256 colours (DEPTH).
 * .dmg (UDIF) images cannot be read on the Amiga (copy the files over instead, see "Getting the
   Mac files onto the Amiga").
 * PowerPC-only programs cannot run; only 68K code.

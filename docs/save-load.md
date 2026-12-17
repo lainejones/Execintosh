@@ -12,6 +12,7 @@ says otherwise.
 | Colonization | File > Save Game: Standard File, FSpCreate (`SAVG`/`PJS!`); autosaves `auto01.sav`... | game folder | yes | yes (start menu > LOAD Game) |
 | SimCity 2000 SE | File > Save City As: StandardPutFile, PBCreate (`CITY`/`SCDH`); Save City over a scenario is refused by the game itself, as on a Mac | game folder | yes | yes (Load Saved City) |
 | Railroad Tycoon | File > Save: SFPutFile, Create + CreateResFile, both forks (`RTgf`/`RTgm`) | game folder | yes | yes (Load Saved RR) |
+| Goblins 3 (checked 2026-12-17) | disk icon > Save: its own list, in `Data/Cat.inf` and `Data/Ima.inf` | game folder | yes | yes (after restarting the game) |
 | The Settlers II 1.1 | its own save trays: FSpCreate in `Settlers II Save` (an `Index` file plus one file per tray) | `Settlers II Save` | not driven | not driven |
 
 The Settlers II: the save folder and its index file are written correctly, but the in-game save

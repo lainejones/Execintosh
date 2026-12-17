@@ -20,7 +20,6 @@
 #define DISP_EVERY 5             /* VBlanks between refreshes of a big change */
 #define SMALL_AREA (160 * 160)    /* a change this small (a cursor, a button) goes up at the next VBlank */
 
-extern UBYTE *Screen;
 extern ULONG CTSeed;
 void QDGetClut(int i, UWORD *rgb);
 int InputOpen(struct Screen *scr);
@@ -292,11 +291,13 @@ int DisplayOpen(void)
     OutRP = &Scr->RastPort;
     Shadow = AllocVec(SCRW * SCRH, MEMF_ANY);
     if (Shadow) memset(Shadow, 0, SCRW * SCRH);         /* what the new screen shows: colour 0 everywhere */
+    if (Shadow && (FsX || FsY)) { SetRast(OutRP, 255); memset(Shadow, 255, SCRW * SCRH); }  /* a smaller Mac screen: the border round it black (255), not the Mac's white */
     Top = FsY;
     {
         struct BitMap *bm = Scr->RastPort.BitMap;
         UseC2P = GetBitMapAttr(bm, BMA_DEPTH) == 8 && (GetBitMapAttr(bm, BMA_FLAGS) & BMF_STANDARD) && !(bm->BytesPerRow & 3);
     }
+    if (ScrBits != 8 && WantVram) { Log("display: VRAM does not go with DEPTH=%d: the normal way\n", ScrBits); WantVram = 0; }
     Log("display: screen mode $%08lX, %dx%d, %s\n", mode, Scr->Width, Scr->Height, UseC2P ? "own c2p (assembler)" : "WriteChunkyPixels");
     if (WantVram && !UseC2P) {
         ULONG base = 0, bpr = 0, fmt = ~0UL;
@@ -612,6 +613,7 @@ void DisplayRefresh(int force)
         return;
     }
     if (!Scr || !Screen || !Shadow) return;
+    if (DepthOn) DepthIn();
     {   /* the cursor goes in first: every conversion below shows it */
         WORD mx = SW(LM_Mouse + 2), my = SW(LM_Mouse);
         if (CTSeed != LastSeed) CursorRemap();      /* (the screen's colours change below) */
@@ -732,7 +734,16 @@ static void DisplayRefresh2(int force)
 }
 
 /* drawing into the screen buffer marks the area for the next refresh (screen coordinates) */
+void ScreenDirtyOnly(int l, int t, int r, int b);
 void ScreenDirty(int l, int t, int r, int b)
+{
+    if (DepthOn) {
+        if (DepthStale) DepthIn();
+        DepthMark(l < 0 ? 0 : l, t < 0 ? 0 : t, r > SCRW ? SCRW : r, b > SCRH ? SCRH : b);
+    }
+    ScreenDirtyOnly(l, t, r, b);
+}
+void ScreenDirtyOnly(int l, int t, int r, int b)
 {
     if (l < 0) l = 0;
     if (t < 0) t = 0;

@@ -227,6 +227,12 @@ UBYTE *ResForkBuf(WORD refnum, ULONG *size, LONG **mark)
     *size = Files[i].bufsize; *mark = &Files[i].mark;
     return Files[i].buf;
 }
+/* the Amiga file a resource file came from (PBGetFCBInfo) */
+const char *ResForkPath(WORD refnum)
+{
+    int i = FileIndex(refnum);
+    return i < 0 ? 0 : Files[i].path;
+}
 static int FileIndex(WORD refnum)
 {
     int i;
@@ -525,6 +531,23 @@ static char *TypeStr(ResType t)
 
 /* ---- traps ---- */
 
+/* 'scrn' 0 of the System file (with DEPTH= only): the screens and their video cards. One screen, in slot 0.
+ * Oids finds its card this way and asks the Slot Manager (misc.c) for the board's id */
+static MacHandle Scrn0(void)
+{
+    static MacHandle h;
+    ULONG p;
+    if (h || !(h = MMNewHandle(30, 1))) return h;
+    p = RL(h);
+    WW(p, 1);                                       /* one screen */
+    WL(p + 6, RL(LM_ScrnBase));                     /* (hardware id and slot 0) its address */
+    WW(p + 10, ScrBits == 1 ? 0x80 : 0x82);         /* mode */
+    WW(p + 12, 0x77FE);                             /* which flags count */
+    WW(p + 14, 0x8800 | (ScrBits != 1));            /* active, main, colour */
+    WW(p + 24, SCRH); WW(p + 26, SCRW);             /* rectangle */
+    AddStandIn(h, 0x7363726E, 0);
+    return h;
+}
 static ULONG T_GetResource(Regs *r, ULONG sp)
 {
     MacHandle h = Get(RL(sp + 2), SW(sp), 0, 0);
@@ -538,6 +561,7 @@ static ULONG T_GetResource(Regs *r, ULONG sp)
         if (h && FindStandIn(h) < 0) AddStandIn(h, RL(sp + 2), 0);
         SetResErr(h ? noErr : resNotFound);
     }   /* 'WDEF' 0/1: the system's, callable (Microsoft Excel 4.0 gets it and calls it itself) */
+    if (!h && SW(sp) == 0 && RL(sp + 2) == 0x7363726E && ScrBits != 8) { h = Scrn0(); if (h) SetResErr(noErr); }
     if (!h && RL(sp + 2) == 0x464F4E44) h = SysFOND(SW(sp));               /* 'FOND' of a font in the Font menu */
     if (!h && (RL(sp + 2) == 0x4E464E54 || RL(sp + 2) == 0x464F4E54)) h = SysFontRes(RL(sp + 2), SW(sp));   /* its 'NFNT'/'FONT' */
     if (h && RL(h) && RL(sp + 2) == 0x434F4445 && SW(sp) > 0)    /* CODE: for the logs */

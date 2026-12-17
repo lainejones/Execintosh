@@ -69,6 +69,12 @@ static void Push(UWORD what, ULONG msg)
     int n = (QTail + 1) & 31;
     if (what == 1 || what == 3) InputSeen = 1;
     if (!(RW(LM_SysEvtMask) & (1 << what))) return;   /* as PostEvent: only the kinds SysEvtMask allows (keyUp is off unless the program turns it on) */
+    if (what == 5) {                            /* a key repeat waits for the one before it to be read: a program that
+                                                 * takes no repeats (Beyond Dark Castle) got its queue full of them while
+                                                 * a key was held, and the key-up was lost - the key stayed down */
+        int i;
+        for (i = QHead; i != QTail; i = (i + 1) & 31) if (Q[i].what == 5) return;
+    }
     if (n == QHead) {                           /* full: the oldest one goes, as on the Mac. Dropping the
                                                  * new one left Defender of the Crown deaf: it only ever
                                                  * asks for mouse-downs and key-downs, and the mouse-ups
@@ -321,6 +327,9 @@ int InputMenuSelect(ULONG *pick)
 void InputPoll(void)
 {
     struct IntuiMessage *m;
+    /* CrsrNew ($8CE): a program that moves the pointer itself writes the mouse variables, sets this and waits
+     * until the Mac's cursor task has taken the new place (Pirates!, before a duel) */
+    if (RB(0x8CE)) WB(0x8CE, 0);
     RunScript();
     if (!Win) return;
     if (HaveMenus) {

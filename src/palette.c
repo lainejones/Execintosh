@@ -288,8 +288,8 @@ static ULONG T_PaletteDispatch(Regs *r, ULONG sp)
     UWORD d0 = r->d[0];
     ULONG pop = d0 >> 8;
     switch (d0 & 0xFF) {
-    case 0x13: WW(sp + pop, RW(sp + 4) == 8 ? 0 : 1); Log("SetDepth %d\n", SW(sp + 4)); break;  /* SetDepth: noErr for 8 */
-    case 0x14: WW(sp + pop, SW(sp + 4) == 8 ? 0x0100 : 0); break;  /* HasDepth(gd, depth, whichFlags, flags) */
+    case 0x13: WW(sp + pop, RW(sp + 4) == ScrBits ? 0 : 1); Log("SetDepth %d\n", SW(sp + 4)); break;  /* SetDepth: noErr for 8 */
+    case 0x14: WW(sp + pop, SW(sp + 4) == ScrBits ? 0x0100 : 0); break;  /* HasDepth(gd, depth, whichFlags, flags) */
     case 0x15: WW(sp + pop, 0x0202); break;                         /* PMgrVersion */
     case 0x16: break;                                               /* SetPaletteUpdates */
     case 0x17: WW(sp + pop, 0); break;                              /* GetPaletteUpdates */

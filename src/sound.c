@@ -5,7 +5,7 @@
  * known from its length and rate. The queue goes on when the sound has ended: callBackCmd calls the
  * channel's userRoutine, waitCmd waits. SoundPoll
  * runs from the Time Manager poll (every VBlank, at a trap boundary), so callbacks run safely.
- * Without AHI everything is accepted and dropped (callBackCmd still calls back), as before.
+ * Without AHI sounds play in silence: they take their time and callBackCmd calls back.
  * The SoundDispatch selector in d0 is (argument words << 24) | (selector << 16) | group. */
 #include <exec/exec.h>
 #include <devices/ahi.h>
@@ -154,6 +154,7 @@ static Chan *Find(ULONG chan, int make)
     return &Ch[fr];
 }
 
+static int CbDepth;                             /* callbacks running inside each other */
 static void Callback(ULONG chan, UWORD cmd, UWORD p1, ULONG p2)
 {
     ULONG fn = RL(chan + 8);                    /* userRoutine */
@@ -166,7 +167,9 @@ static void Callback(ULONG chan, UWORD cmd, UWORD p1, ULONG p2)
         ULONG args[2];
         args[0] = cb;                           /* lowest address = last argument */
         args[1] = chan;
+        CbDepth++;
         Call68kStack(fn, (ULONG)args, 8);
+        CbDepth--;
     }
 }
 
@@ -238,12 +241,14 @@ static void PlayHeader(Chan *c, ULONG h)
     } else if (enc == 0) {
         if (!data) data = h + 22;
     } else { if (NLog++ < 20) Log("sound: compressed header (encode %d): not played\n", enc); return; }
-    if (!len || !AhiOK) return;
+    if (!len) return;
     StopSound(c);
     bytes = len * nch * (bits / 8);                 /* len counts frames */
-    c->buf = AllocVec(bytes, MEMF_PUBLIC);
-    if (!c->buf) return;
-    ConvertSamples(c->buf, data, bytes, bits);
+    if (AhiOK) {
+        c->buf = AllocVec(bytes, MEMF_PUBLIC);
+        if (!c->buf) return;
+        ConvertSamples(c->buf, data, bytes, bits);
+    }
     hz = rate >> 16;
     if (hz < 1000) hz = 11025;
     (void)vol; (void)pos;
@@ -253,9 +258,11 @@ static void PlayHeader(Chan *c, ULONG h)
 /* play c->buf (len frames, already in AHI's format) once */
 static void PlayBuf(Chan *c, ULONG len, int nch, int bits, ULONG hz)
 {
-    /* no ahi.device (sound off): Colonization's SndStartFilePlay jumped through the null AHIBase */
-    if (!AhiOK) { FreeVec(c->buf); c->buf = 0; return; }
-    {
+    /* no ahi.device (sound off): Colonization's SndStartFilePlay jumped through the null AHIBase. The
+     * sound still takes its time, in silence: Goblins 3 queues its next note from the callback of the one
+     * before, and with notes that were over at once it called itself until the stack ran out */
+    if (!AhiOK) { if (c->buf) FreeVec(c->buf); c->buf = 0; }
+    else {
         struct AHISampleInfo si;
         si.ahisi_Type = SampleType(nch, bits);
         si.ahisi_Address = c->buf;
@@ -263,12 +270,14 @@ static void PlayBuf(Chan *c, ULONG len, int nch, int bits, ULONG hz)
         if (AHI_LoadSound(Idx(c), AHIST_SAMPLE, &si, Actrl)) { Log("sound: AHI_LoadSound failed\n"); FreeVec(c->buf); c->buf = 0; return; }
     }
     c->playing = 1;
-    Loudness();
     c->hz = hz;
-    AHI_SetFreq(Idx(c), hz, Actrl, AHISF_IMM);
-    SetVol(c);
-    AHI_SetSound(Idx(c), Idx(c), 0, len, Actrl, AHISF_IMM);
-    AHI_SetSound(Idx(c), AHI_NOSOUND, 0, 0, Actrl, AHISF_NONE);    /* then silence: played once */
+    if (AhiOK) {
+        Loudness();
+        AHI_SetFreq(Idx(c), hz, Actrl, AHISF_IMM);
+        SetVol(c);
+        AHI_SetSound(Idx(c), Idx(c), 0, len, Actrl, AHISF_IMM);
+        AHI_SetSound(Idx(c), AHI_NOSOUND, 0, 0, Actrl, AHISF_NONE);    /* then silence: played once */
+    }
     c->startTick = RL(LM_Ticks);
     c->endTick = c->startTick + (len * 60 + hz - 1) / hz + 1;
     {   /* the exact end: a sound counted as playing for up to two ticks too long delayed every sound
@@ -476,6 +485,7 @@ static void QPush(Chan *c, UWORD cmd, UWORD p1, ULONG p2)
 void SoundPoll(void)
 {
     int i;
+    if (CbDepth >= 4) return;                   /* a callback that queues the next callback: later */
     for (i = 0; i < MAXCH; i++) {
         Chan *c = &Ch[i];
         int guard = 0;

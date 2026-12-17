@@ -21,6 +21,24 @@ static void T_StripAddress(Regs *r, UWORD t) { }
  * Support extension asks GetADBInfo for a tablet at start; unimplemented, it stopped Execintosh. */
 static void T_CountADBs(Regs *r, UWORD t) { (void)t; r->d[0] = 0; }
 static void T_GetIndADB(Regs *r, UWORD t) { (void)t; r->d[0] = (ULONG)-1; }   /* no such device */
+/* Slot Manager (A0 = spBlock, selector in D0): the built-in screen in slot 0 is a board with an id and
+ * nothing else; no other slot has a card. Oids runs only on video boards of its own list; $280 is one of
+ * the plain ones there (no second page, no tricks with its driver) */
+static void T_SlotManager(Regs *r, UWORD t)
+{
+    ULONG b = r->a[0];
+    UWORD sel = r->d[0];
+    LONG err = -300;                                /* smEmptySlot */
+    if (ScrBits != 8 && RB(b + 49) == 0) switch (sel) {
+    case 0x10: if (RL(b)) { WL(RL(b), 0); WW(RL(b) + 4, 0); } err = 0; break;      /* SReadInfo: the slot is fine */
+    case 0x13: err = 0; break;                      /* SReadFHeader */
+    case 0x15: if (RW(b + 40) == 1) { WL(b + 4, b); err = 0; } else err = -344; break;     /* SNextTypeSRsrc: the board */
+    case 0x01: if (RB(b + 50) == 32) { WL(b, 0x280); err = 0; } else err = -330; break;     /* SReadWord: board id */
+    default: err = -330;                            /* smResrvErr: no such list entry */
+    }
+    Log("Slot Manager selector $%02X slot %d id %d -> %ld\n", sel, RB(b + 49), RB(b + 50), err);
+    r->d[0] = err;
+}
 static void T_ADBErr(Regs *r, UWORD t) { (void)t; r->d[0] = (ULONG)-1; }      /* GetADBInfo/SetADBInfo/ADBOp: error */
 static void T_ADBReInit(Regs *r, UWORD t) { (void)t; r->d[0] = 0; }
 static void T_Delay(Regs *r, UWORD t)
@@ -1242,6 +1260,61 @@ static ULONG T_Pack7(Regs *r, ULONG sp)
     } else Fatal("Pack7 selector %d not implemented", sel);
     return sp + 2;
 }
+/* UnpackBits(VAR srcPtr, VAR dstPtr: Ptr; dstBytes: INTEGER): both pointers move past what was used
+ * (Pirates! keeps its pictures packed this way) */
+static ULONG T_UnpackBits(Regs *r, ULONG sp)
+{
+    LONG n = SW(sp);
+    ULONG vd = RL(sp + 2), vs = RL(sp + 6);
+    UBYTE *d = (UBYTE *)RL(vd);
+    const UBYTE *s = (const UBYTE *)RL(vs);
+    while (n > 0) {
+        LONG c = (signed char)*s++;
+        if (c >= 0) { for (c++; c; c--, n--) { UBYTE v = *s++; if (n > 0) *d++ = v; } }
+        else if (c != -128) { UBYTE v = *s++; for (c = 1 - c; c && n > 0; c--, n--) *d++ = v; }
+    }
+    WL(vs, (ULONG)s); WL(vd, (ULONG)d);
+    return sp + 10;
+}
+/* PackBits(VAR srcPtr, VAR dstPtr: Ptr; srcBytes: INTEGER) */
+static ULONG T_PackBits(Regs *r, ULONG sp)
+{
+    LONG n = SW(sp), i = 0;
+    ULONG vd = RL(sp + 2), vs = RL(sp + 6);
+    UBYTE *d = (UBYTE *)RL(vd);
+    const UBYTE *s = (const UBYTE *)RL(vs);
+    while (i < n) {
+        LONG k = 1;
+        while (i + k < n && k < 128 && s[i + k] == s[i]) k++;
+        if (k >= 3) { *d++ = (UBYTE)(1 - k); *d++ = s[i]; i += k; }
+        else {
+            LONG b = i;
+            while (i < n && i - b < 128 && !(i + 2 < n && s[i] == s[i + 1] && s[i] == s[i + 2])) i++;
+            *d++ = (UBYTE)(i - b - 1);
+            memcpy(d, s + b, i - b); d += i - b;
+        }
+    }
+    WL(vs, (ULONG)(s + (n > 0 ? n : 0))); WL(vd, (ULONG)d);
+    return sp + 10;
+}
+/* Pack2 (Disk Initialization): DILoad and DIUnload have nothing to load; the calls that format or check a
+ * floppy answer "no such drive". Oids loads the package at its start */
+static ULONG T_Pack2(Regs *r, ULONG sp)
+{
+    static const UBYTE pops[6] = { 8, 0, 0, 2, 2, 6 };      /* DIBadMount, DILoad, DIUnload, DIFormat, DIVerify, DIZero */
+    UWORD sel = RW(sp);
+    if (sel > 10 || (sel & 1)) Fatal("Pack2 selector %d not implemented", sel);
+    sp += 2 + pops[sel / 2];
+    if (sel != 2 && sel != 4) { Log("Pack2 selector %d: there is no floppy drive, nsDrvErr\n", sel); WW(sp, (UWORD)-56); }
+    return sp;
+}
+/* CouldAlert, FreeAlert, CouldDialog, FreeDialog (resource id): they keep a dialog's resources in memory
+ * for a program whose floppy may be out of the drive; here the files are always there */
+static ULONG T_CouldFree(Regs *r, ULONG sp) { return sp + 2; }
+/* InitUtil: reads the parameter memory; the low-memory copies are set at the start */
+static void T_InitUtil(Regs *r, UWORD t) { r->d[0] = 0; }
+/* GetVideoDefault (DefVideoRec: slot, sResource of the startup screen): no slot is chosen */
+static void T_GetVideoDefault(Regs *r, UWORD t) { WW(r->a[0], 0); r->d[0] = 0; }
 /* Pack14 (Help Manager): HMGetBalloons etc. - balloons are off */
 static ULONG T_Pack14(Regs *r, ULONG sp)
 {
@@ -1331,6 +1404,16 @@ void MiscInstallTraps(void)
     SetTB(0xA82A, T_Component);
     SetOS(0xA08B, T_CommToolbox);
     SetTB(0xA9EE, T_Pack7);
+    SetTB(0xA9E9, T_Pack2);
+    SetTB(0xA8D0, T_UnpackBits);
+    SetTB(0xA8CF, T_PackBits);
+    SetTB(0xA979, T_CouldFree);
+    SetTB(0xA97A, T_CouldFree);
+    SetTB(0xA989, T_CouldFree);
+    SetTB(0xA98A, T_CouldFree);
+    SetOS(0xA03F, T_InitUtil);
+    SetOS(0xA06E, T_SlotManager);
+    SetOS(0xA080, T_GetVideoDefault);
     SetTB(0xA830, T_Pack14);
     SetTB(0xA88F, T_OSDispatch);
     SetOS(0xA055, T_StripAddress);

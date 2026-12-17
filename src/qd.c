@@ -76,6 +76,12 @@ static void DefaultClut(ULONG ct)
 }
 
 static ULONG DevCT(void) { return DEREF(MainCT); }
+/* the Mac's 16 standard colours ('clut' 4) */
+static const UWORD C16[16][3] = {
+    { 0xFFFF, 0xFFFF, 0xFFFF }, { 0xFC00, 0xF37D, 0x052F }, { 0xFFFF, 0x648A, 0x028C }, { 0xDD6B, 0x08C2, 0x06A2 },
+    { 0xF2D7, 0x0856, 0x84EC }, { 0x46E3, 0x0000, 0xA53E }, { 0x0000, 0x0000, 0xD400 }, { 0x0241, 0xAB54, 0xEAFF },
+    { 0x1F21, 0xB793, 0x1431 }, { 0x0000, 0x64AF, 0x11B0 }, { 0x5600, 0x2C9D, 0x0524 }, { 0x90D7, 0x7160, 0x3A34 },
+    { 0xC000, 0xC000, 0xC000 }, { 0x8000, 0x8000, 0x8000 }, { 0x4000, 0x4000, 0x4000 }, { 0, 0, 0 } };
 
 /* device entries the Palette Manager animates (pmAnimated, AnimateEntry/AnimatePalette): colour matching
  * against the screen never picks them, as on the Mac - their colour changes under the pixel (SimCity's
@@ -140,6 +146,18 @@ static int OldColorIdx(LONG c)
 
 typedef struct { UBYTE *base; LONG rb; WORD top, left, bottom, right; int depth; ULONG ct; } Bits;
 
+/* DEPTH=: a map that lies in the program's low-colour screen is drawn in the 8-bit one */
+static ULONG DevCT(void);
+static void LowScreen(Bits *b)
+{
+    LONG off = b->base - MacScreen, y;
+    if (off < 0 || off >= MacRow * SCRH || b->rb != MacRow) return;
+    if (DepthStale) DepthIn();
+    y = off / MacRow;
+    b->top -= y; b->left -= (off - y * MacRow) * 8 / ScrBits;       /* a map that starts inside the screen: the same pixels seen from its corner */
+    b->base = Screen; b->rb = SCRW; b->depth = 8; b->ct = DevCT();
+}
+
 static void PixOf(ULONG pm, Bits *b)
 {
     b->base = (UBYTE *)RL(pm);
@@ -147,6 +165,7 @@ static void PixOf(ULONG pm, Bits *b)
     b->top = SW(pm + 6); b->left = SW(pm + 8); b->bottom = SW(pm + 10); b->right = SW(pm + 12);
     b->depth = RW(pm + 32);
     b->ct = (RL(pm + 42) && RL(RL(pm + 42))) ? RL(RL(pm + 42)) : 0;
+    if (DepthOn) LowScreen(b);
 }
 
 /* bm = BitMap, PixMap, or the portBits field of a CGrafPort */
@@ -160,7 +179,8 @@ static void BitsOf(ULONG bm, Bits *b)
     b->top = SW(bm + 6); b->left = SW(bm + 8); b->bottom = SW(bm + 10); b->right = SW(bm + 12);
     b->depth = 1;
     b->ct = 0;
-    if (b->base == Screen) {
+    if (DepthOn) LowScreen(b);
+    else if (b->base == Screen) {
         /* a BitMap on the screen memory (screenBits in an old GrafPort: SimCity 2000's newspaper
          * animation): Color QuickDraw draws it at the screen's depth. As 1 bit per pixel its frames
          * landed 8x squeezed at the left edge and stayed there */
@@ -651,6 +671,28 @@ static void LineToPt(WORD v, WORD h)
 /* ---- CopyBits ---- */
 
 int CopyBitsDebug;
+/* n bits from bit sx of a row to bit dx of another, in a CopyBits mode 0 to 7 */
+static void Blit1(UBYTE *drow, LONG dx, const UBYTE *srow, LONG sx, LONG n, int mode)
+{
+    ULONG *d = (ULONG *)(drow + (dx >> 5) * 4);
+    LONG lead = dx & 31, end = lead + n;        /* in bits from *d */
+    const UBYTE *s;
+    ULONG inv = mode & 4 ? ~0UL : 0;
+    int sh, op = mode & 3;
+    sx -= lead;                                 /* the source bit that belongs to the first bit of *d */
+    s = srow + (sx >> 3); sh = sx & 7;
+    for (; end > 0; end -= 32, lead = 0, s += 4, d++) {
+        ULONG v = *(const ULONG *)s, m = ~0UL;
+        if (sh) v = v << sh | s[4] >> (8 - sh);
+        v ^= inv;
+        if (lead) m >>= lead;
+        if (end < 32) m &= ~0UL << (32 - end);
+        if (op == 0) *d = m == ~0UL ? v : (*d & ~m) | (v & m);
+        else if (op == 1) *d |= v & m;
+        else if (op == 2) *d ^= v & m;
+        else *d &= ~(v & m);
+    }
+}
 static void QDCopyBits2(ULONG srcbm, ULONG dstbm, ULONG srcr, ULONG dstr, int mode, ULONG mask);
 void QDCopyBits(ULONG srcbm, ULONG dstbm, ULONG srcr, ULONG dstr, int mode, ULONG mask)
 {
@@ -725,6 +767,35 @@ static void QDCopyBits2(ULONG srcbm, ULONG dstbm, ULONG srcr, ULONG dstr, int mo
         ClipMake(&cl, own ? port : 0, &k, mask);
         k = cl.box;
     }
+    /* 1 bit to 1 bit, not scaled: whole longs. With DEPTH=1 "the screen" is the program's own 1-bit one:
+     * Beyond Dark Castle copies its whole picture there for every frame (0.45 s each, pixel by pixel) */
+    {
+        int dscr = DepthOn && ScrBits == 1 && d.base == Screen, sscr = DepthOn && ScrBits == 1 && s.base == Screen;
+        if ((d.depth == 1 || dscr) && (s.depth == 1 || sscr) && !(dscr && sscr) && s.base != d.base && dw == sw && dh == sh && mode >= 0 && mode < 8
+            && (!dscr || !port || ((PortFg(port) == 1 || PortFg(port) == 255) && PortBk(port) == 0))) {
+            UBYTE *db = d.base, *sb = s.base;
+            LONG drb = d.rb, srb = s.rb;
+            if (dscr || sscr) { if (DepthStale) DepthIn(); DepthOut(); }
+            if (dscr) { db = MacScreen; drb = MacRow; }
+            if (sscr) { sb = MacScreen; srb = MacRow; }
+            if (k.t < dr.t + (s.top - sr.t)) k.t = dr.t + (s.top - sr.t);
+            if (k.b > dr.t + (s.bottom - sr.t)) k.b = dr.t + (s.bottom - sr.t);
+            for (y = k.t; y < k.b; y++) {
+                const UBYTE *srow = sb + (sr.t + (y - dr.t) - s.top) * srb;
+                UBYTE *drow = db + (y - d.top) * drb;
+                for (ns = ClipSpans(&cl, y, k.l, k.r, sp), si = 0; si < ns; si += 2) {
+                    LONG x0 = sp[si], x1 = sp[si + 1], sx = sr.l + (x0 - dr.l) - s.left, over;
+                    if (sx < 0) { x0 -= sx; sx = 0; }
+                    over = sx + (x1 - x0) - (s.right - s.left);
+                    if (over > 0) x1 -= over;
+                    if (x1 > x0) Blit1(drow, x0 - d.left, srow, sx, x1 - x0, mode);
+                }
+            }
+            if (dscr) DepthStale = 1;           /* fetched into Screen when next needed */
+            ClipFree(&cl);
+            return;
+        }
+    }
     if (d.base == Screen) ScreenDirty(k.l - d.left, k.t - d.top, k.r - d.left, k.b - d.top);
     { extern int TraceOn; static int nb; if (TraceOn && d.base == Screen && k.b > 475 && k.t < k.b && nb < 12) { void CurTrapLog(const char *); char m[120]; nb++;
         sprintf(m, "copybits to (%d,%d)-(%d,%d) mode %d", k.l, k.t, k.r, k.b, mode); CurTrapLog(m); } }
@@ -792,13 +863,17 @@ static void QDCopyBits2(ULONG srcbm, ULONG dstbm, ULONG srcr, ULONG dstr, int mo
             int ns2 = RW(s.ct + 6) + 1, nd2 = RW(d.ct + 6) + 1;
             if (ns2 > 256) ns2 = 256;
             if (nd2 > 256) nd2 = 256;
-            if (RW(s.ct + 4) & 0xC000) hd = 0;          /* an index table does not depend on the destination */
+            int itab = RW(s.ct + 4) & 0xC000;
+            /* a screen-type table whose value fields are all 0 names no device colours: its colours count
+             * (Lode Runner: The Legend Returns; every colour of its backdrop came out as 0, white) */
+            if (itab && ns2 > 2 && !RW(s.ct + 8 + 8) && !RW(s.ct + 8 + 2 * 8) && !RW(s.ct + 8 + (ns2 - 1) * 8)) itab = 0;
+            if (itab) hd = 0;                           /* an index table does not depend on the destination */
             if (s.ct != mcs || d.ct != mcd || hs != mhs || hd != mhd) {
                 mcs = s.ct; mcd = d.ct; mhs = hs; mhd = hd;
                 { extern int TraceOn; static int nl; if (TraceOn && nl < 40) { nl++; Log("CopyBits map: src ct $%08lX seed %ld fl %04X v %d,%d,%d (%d) -> dst ct $%08lX seed %ld fl %04X (%d)\n", s.ct, RL(s.ct), RW(s.ct + 4), RW(s.ct + 8), RW(s.ct + 16), RW(s.ct + 8 + 100 * 8), ns2, d.ct, RL(d.ct), RW(d.ct + 4), nd2); } }
                 ident = 1;
                 for (i = 0; i < 256; i++) {
-                    if ((int)i < ns2 && (RW(s.ct + 4) & 0xC000))
+                    if ((int)i < ns2 && itab)
                         cmap[i] = RW(s.ct + 8 + i * 8);         /* index table: the value field is the device index */
                     else if ((int)i < ns2) {
                         ULONG e = s.ct + 8 + i * 8, de = d.ct + 8 + i * 8;
@@ -1045,7 +1120,7 @@ static void InitColorPortRest(ULONG p, int t, int l, int b, int rt)
 static void InitOldPort(ULONG p)
 {
     WW(p, 0);
-    WL(p + 2, (ULONG)Screen); WW(p + 6, SCRW);
+    WL(p + 2, SCRBASE); WW(p + 6, SCRROW);
     WW(p + 8, 0); WW(p + 10, 0); WW(p + 12, SCRH); WW(p + 14, SCRW);
     WW(p + 16, 0); WW(p + 18, 0); WW(p + 20, SCRH); WW(p + 22, SCRW);
     if (!RL(p + 24)) WL(p + 24, NewRgnH());
@@ -1064,6 +1139,28 @@ static void InitOldPort(ULONG p)
 
 /* ---- traps ---- */
 
+/* DEPTH=1, 4: the device's colour table holds the Mac's 2 or 16 standard colours (and after them white,
+ * so that no other entry is ever a nearer match; black in 255) */
+static void LowDevice(ULONG ct)
+{
+    static UBYTE near[256];
+    static ULONG big[2 + 512];
+    int i, n = 1 << ScrBits;
+    for (i = 0; i < 256; i++) {
+        ULONG e = ct + 8 + i * 8;
+        const UWORD *c = C16[ScrBits == 1 ? (i == 1 ? 15 : 0) : i < 16 ? i : 0];
+        if (i == 255) c = C16[15];
+        WW(e, i); WW(e + 2, c[0]); WW(e + 4, c[1]); WW(e + 6, c[2]);
+    }
+    WW(ct + 6, n - 1);
+    DefaultClut((ULONG)big);
+    for (i = 0; i < 256; i++) {
+        ULONG e = (ULONG)big + 8 + i * 8;
+        near[i] = CtIdx(ct, RW(e + 2), RW(e + 4), RW(e + 6));
+    }
+    if (!DepthInit(Screen, near)) { Log("display: no memory for DEPTH=%d\n", ScrBits); Fatal("no memory for the screen"); }
+    Log("display: the Mac screen has %d colours (DEPTH=%d), %d bytes a row at $%08lX\n", n, ScrBits, MacRow, (ULONG)MacScreen);
+}
 static void MakeDevice(void)
 {
     ULONG gd, pm, ct;
@@ -1084,8 +1181,10 @@ static void MakeDevice(void)
     DefaultClut(ct);
     WL(ct, CTSeed);
     pm = RL(MainPM);
-    WL(pm, (ULONG)Screen);
-    WW(pm + 4, 0x8000 | SCRW);
+    if (ScrBits != 8) LowDevice(ct);
+    WL(pm, SCRBASE);
+    WW(pm + 4, 0x8000 | SCRROW);
+    WW(pm + 32, ScrBits); WW(pm + 36, ScrBits);
     WW(pm + 6, 0); WW(pm + 8, 0); WW(pm + 10, SCRH); WW(pm + 12, SCRW);
     WL(pm + 42, MainCT);
     gd = RL(MainGD);
@@ -1098,12 +1197,13 @@ static void MakeDevice(void)
     WL(gd + 30, 0);
     WW(gd + 34, 0); WW(gd + 36, 0); WW(gd + 38, SCRH); WW(gd + 40, SCRW);
     WL(gd + 42, 0x80);                      /* gdMode: 8 bpp */
+    if (ScrBits == 1) WW(gd + 20, RW(gd + 20) & ~1);    /* black and white */
     CurGD = MainGD;
     WL(LM_MainDevice, MainGD);
     WL(LM_DeviceList, MainGD);
     WL(LM_TheGDevice, MainGD);
-    WL(LM_ScrnBase, (ULONG)Screen);
-    WW(0x106, SCRW);                        /* ScreenRow: bytes per screen row (games that draw to the screen
+    WL(LM_ScrnBase, SCRBASE);
+    WW(0x106, SCRROW);                        /* ScreenRow: bytes per screen row (games that draw to the screen
                                              * step rows by it: Railroad Tycoon's text) */
     { extern void DisplayColoursAgain(void); DisplayColoursAgain(); }
 }
@@ -1130,11 +1230,11 @@ static ULONG T_InitGraf(Regs *r, ULONG sp)
     memcpy((void *)(gp - 32), ltgray, 8);
     memcpy((void *)(gp - 40), dkgray, 8);
     memcpy((void *)(gp - 108), arrow, 68);
-    WL(gp - 122, (ULONG)Screen); WW(gp - 118, SCRW);
+    WL(gp - 122, SCRBASE); WW(gp - 118, SCRROW);
     WW(gp - 116, 0); WW(gp - 114, 0); WW(gp - 112, SCRH); WW(gp - 110, SCRW);
     WL(gp - 126, 1);
     WB(LM_QDExist, 0);
-    Log("InitGraf: QuickDraw globals at $%08lX, screen %dx%d at $%08lX\n", gp, SCRW, SCRH, (ULONG)Screen);
+    Log("InitGraf: QuickDraw globals at $%08lX, screen %dx%d at $%08lX\n", gp, SCRW, SCRH, SCRBASE);
     return sp + 4;
 }
 
@@ -1174,7 +1274,7 @@ static ULONG T_SetPortBits(Regs *r, ULONG sp)
         ULONG bm = RL(sp);
         int i, f = -1;
         for (i = 0; i < 8; i++) { if (PBSave[i].port == p) break; if (!PBSave[i].port && f < 0) f = i; }
-        if ((RW(bm + 4) & 0xC000) == 0xC000 || (UBYTE *)RL(bm) == Screen) {
+        if ((RW(bm + 4) & 0xC000) == 0xC000 || RL(bm) == SCRBASE) {
             if (i < 8) { WL(p + 2, PBSave[i].own); PBSave[i].port = 0; }
         } else {
             if (i == 8 && f >= 0) {
@@ -2256,11 +2356,6 @@ static ULONG T_GetCTable(Regs *r, ULONG sp)
     } else {
         /* the System's standard tables: 1, 2, 4 (and 65, 66, 68) the default colours of 1, 2 and 4 bits,
          * 33, 34, 36 the grey ramps. ClarisWorks 5.0 draws its button bar icons through GetCTable(4) */
-        static const UWORD c16[16][3] = {
-            { 0xFFFF, 0xFFFF, 0xFFFF }, { 0xFC00, 0xF37D, 0x052F }, { 0xFFFF, 0x648A, 0x028C }, { 0xDD6B, 0x08C2, 0x06A2 },
-            { 0xF2D7, 0x0856, 0x84EC }, { 0x46E3, 0x0000, 0xA53E }, { 0x0000, 0x0000, 0xD400 }, { 0x0241, 0xAB54, 0xEAFF },
-            { 0x1F21, 0xB793, 0x1431 }, { 0x0000, 0x64AF, 0x11B0 }, { 0x5600, 0x2C9D, 0x0524 }, { 0x90D7, 0x7160, 0x3A34 },
-            { 0xC000, 0xC000, 0xC000 }, { 0x8000, 0x8000, 0x8000 }, { 0x4000, 0x4000, 0x4000 }, { 0, 0, 0 } };
         int grey = id >= 33 && id <= 36, d = id & 15, n = 1 << d, i;
         if ((d == 1 || d == 2 || d == 4) && (id == d || id == 32 + d || id == 64 + d) && (nh = MMNewHandle(8 + n * 8, 1))) {
             ULONG ct = RL(nh);
@@ -2270,7 +2365,7 @@ static ULONG T_GetCTable(Regs *r, ULONG sp)
                 UWORD g = (UWORD)(0xFFFF - (ULONG)0xFFFF * i / (n - 1));
                 WW(e, i);
                 if (grey || d < 4) { WW(e + 2, g); WW(e + 4, g); WW(e + 6, g); }
-                else { WW(e + 2, c16[i][0]); WW(e + 4, c16[i][1]); WW(e + 6, c16[i][2]); }
+                else { WW(e + 2, C16[i][0]); WW(e + 4, C16[i][1]); WW(e + 6, C16[i][2]); }
             }
         }
     }
@@ -2338,6 +2433,47 @@ static ULONG T_SetEntries(Regs *r, ULONG sp)
         QDSetClut(idx, 1, c);
     }
     return sp + 8;
+}
+
+/* SaveEntries(srcTable, resultTable, VAR selection): the entries the selection lists (count - 1, then
+ * the indices) out of a table, one after the other; RestoreEntries puts them back. A nil table is the
+ * device's; its seed stays as it was (Inside Macintosh V). Goblins 3 sets its whole palette with
+ * RestoreEntries. */
+static ULONG T_SaveEntries(Regs *r, ULONG sp)
+{
+    ULONG sel = RL(sp), rh = RL(sp + 4), sh = RL(sp + 8);
+    ULONG src = sh ? RL(sh) : DevCT(), dst = rh ? RL(rh) : 0;
+    WORD n = SW(sel), i;
+    DbgLog(r, "SaveEntries", n, 0);
+    if (!src || !dst) return sp + 12;
+    for (i = 0; i <= n; i++) {
+        WORD idx = SW(sel + 2 + i * 2);
+        if (idx < 0 || idx > SW(src + 6)) { WW(sel + 2 + i * 2, (UWORD)-152); continue; }   /* colReqErr */
+        WL(dst + 8 + i * 8, RL(src + 8 + idx * 8));
+        WL(dst + 12 + i * 8, RL(src + 12 + idx * 8));
+    }
+    WW(dst + 6, n);
+    return sp + 12;
+}
+static ULONG T_RestoreEntries(Regs *r, ULONG sp)
+{
+    ULONG sel = RL(sp), dh = RL(sp + 4), sh = RL(sp + 8);
+    ULONG src = sh ? RL(sh) : 0, dst = dh ? RL(dh) : DevCT();
+    WORD n = SW(sel), i;
+    DbgLog(r, "RestoreEntries", n, 0);
+    ULONG seed;
+    if (!src || !dst) return sp + 12;
+    seed = RL(dst);
+    for (i = 0; i <= n; i++) {
+        WORD idx = SW(sel + 2 + i * 2);
+        ULONG e = src + 8 + i * 8;
+        UWORD c[3] = { RW(e + 2), RW(e + 4), RW(e + 6) };
+        if (idx < 0 || idx > SW(dst + 6)) { WW(sel + 2 + i * 2, (UWORD)-152); continue; }
+        if (dst == DevCT()) QDSetClut(idx, 1, c);
+        else { WW(dst + 10 + idx * 8, c[0]); WW(dst + 12 + idx * 8, c[1]); WW(dst + 14 + idx * 8, c[2]); }
+    }
+    WL(dst, seed);
+    return sp + 12;
 }
 
 /* devices */
@@ -2608,7 +2744,14 @@ static void StdProcs(ULONG p, int n)
 }
 static ULONG T_SetStdProcs(Regs *r, ULONG sp) { if (RL(sp)) StdProcs(RL(sp), 13); return sp + 4; }
 static ULONG T_SetStdCProcs(Regs *r, ULONG sp) { if (RL(sp)) StdProcs(RL(sp), 20); return sp + 4; }
-static ULONG T_NewPixMap(Regs *r, ULONG sp) { WL(sp, NewPixMapOwnCT()); return sp; }
+static ULONG T_NewPixMap(Regs *r, ULONG sp)
+{
+    ULONG h = NewPixMapOwnCT();
+    ULONG dm = CurGD && RL(CurGD) ? RL(RL(CurGD) + 22) : 0;
+    if (h && dm && RL(dm)) memcpy((void *)RL(h), (void *)RL(dm), 42);       /* all but the colour table as in the current device's map: Oids reads the screen's size and depth here */
+    WL(sp, h);
+    return sp;
+}
 static ULONG T_DisposePixMap(Regs *r, ULONG sp) { return sp + 4; }
 static ULONG T_CopyPixMap(Regs *r, ULONG sp)
 {
@@ -2836,6 +2979,7 @@ static ULONG NewGW(R4 *b, int depth, ULONG ctab, ULONG flags)
      * source offsets for that row length; with rows of exactly 512 its dissolves came out sheared */
     LONG w = b->r - b->l, h = b->b - b->t, rb = ((w + 15) & ~15) + 16;
     if (!p) return 0;
+    if (depth == 0 && ScrBits == 1) depth = 1;
     /* 1-bit: a real 1-bit pixmap. Photoshop 4's Type Tool draws its text into one at 4x size and
      * reads the bits itself to make the anti-aliased text */
     if (depth == 1) rb = ((w + 15) >> 4) * 2;
@@ -2973,6 +3117,7 @@ void QDCleanup(void)
 {
     { extern UBYTE *DisplayVram(void); if (Screen && Screen != DisplayVram()) FreeMem(Screen, SCRW * SCRH); }
     Screen = 0;
+    DepthFree();
 }
 
 ULONG QDThePort(void) { return ThePort(); }
@@ -3118,6 +3263,8 @@ void QDInstallTraps(void)
     SetTB(0xAA28, T_GetCTSeed);
     SetTB(0xAA40, T_QDError);
     SetTB(0xAA3F, T_SetEntries);
+    SetTB(0xAA49, T_SaveEntries);
+    SetTB(0xAA4A, T_RestoreEntries);
     SetTB(0xAA2A, T_GetMainDevice);
     SetTB(0xAA29, T_GetDeviceList);
     SetTB(0xAA27, T_GetMaxDevice);

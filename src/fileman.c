@@ -878,6 +878,15 @@ static void T_SetVol(Regs *r, UWORD t)
     if (d >= ROOTID && d < NumDirs) DefDir = d;
     Done(r, noErr);
 }
+/* PBUnmountVol, PBEject: the volumes here stay; a floppy drive has no disk */
+static void T_UnmountVol(Regs *r, UWORD t)
+{
+    WORD v = SW(r->a[0] + PB_VREF);
+    Log("%s volume/drive %d\n", (t & 0xFF) == 0x17 ? "Eject" : "UnmountVol", v);
+    Done(r, v == 1 || v == 2 ? nsvErr : -47);   /* -47: fBsyErr, files are open */
+}
+/* PBSetFLock, PBRstFLock: the Finder's "Locked" box; files are not locked here */
+static void T_FLock(Regs *r, UWORD t) { Done(r, noErr); }
 static ULONG MacDate(const struct DateStamp *ds);
 static void T_GetVInfo(Regs *r, UWORD t)
 {
@@ -949,6 +958,9 @@ static void T_GetVInfo(Regs *r, UWORD t)
     if (t & 0x200) {                            /* HFS: signature, drive number, driver refnum */
         WW(pb + 64, 0x4244);
         if (cd) { WW(pb + 66, CDDRIVE); WW(pb + 68, CDDRVREF); } else { WW(pb + 66, HDDRIVE); WW(pb + 68, HDDRVREF); }
+        /* ioVFSID 0: the Mac's own file system. Left as it was in the caller's block, Installer VISE took the
+         * volume for a network server's. Then backup date, sequence number, write count, files, folders */
+        WW(pb + 70, 0); WL(pb + 72, 0); WW(pb + 76, 0); WL(pb + 78, 0); WL(pb + 82, 100); WL(pb + 86, 10);
     }
     Done(r, noErr);
 }
@@ -1178,6 +1190,19 @@ static void T_Control(Regs *r, UWORD t)
         Done(r, noErr);
         return;
     }
+    if (SW(pb + PB_REF) == HDDRVREF && (SW(pb + 26) == 21 || SW(pb + 26) == 22)) {
+        /* the hard disk's driver, "the drive's icon": csParam gets the address of an ICN# and the place's
+         * name (a Pascal string). A network volume has no such driver: Installer VISE tells them apart here */
+        static ULONG ic;
+        if (!ic && (ic = MMNewPtr(128 + 128 + 16, 1))) {
+            int y;
+            for (y = 8; y < 24; y++) { WL(ic + y * 4, y == 8 || y == 23 ? 0x7FFFFFFE : y == 18 ? 0xB0000001 : 0x80000001); WL(ic + 128 + y * 4, y == 8 || y == 23 ? 0x7FFFFFFE : 0xFFFFFFFF); }
+            memcpy((void *)(ic + 256), "\012Execintosh", 11);
+        }
+        WL(pb + 28, ic);
+        Done(r, ic ? noErr : controlErr);
+        return;
+    }
     if (n++ < 8) Log("PBControl refnum %d csCode %d: no driver\n", SW(pb + PB_REF), SW(pb + 26));
     Done(r, controlErr);
 }
@@ -1197,6 +1222,14 @@ static void T_Status(Regs *r, UWORD t)
         }
         WL(RL(pb + 28), gam);
         Done(r, gam ? noErr : statusErr);
+        return;
+    }
+    if (SW(pb + PB_REF) == -5 && SW(pb + 26) == 8) {
+        /* the floppy driver's DriveStatus (DrvSts, 22 bytes): a drive with no disk in it. Goblins 3 looks
+         * for its disk there without checking the error */
+        memset((void *)(pb + 28), 0, 22);
+        WB(pb + 28 + 4, 1);                     /* installed */
+        Done(r, noErr);
         return;
     }
     if (n++ < 8) Log("PBStatus refnum %d csCode %d: no driver\n", SW(pb + PB_REF), SW(pb + 26));
@@ -1251,6 +1284,31 @@ static void T_HFSDispatch(Regs *r, UWORD t)
     }
     case 0x08: {                                        /* GetFCBInfo */
         int i = FcbIndex(SW(pb + PB_REF));
+        if (SW(pb + 28) == 0 && i < 0) {                /* a resource file: an installer (Installer VISE 3) asks for its own */
+            extern const char *ResForkPath(WORD refnum);
+            const char *p = ResForkPath(SW(pb + PB_REF));
+            if (p) {
+                char dir[300], leaf[80], *q;
+                size_t n = strlen(AppDir);
+                LONG d = ROOTID, size = 0;
+                strncpy(leaf, (const char *)FilePart((STRPTR)p), sizeof leaf - 1); leaf[sizeof leaf - 1] = 0;
+                if (!strncmp(leaf, "._", 2)) memmove(leaf, leaf + 2, strlen(leaf + 2) + 1);
+                q = leaf + strlen(leaf) - 5; if (q > leaf && !stricmp(q, ".rsrc")) *q = 0;
+                leaf[31] = 0;
+                if (!strnicmp(p, AppDir, n)) {
+                    strcpy(dir, p + n); *PathPart((STRPTR)dir) = 0;
+                    q = dir; while (*q == '/') q++;
+                    if (*q && (d = DirID(q)) < 0) d = ROOTID;
+                }
+                { LONG *mk; ULONG sz; if (ResForkBuf(SW(pb + PB_REF), &sz, &mk)) size = sz; }
+                if (RL(pb + PB_NAME)) { UBYTE *o = (UBYTE *)RL(pb + PB_NAME); o[0] = strlen(leaf); memcpy(o + 1, leaf, o[0]); }
+                WL(pb + 32, 15); WW(pb + 36, 0x0300); WW(pb + 38, 0);
+                WL(pb + 40, size); WL(pb + 44, size); WL(pb + 48, 0);
+                WW(pb + 52, VREF); WL(pb + 54, 0); WL(pb + 58, d);
+                Done(r, noErr);
+                break;
+            }
+        }
         if (SW(pb + 28) != 0 || i < 0) { Done(r, rfNumErr); break; }
         if (RL(pb + PB_NAME)) { UBYTE *n = (UBYTE *)RL(pb + PB_NAME); n[0] = strlen(FCB[i].leaf); memcpy(n + 1, FCB[i].leaf, n[0]); }
         /* ioFCBFlNm: a file number, never 0; ioFCBFlags bit 8: the file may be written. Microsoft Word 5.1
@@ -1270,7 +1328,7 @@ static void T_HFSDispatch(Regs *r, UWORD t)
             LONG id = DirFor(SW(pb + PB_VREF), RL(pb + PB_DIRID)), par = 1;
             /* directory 1 is "above the root": nothing is there. Prince of Persia 2 builds its full path by
              * asking for each parent until the call fails; answered, it asked for directory 1 forever */
-            if (id == 1) { Done(r, dirNFErr); break; }
+            if (id == 1 || id < ROOTID || id >= NumDirs) { Done(r, dirNFErr); break; }  /* (nor under a number never given out: Installer VISE's path builder went on for ever) */
             /* ioDrParID: the folder it is in (1 above the root). Always 1 left Civilization II's
              * full-path builder climbing from its Support folder forever (it stops at the root) */
             if (id > ROOTID && id < NumDirs && DirPath[id][0] && !(DirPath[id][0] == CDMARK && !DirPath[id][1])) {
@@ -1839,6 +1897,10 @@ void FileInstallTraps(void)
     SetOS(0xA012, T_SetEOF);
     SetOS(0xA013, T_FlushVol);
     SetOS(0xA045, T_FlushVol);          /* PBFlushFile: AmigaDOS writes through (Microsoft Word 5.1, its settings file) */
+    SetOS(0xA00E, T_UnmountVol);
+    SetOS(0xA017, T_UnmountVol);
+    SetOS(0xA041, T_FLock);
+    SetOS(0xA042, T_FLock);
     SetOS(0xA014, T_GetVol);
     SetOS(0xA015, T_SetVol);
     SetOS(0xA018, T_GetFPos);

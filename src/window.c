@@ -68,7 +68,7 @@ static int FrameGrow(ULONG w);
 static int FrameZoom(ULONG w);
 static int Zoomed(ULONG w);
 void ScreenDirty(int l, int t, int r, int b);
-extern UBYTE *Screen;
+#define Screen (*ScreenP())             /* (with DEPTH=: what the program drew is fetched first) */
 /* a dialog: dialogKind, or made by the Dialog Manager (some programs change windowKind, e.g. to 1001) */
 #define DLGWIN(w) (SW((w) + W_KIND) == 2 || DSIdx(w) >= 0)
 static void DlgShow(ULONG d);
@@ -552,6 +552,9 @@ static ULONG FrontVisW(void);
 int WinNextEvent(ULONG e, UWORD mask)
 {
     ULONG w;
+    UWORD InputMods(void);
+    /* (every event says where the mouse is. With 0,0 Lode Runner 1.1.4 took the mouse to be at its hidden
+     * menu bar at each update event, showed it, and so made the next update: its window flashed white) */
     /* CurDeactive ($A68) and CurActivate ($A64): the Mac's Event Manager makes deactivate and activate
      * events from them, deactivate first. Programs with their own window layering set them (Photoshop
      * 4.0's SelectWindow: without them its document stayed inactive after a filter's dialog) */
@@ -565,14 +568,14 @@ int WinNextEvent(ULONG e, UWORD mask)
             for (f = RL(LM_WindowList); f && f != v; f = RL(f + W_NEXT)) ;   /* (still a window) */
             if (!f) continue;
             if (k && ActivatePending == v) ActivatePending = 0;
-            WW(e, 8); WL(e + 2, v); WL(e + 6, RL(LM_Ticks)); WL(e + 10, 0); WW(e + 14, k ? 1 : 0);   /* activeFlag */
+            WW(e, 8); WL(e + 2, v); WL(e + 6, RL(LM_Ticks)); WL(e + 10, RL(LM_Mouse)); WW(e + 14, InputMods() | (k ? 1 : 0));   /* activeFlag */
             return 1;
         }
     }
     if (ActivatePending && (mask & (1 << 8))) {
         w = ActivatePending;
         ActivatePending = 0;
-        WW(e, 8); WL(e + 2, w); WL(e + 6, RL(LM_Ticks)); WL(e + 10, 0); WW(e + 14, 1);     /* activeFlag */
+        WW(e, 8); WL(e + 2, w); WL(e + 6, RL(LM_Ticks)); WL(e + 10, RL(LM_Mouse)); WW(e + 14, InputMods() | 1);     /* activeFlag */
         return 1;
     }
     FramesRecolour();
@@ -581,7 +584,7 @@ int WinNextEvent(ULONG e, UWORD mask)
             ULONG u = RL(w + W_UPD);
             VisSync(w);
             if (RB(w + W_VIS) && u && RL(u) && SW(RL(u) + 6) > SW(RL(u) + 2) && SW(RL(u) + 8) > SW(RL(u) + 4)) {
-                WW(e, 6); WL(e + 2, w); WL(e + 6, RL(LM_Ticks)); WL(e + 10, 0); WW(e + 14, 0);
+                WW(e, 6); WL(e + 2, w); WL(e + 6, RL(LM_Ticks)); WL(e + 10, RL(LM_Mouse)); WW(e + 14, InputMods());
                 return 1;
             }
         }
@@ -1314,7 +1317,6 @@ static ULONG T_PaintOne(Regs *r, ULONG sp) { PaintWin(RL(sp + 4), RL(sp), 1); re
 
 /* ---- menu bar and pull-down menus, drawn straight into the screen buffer ---- */
 
-extern UBYTE *Screen;
 int Color2Idx(UWORD r, UWORD g, UWORD b);
 int TextRaw(const UBYTE *s, int n, int x, int y, int col, int size, int face);
 int TextRawWidth(const UBYTE *s, int n, int size, int face);
@@ -4972,7 +4974,7 @@ static ULONG T_TETextBox(Regs *r, ULONG sp)
     LONG len = RL(sp + 6);
     int l, t, rr, b;
     if (len <= 0 || !port) return sp + 14;
-    if (!Screen || !RL(port + 2) || !(pm = RL(RL(port + 2))) || RL(pm) != (ULONG)Screen) {   /* offscreen: QuickDraw text */
+    if (!Screen || !RL(port + 2) || !(pm = RL(RL(port + 2))) || RL(pm) != SCRBASE) {   /* offscreen: QuickDraw text */
         extern void QDTextBox(const UBYTE *s, LONG len, ULONG box, int just);
         QDTextBox((UBYTE *)RL(sp + 10), len, box, just);
         return sp + 14;

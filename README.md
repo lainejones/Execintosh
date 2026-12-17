@@ -5,7 +5,7 @@ emulation and no Mac ROM: the program's own 68k code runs on the Amiga's CPU, an
 supplies the Mac Toolbox it calls (QuickDraw, windows, menus, dialogs, sound, files and more) on
 top of AmigaOS.
 
-It is made for particular programs and grows program by program: more than twenty games (Warcraft,
+It is made for particular programs and grows program by program: more than thirty games (Warcraft,
 SimCity 2000, Marathon, Lemmings, Dark Forces and others) and applications such as Word, Excel,
 ClarisWorks and Photoshop.
 
@@ -16,9 +16,9 @@ The full list, and how far each one gets, is [at the end of this page](#programs
 * AmigaOS 3.1 or newer (tested mostly on 3.2) with a 68020 or better. A 68030 or 68060 is
   recommended.
 * The lowest 8 KB of memory kept free from boot: the Mac's global variables live there, as
-  for ShapeShifter. Put `ReserveLow` (it comes with ShapeShifter 3.20), `PrepareEmul`, `RsrvWarm` or
+  for ShapeShifter. Put `ReserveLow` (in the Execintosh drawer), `PrepareEmul`, `RsrvWarm` or
   `RsrvCold` at the start of `S:Startup-Sequence`; with the MMU libraries, `MuMove4K PREPAREEMUL`
-  does it. Without one of them Execintosh says so and stops.
+  does it. Without one of them Execintosh offers to reserve it with ReserveLow and restart the Amiga.
 * An 8-bit 640x480 screen: RTG or AGA. For RTG we suggest PrismRTG, the RTG system Execintosh is
   tested with on real Amigas; Picasso96 and CyberGraphX work too. On AGA, Execintosh does its own
   chunky-to-planar conversion. Or, with `WINDOW`, a window on the Workbench screen (see [Start options](docs/options.md)).
@@ -58,7 +58,7 @@ The full list, and how far each one gets, is [at the end of this page](#programs
 * No CD audio (music tracks): games that play their music from the CD are silent.
 * No QuickTime: movies are skipped, and music played through QuickTime (Marathon, DOOM) is silent.
 * No printing.
-* Without `WINDOW`, only one screen mode (640x480, 256 colours).
+* Without `WINDOW`, the Mac screen is 640x480 or smaller (`SIZE`), in 2, 16 or 256 colours (`DEPTH`).
 * `.dmg` (UDIF) images cannot be read on the Amiga (copy the files over instead, see [Adding a game](docs/adding-games.md)).
 * PowerPC-only programs cannot run; only 68K code.
 * Text uses a Mac bitmap font when there is one at the asked size (the game's own, then
@@ -96,9 +96,18 @@ Other 68k Mac programs may run, but expect missing pieces.
 | Railroad Tycoon | runs to its game map; laying track works |
 | Sid Meier's Pirates! Gold | a new career: era, nationality, the sword duel, towns and taverns, sailing the Caribbean |
 | Lemmings (1.4.2) | plays, with music |
+| Xmas Lemmings (1.4.4), Holiday Lemmings 1993 (1.5.3) | play |
+| Oh No! More Lemmings (1.0) | starts and asks for a number from its manual; its demo plays |
+| Lode Runner: The Legend Returns (1.0, 1.1.4) | the first level plays; 1.1.4 from its own Mac installer, run in Execintosh |
+| Lode Runner (the 1984 original) | plays |
+| Oids (1.3) | plays, in 16 colours |
+| Beyond Dark Castle | the Ante Room and the Computer Room play |
+| Pirates! (1988) | a new career through the story and the opening duel |
+| The Secret of Monkey Island | intro, and walking about Mêlée Island's harbour |
 | Gauntlet | runs its first level, with sound and speech; the controls are not worked out yet |
-| Defender of the Crown | runs with music to the map and its menus; start it with `SIZE=512x342` |
-| The King of Chicago | plays; start it with `SIZE=512x342` |
+| Defender of the Crown | runs with music to the map and its menus |
+| The King of Chicago | plays |
+| Goblins 3 (1.00) | the first level plays, with music; saves and loads |
 | Marathon (1.2) | plays, with sound effects (no music) |
 | Marathon 2: Durandal | plays, with music and sound |
 | Marathon Infinity | plays |

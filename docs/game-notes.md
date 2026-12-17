@@ -48,11 +48,29 @@ names and paths.
 
 * **Gauntlet, Defender of the Crown, The King of Chicago**: black-and-white games for the first
   Macs, from their folders with **Add from folder...**. Defender of the Crown and The King of
-  Chicago need the tool type `SIZE=512x342` (the screen of those Macs, shown in the middle of the
-  Amiga's). Gauntlet starts a game with a held click on its title, then New Game from its
+  Chicago use the screen of those Macs, 512x342, shown in the middle of the Amiga's; Execintosh
+  sets that by itself. Gauntlet starts a game with a held click on its title, then New Game from its
   menus (Command-N). In Defender of the Crown click a lord's name, not his picture. The King of Chicago
   starts from its Projector menu, Start the Show (or by itself after a minute); click a thought
   balloon to choose.
+
+* **Goblins 3**: from its folder, with **Add from folder...** (the program is `Gob3`). After the title
+  it asks for a colour from the chart in the game's box: type the colour's number. The icons for
+  saving, the hint, the newspaper and so on come down when the pointer is at the top edge, and only
+  while you hold no object. Command-Q quits.
+
+* **Beyond Dark Castle**: put its four files, Beyond Dark Castle, BDC Prefs, BDC Data A (disk 1) and
+  BDC Data B (disk 2), in one folder and pick `Beyond Dark Castle`. A and D walk, W and S go up and
+  down, E ducks, Q opens doors and works switches, the mouse aims and throws; its Options change the
+  keys. The lower left door of the Ante Room leads to the room with the save
+  switches (saving has not been tested yet).
+
+* **Oids**: keep its galaxy files in the program's folder, with their `._` files (or their Mac types):
+  without the types the list of galaxies is empty.
+
+* **Lode Runner: The Legend Returns** 1.1.4: its Mac installer runs in Execintosh (start it with
+  APP= and its name, and press Return). It unpacks the game into a folder beside itself; add that
+  folder as the game. The numeric keypad moves the runner.
 
 * **Lemmings, Dark Castle, Maelstrom, Marathon, Marathon 2, Marathon Infinity, The Ultimate
   DOOM**: from their folders (unpacked from their archives, see [Adding a game](adding-games.md)), with **Add from folder...**; none of them needs its CD. On a graphics card add the
