@@ -64,17 +64,20 @@ static struct AHIAudioCtrl *Actrl;
  * at once: all of it for one channel (Day of the Tentacle and Dark Forces mix their own single
  * stream, and Dark Forces' only reaches a tenth of full scale), half for two, and 3.0 from three on
  * (Warcraft rarely plays more than 3-4 sounds at once). It only ever goes down, so nothing pumps. */
-static int LoudMost, LoudHw;
+#define MUSCH 3                         /* music plays on 3 channels at once: 3 times as loud (music.c) */
+#define NCH (MAXCH + MUSCH)             /* AHI channels: the Mac's, then music (the first also the sound buffer) */
+static int LoudMost, LoudHw, LoudMus;
 static void Loudness(void)
 {
     int i, n = LoudHw;
     struct AHIEffMasterVolume mv;
     for (i = 0; i < MAXCH; i++) if (Ch[i].chan && Ch[i].playing) n++;
+    if (n < 3 && LoudMus) n = 3;                /* beside music the effects come and go: one level from the start */
     if (n < 1) n = 1;
     if (n <= LoudMost || !Actrl) return;
     LoudMost = n;
     mv.ahie_Effect = AHIET_MASTERVOLUME;
-    mv.ahiemv_Volume = n >= 3 ? 0x30000 : (ULONG)(MAXCH + 1) * 0x10000 / n;
+    mv.ahiemv_Volume = n >= 3 ? (ULONG)3 * NCH * 0x10000 / (MAXCH + 1) : (ULONG)NCH * 0x10000 / n;    /* (as with MAXCH + 1 channels) */
     AHI_SetEffect(&mv, Actrl);
 }
 static int NLog;
@@ -121,9 +124,9 @@ static void SoundOpen(void)
                               AHIDB_Name, (ULONG)name, AHIDB_BufferLen, sizeof name, TAG_DONE);
             if (bits >= 14 && pan && !hifi && dl && !strncmp(name, def, dl) && !strstr(name, "alibrat")) { id = m; break; }
         }
-        Actrl = AHI_AllocAudio(AHIA_AudioID, id, AHIA_MixFreq, 22050, AHIA_Channels, MAXCH + 1, AHIA_Sounds, 2 * MAXCH + 1, TAG_DONE);
+        Actrl = AHI_AllocAudio(AHIA_AudioID, id, AHIA_MixFreq, 22050, AHIA_Channels, NCH, AHIA_Sounds, 2 * MAXCH + 1, TAG_DONE);
         if (!Actrl && id != AHI_DEFAULT_ID)
-            Actrl = AHI_AllocAudio(AHIA_AudioID, AHI_DEFAULT_ID, AHIA_MixFreq, AHI_DEFAULT_FREQ, AHIA_Channels, MAXCH + 1, AHIA_Sounds, 2 * MAXCH + 1, TAG_DONE);
+            Actrl = AHI_AllocAudio(AHIA_AudioID, AHI_DEFAULT_ID, AHIA_MixFreq, AHI_DEFAULT_FREQ, AHIA_Channels, NCH, AHIA_Sounds, 2 * MAXCH + 1, TAG_DONE);
         if (!Actrl) { Log("sound: AHI_AllocAudio failed, sound is off\n"); return; }
         name[0] = 0;
         AHI_GetAudioAttrs(AHI_INVALID_ID, Actrl, AHIDB_Name, (ULONG)name, AHIDB_BufferLen, sizeof name, TAG_DONE);
@@ -1055,6 +1058,47 @@ void SoundDrvTick(void)
     }
 }
 
+/* ---- music (music.c) ---- its ring loops on the channel of the Mac sound buffer, which a program that
+ * plays QuickTime movies does not fill itself */
+static int MusOn, MusLoaded;
+int SoundMusicStart(WORD *ring, ULONG frames, ULONG hz)
+{
+    SoundOpen();
+    if (!AhiOK || HwState == 2) return 0;
+    HwState = 3;
+    if (!MusLoaded) {
+        struct AHISampleInfo si;
+        si.ahisi_Type = AHIST_M16S;
+        si.ahisi_Address = ring;
+        si.ahisi_Length = frames;
+        if (AHI_LoadSound(2 * MAXCH, AHIST_DYNAMICSAMPLE, &si, Actrl)) { Log("music: AHI_LoadSound failed\n"); return 0; }
+        MusLoaded = 1;
+    }
+    LoudMus = 1; Loudness();
+    {   /* the same sound at the same place on all of them: they must start in the same mixing pass */
+        int i;
+        Disable();
+        for (i = 0; i < MUSCH; i++) {
+            AHI_SetFreq(MAXCH + i, hz, Actrl, AHISF_IMM);
+            AHI_SetSound(MAXCH + i, 2 * MAXCH, 0, 0, Actrl, AHISF_IMM);     /* loops */
+        }
+        Enable();
+    }
+    MusOn = 1;
+    return 1;
+}
+void SoundMusicVol(int v)               /* 0 to 256 */
+{
+    int i;
+    if (MusOn) for (i = 0; i < MUSCH; i++) AHI_SetVol(MAXCH + i, v > 256 ? 0x10000 : (ULONG)v << 8, 0x8000, Actrl, AHISF_IMM);
+}
+void SoundMusicStop(void)
+{
+    int i;
+    if (MusOn) for (i = 0; i < MUSCH; i++) AHI_SetSound(MAXCH + i, AHI_NOSOUND, 0, 0, Actrl, AHISF_IMM);
+    MusOn = 0;
+}
+
 void SoundCleanup(void)
 {
     int i;
@@ -1063,6 +1107,7 @@ void SoundCleanup(void)
         if (AhiOK) { AHI_SetSound(MAXCH, AHI_NOSOUND, 0, 0, Actrl, AHISF_IMM); AHI_UnloadSound(2 * MAXCH, Actrl); }
         FreeVec(HwRing); HwRing = 0;
     }
+    if (MusLoaded) { SoundMusicStop(); AHI_UnloadSound(2 * MAXCH, Actrl); MusLoaded = 0; }
     for (i = 0; i < MAXCH; i++) if (Ch[i].chan) { StopSound(&Ch[i]); Ch[i].chan = 0; }
     if (Actrl) { AHI_ControlAudio(Actrl, AHIC_Play, FALSE, TAG_DONE); AHI_FreeAudio(Actrl); }
     Actrl = 0;

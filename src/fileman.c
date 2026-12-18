@@ -623,6 +623,15 @@ static struct { BPTR fh; LONG pos, eof; char path[300]; char leaf[64]; LONG diri
 #define REFBASE 190
 static int FcbIndex(WORD ref) { int i = (ref - REFBASE) / 2; return (ref >= REFBASE && !(ref & 1) && i < MAXFCB && FCB[i].fh) ? i : -1; }
 
+/* the Amiga file behind an open data fork (music.c) */
+int RefToPath(WORD ref, char *path)
+{
+    int i = FcbIndex(ref);
+    if (i < 0 || FCB[i].rsrc) return 0;
+    strcpy(path, FCB[i].path);
+    return 1;
+}
+
 static WORD OpenFork(const char *path, const char *leaf, LONG dirid, int perm, int rsrc, WORD *err)
 {
     int i;
@@ -1467,6 +1476,14 @@ static void SpecPath(ULONG spec, char *path, char *leaf)
 {
     MacToAmiga(spec + 6, DirFor(SW(spec), RL(spec + 2)), path, 300, leaf);
 }
+/* the Amiga file of an FSSpec (music.c): 1 if there is such a file, in either fork */
+int SpecToPath(ULONG spec, char *path)
+{
+    char leaf[64];
+    if (!spec) return 0;
+    SpecPath(spec, path, leaf);
+    return path[0] != 0;
+}
 /* FSMakeFSSpec's work: name (Pascal string in Mac memory: a leaf, a partial or a full path) relative
  * to vRef/dirID -> FSSpec at spec. Returns noErr, or fnfErr if the file is not there (the spec is
  * filled in either way, as on the Mac). Also used by ResolveAlias. */
@@ -1617,7 +1634,7 @@ static ULONG T_HighLevelFS(Regs *r, ULONG sp)
         WW(LM_ResErr, ref ? noErr : fnfErr);
         return sp + 6;
     }
-    case 0x9: {                                         /* FSpRename(spec, newName) */
+    case 0x9: case 0xB: {                               /* FSpRename(spec, newName) ($B; Excel 5.0 was seen with 9) */
         char to[300];
         UBYTE *nn = (UBYTE *)RL(sp);
         SpecPath(RL(sp + 4), path, leaf);

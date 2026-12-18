@@ -3019,6 +3019,25 @@ static ULONG NewGW(R4 *b, int depth, ULONG ctab, ULONG flags)
     if (cth) WL(pm + 42, cth);
     return p;
 }
+/* a GWorld's own device, made when it is asked for (one made with noNewDevice has the screen's). Its PixMap
+ * is the GWorld's: Marathon 1.2 resizes its view by changing gdPMap's bounds and rowBytes - handed the
+ * screen's device, it did that to the screen */
+static ULONG GwDevice(ULONG gw)
+{
+    ULONG h, g, pm;
+    if (!gw || !RL(gw + 2) || !(pm = RL(RL(gw + 2)))) return MainGD;
+    if (RL(gw + 108) != MainGD || RL(pm + 42) == MainCT) return RL(gw + 108);
+    if (!(h = MMNewHandle(62, 1))) return MainGD;
+    g = RL(h);
+    memcpy((void *)g, (void *)RL(MainGD), 62);
+    WW(g, 0);                                       /* no driver */
+    WW(g + 20, 0x0401 | (RW(g + 20) & 1));          /* not a screen, not active: ramInit, colour */
+    WL(g + 22, RL(gw + 2));
+    WL(g + 30, 0);                                  /* last in the list */
+    memcpy((void *)(g + 34), (void *)(pm + 6), 8);
+    WL(gw + 108, h);
+    return h;
+}
 static ULONG T_QDExtensions(Regs *r, ULONG sp)
 {
     ULONG d0 = r->d[0], pop = d0 >> 16;
@@ -3035,7 +3054,7 @@ static ULONG T_QDExtensions(Regs *r, ULONG sp)
     }
     case 0x01: BOOLRES(sp + 4, 1); break;           /* LockPixels */
     case 0x02: break;                               /* UnlockPixels */
-    case 0x03: {                                    /* UpdateGWorld: only a new colour table is taken */
+    case 0x03: {                                    /* UpdateGWorld: a new size and a new colour table are taken */
         ULONG gw = RL(sp + 18) ? RL(RL(sp + 18)) : 0, ct = RL(sp + 8);
         DbgLog(r, "UpdateGWorld", ct, RL(sp));
         if (gw && ct && RL(ct) && RL(gw + 2) && RL(RL(gw + 2))) {
@@ -3043,12 +3062,41 @@ static ULONG T_QDExtensions(Regs *r, ULONG sp)
             if (cth && cth != ct && cth != MainCT && !MMSetHandleSize(cth, n)) memcpy((void *)RL(cth), (void *)RL(ct), n);
         }
         WL(sp + 22, 0);
+        if (gw && RL(sp + 12) && RL(gw + 2) && RL(RL(gw + 2))) {
+            /* Marathon 1.2 makes its view with the largest size and then sets the size chosen in its
+             * preferences; left as it was, its rows did not fit and its renderer wrote all over the screen */
+            ULONG pm = RL(RL(gw + 2)), old = RL(pm);
+            R4 b;
+            LONG w, h, rb;
+            RdRect(RL(sp + 12), &b);
+            w = b.r - b.l; h = b.b - b.t;
+            if (w > 0 && h > 0 && (w != SW(pm + 12) - SW(pm + 8) || h != SW(pm + 10) - SW(pm + 6))) {
+                ULONG buf;
+                rb = RW(pm + 32) == 1 ? ((w + 15) >> 4) * 2 : ((w + 15) & ~15) + 16;
+                if (!(buf = MMNewPtr(rb * h, 1))) WL(sp + 22, 0x80000000UL);    /* gwFlagErr */
+                else {
+                    WL(pm, buf); WW(pm + 4, 0x8000 | rb);
+                    if (old) MMDisposePtr(old);
+                    WL(sp + 22, 0x00180000UL);      /* newRowBytes, reallocPix */
+                }
+            }
+            if (!RL(sp + 22) || RL(sp + 22) == 0x00180000UL) {
+                WW(pm + 6, b.t); WW(pm + 8, b.l); WW(pm + 10, b.b); WW(pm + 12, b.r);
+                WW(gw + 16, b.t); WW(gw + 18, b.l); WW(gw + 20, b.b); WW(gw + 22, b.r);
+                RgnSet(RL(gw + 24), b.t, b.l, b.b, b.r);
+                if (RL(gw + 108) && RL(gw + 108) != MainGD) memcpy((void *)(RL(RL(gw + 108)) + 34), (void *)(pm + 6), 8);
+            }
+        }
         break;
     }
     case 0x04: {                                    /* DisposeGWorld: pixels, colour table, PixMap, regions, port */
         ULONG gw = RL(sp), pmh, pm;
         if (!gw) break;
         if (ThePort() == gw) SetThePort(0);
+        if (RL(gw + 108) && RL(gw + 108) != MainGD) {
+            if (CurGD == RL(gw + 108)) { CurGD = MainGD; WL(LM_TheGDevice, CurGD); }
+            MMDisposeHandle(RL(gw + 108));
+        }
         pmh = RL(gw + 2);
         if (pmh && (pm = RL(pmh))) {
             if (RL(pm)) MMDisposePtr(RL(pm));
@@ -3066,7 +3114,7 @@ static ULONG T_QDExtensions(Regs *r, ULONG sp)
     case 0x0D: WL(sp + 4, 0); break;                /* GetPixelsState */
     case 0x0E: break;                               /* SetPixelsState */
     case 0x0F: WL(sp + 4, RL(RL(RL(sp)))); break;   /* GetPixBaseAddr */
-    case 0x12: WL(sp + 4, MainGD); break;           /* GetGWorldDevice */
+    case 0x12: WL(sp + 4, GwDevice(RL(sp))); break; /* GetGWorldDevice */
     case 0x13: BOOLRES(sp + 4, 1); break;           /* QDDone */
     case 0x14: WL(sp, 0x0130); break;               /* OffscreenVersion */
     case 0x16: BOOLRES(sp + 4, 1); break;           /* PixMap32Bit */

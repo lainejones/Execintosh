@@ -1,7 +1,7 @@
 # Start options
 
 ```
-Execintosh [DIR] [APP=name] [CD=...] [HEAP=kbytes] [CUE=file.cue] [WINDOW] [SIZE=WxH|MAX] [DEPTH=1|4|8] [MEM24] [VRAM|VRAMLOCK] [MODEID=hex] [PEER=host[:port]] [NETPORT=n] [LOG=file] [SETICON] [DRAWERNAME] [GAMENAME] [LAUNCHER]
+Execintosh [DIR] [APP=name] [CD=...] [HEAP=kbytes] [CUE=file.cue] [WINDOW] [SIZE=WxH|MAX] [DEPTH=1|4|8] [MUSIC=OFF|LOW|HIGH] [MEM24] [VRAM|VRAMLOCK] [MODEID=hex] [PEER=host[:port]] [NETPORT=n] [LOG=file] [SETICON] [DRAWERNAME] [GAMENAME] [LAUNCHER]
 ```
 
 * `DIR`: the drawer with the game. The default is the drawer Execintosh is in.
@@ -45,6 +45,12 @@ Execintosh [DIR] [APP=name] [CD=...] [HEAP=kbytes] [CUE=file.cue] [WINDOW] [SIZE
   and the default is 256. A few programs accept nothing else, and tell you to change the Monitors
   control panel. Execintosh knows Beyond Dark Castle (black and white) and Oids (16 colours;
   `DEPTH=1` works too) and does this by itself. `VRAM` does not go with it.
+* `MUSIC`: how music that a game plays through QuickTime (DOOM, Marathon) is made.
+  `MUSIC=LOW` is 11 kHz and takes about a fifth of a 68030 at 50 MHz; `MUSIC=HIGH` is 22 kHz
+  and takes about 40% of it, or 14% of a 68060 at 50 MHz. Both have 9 voices, as DOOM's OPL2 chip had.
+  The default is `LOW` on a 68020 or 68030 and `HIGH` on a 68040 or 68060. `MUSIC=OFF` leaves
+  the music out, as before, and gives the game that time.
+  Other music is not changed by it.
 * `MEM24`: takes the Mac's memory from below 16 MB. Programs of the 24-bit days that cut the top
   byte off addresses need it (The King of Chicago). It needs that much free memory there, so use
   a small `HEAP`, such as `HEAP=1024`.

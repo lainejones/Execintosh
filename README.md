@@ -56,7 +56,8 @@ The full list, and how far each one gets, is [at the end of this page](#programs
 ## Known limits
 
 * No CD audio (music tracks): games that play their music from the CD are silent.
-* No QuickTime: movies are skipped, and music played through QuickTime (Marathon, DOOM) is silent.
+* No QuickTime films: they are skipped. QuickTime music (DOOM, Marathon) is played, on a synthesizer of
+  Execintosh's own, so it does not sound like QuickTime's instruments.
 * No printing.
 * Without `WINDOW`, the Mac screen is 640x480 or smaller (`SIZE`), in 2, 16 or 256 colours (`DEPTH`).
 * `.dmg` (UDIF) images cannot be read on the Amiga (copy the files over instead, see [Adding a game](docs/adding-games.md)).
@@ -108,10 +109,10 @@ Other 68k Mac programs may run, but expect missing pieces.
 | Defender of the Crown | runs with music to the map and its menus |
 | The King of Chicago | plays |
 | Goblins 3 (1.00) | the first level plays, with music; saves and loads |
-| Marathon (1.2) | plays, with sound effects (no music) |
+| Marathon (1.2) | plays, with music and sound |
 | Marathon 2: Durandal | plays, with music and sound |
 | Marathon Infinity | plays |
-| The Ultimate DOOM | plays, with sound effects (no music) |
+| The Ultimate DOOM | plays, with music and sound |
 | Dark Castle (3.0.2) | plays, with sound |
 | Maelstrom (1.0) | plays, with sound |
 | Ms. MacPerson | plays |

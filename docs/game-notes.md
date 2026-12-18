@@ -79,6 +79,9 @@ names and paths.
   move and turn, D to fire, Space to use); Maelstrom's are in its "Configure the game controls"
   screen. Maelstrom's status line needs the Mac's Geneva 9 (see [Mac fonts](fonts.md)); without it the labels
   overlap.
+  DOOM's music is played with the instruments in its own `DOOM.WAD`. Marathon 1.2 plays music only when
+  Background Music is ticked in its Preferences; it uses Execintosh's own instruments, or those of a
+  `GENMIDI` file (the instrument list from a DOOM .WAD) or a .WAD in its drawer.
 
 ## Microsoft Excel 5.0
 

@@ -143,7 +143,7 @@ static void Play(int i)
         if (OpenWorkbenchObject((STRPTR)p, TAG_DONE)) return;
     }
     {   /* no workbench.library 44 (OS 3.1): run it from a Shell with its tool types */
-        static const char *keys[] = { "DIR", "HEAP", "PEER", "NETPORT", "LOG", "APP", "CD", "CUE", "SIZE", "MODEID", "DEPTH", 0 };
+        static const char *keys[] = { "DIR", "HEAP", "PEER", "NETPORT", "LOG", "APP", "CD", "CUE", "SIZE", "MODEID", "DEPTH", "MUSIC", 0 };
         static char cmd[900];
         struct DiskObject *d = GetDiskObject((STRPTR)p);
         BPTR in, out;

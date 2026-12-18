@@ -13,7 +13,7 @@ The scan found 1217 68k applications, 91 fat ones and 73 PowerPC-only ones. The 
 `ref/mac-collection-cpu.tsv`, with one line per application: folder, file, application, class
 and the number of CODE resources.
 
-## Status in 0.11.5 (2026-12-17)
+## Status in 0.11.6 (2026-12-17)
 
 Run with Execintosh by now, from this collection or its sources:
 
@@ -31,8 +31,8 @@ Run with Execintosh by now, from this collection or its sources:
 | Defender of the Crown | runs with music to the map and its menus |
 | The King of Chicago | plays |
 | Goblins 3 (1.00) | the first level plays, with music; saves and loads |
-| Marathon 1.2, Marathon 2, Marathon Infinity | play (Marathon 2 with music) |
-| The Ultimate DOOM | plays, sound effects (no music: QuickTime) |
+| Marathon 1.2, Marathon 2, Marathon Infinity | play (Marathon 1.2 and 2 with music) |
+| The Ultimate DOOM | plays, with music and sound effects |
 | Dark Castle 3.0.2, Maelstrom 1.0 | play, with sound |
 | Pirates! Gold (not in this collection: six installer floppies, installed on an emulated Mac first) | a new career, the duel, towns, sailing |
 | Prince of Persia | plays, colour and black and white |

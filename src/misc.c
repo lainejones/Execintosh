@@ -1351,23 +1351,27 @@ static ULONG T_Movies(Regs *r, ULONG sp)
     if ((d0 & 0xFFFF) == 0x0001) { WW(sp, noErr); return sp; }          /* EnterMovies */
     if ((d0 & 0xFFFF) == 0x0002) return sp;                              /* ExitMovies */
     /* OpenMovieFile(fileSpec, &resRefNum, permission): no movies here. Doom plays its MIDI music as
-     * QuickTime movies; when the file will not open it tries another name and then goes without music.
+     * QuickTime movies (music.c); when the file will not open it tries another name and then goes without music.
      * It sets d0 with move.w, so the high word is whatever was there: the argument size is known here */
     if ((d0 & 0xFFFF) == 0x0192) {
         static int n;
-        if (n++ < 4) Log("QuickTime OpenMovieFile: no QuickTime movies, fnfErr\n");
+        extern WORD MusicOpenFile(ULONG spec);
+        WORD ref = MusicOpenFile(RL(sp + 6));                           /* (a movie with music: music.c) */
+        if (ref) { if (RL(sp + 2)) WW(RL(sp + 2), ref); WW(sp + 10, noErr); return sp + 10; }
+        if (n++ < 4) Log("QuickTime OpenMovieFile: only movies with music, fnfErr\n");
         WW(sp + 10, (UWORD)-43);
         return sp + 10;
     }
+    { extern int MusicTrap(UWORD sel, ULONG *spp); if (MusicTrap(d0 & 0xFFFF, &sp)) return sp; }
     /* other calls: the high word is taken as the argument size only when it looks like one (a junk
      * high word popped 2347 bytes for Doom and wrecked its stack) */
     if (pop > 64) Fatal("QuickTime call $%04lX (arguments unknown, d0 = $%08lX)", d0 & 0xFFFF, d0);
     Log("QuickTime call $%08lX: not implemented, arguments dropped\n", d0);
     return sp + pop;
 }
-/* Component Manager (A82A, selector in d0): there are no components. Marathon asks for QuickTime
+/* Component Manager (A82A, selector in d0): there are no components but the instruments. Marathon asks for QuickTime
  * Musical Instruments ('inst' 'ss  ') with FindNextComponent once Gestalt 'qtim' says QuickTime 2;
- * none found means it plays its own music. Any other selector stops with a message (the argument
+ * none found means it has no music. Any other selector stops with a message (the argument
  * size of a Component Manager call is not in d0, so it cannot be dropped safely). */
 static ULONG T_Component(Regs *r, ULONG sp)
 {
@@ -1380,6 +1384,11 @@ static ULONG T_Component(Regs *r, ULONG sp)
         return sp;
     }
     WL(sp + pop, 0);                                 /* 0 components / no component */
+    {   /* QuickTime's instruments: Marathon has music only when they are there. music.c plays the notes */
+        extern int WantMusic;
+        ULONG d = RL(sp);
+        if (d && RL(d) == OST('i','n','s','t') && WantMusic && (pop == 4 || !RL(sp + 4))) WL(sp + pop, 0x00010001);
+    }
     return sp + pop;
 }
 /* AAA3 with d0 = $000E004D: called once by Warcraft's full-screen setup after QuickTime was found,
