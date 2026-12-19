@@ -3173,6 +3173,7 @@ ULONG QDMainDevice(void) { return MainGD; }
 void QDSetPort(ULONG p) { SetThePort(p); }
 void QDFrameRectAt(ULONG a) { R4 x; RdRect(a, &x); FrameR(x); }
 void QDInitCPort(ULONG p) { InitColorPort(p); }
+void QDInitOldPort(ULONG p) { InitOldPort(p); }
 void QDOpenOldPort(ULONG p) { ULONG save = ThePort(); WL(p + 24, 0); WL(p + 28, 0); InitOldPort(p); if (save) SetThePort(save); }   /* an old-style GrafPort on the screen (window.c: GetWMgrPort) */
 ULONG QDNewRgn(void) { return NewRgnH(); }
 void QDRgnSet(ULONG h, WORD t, WORD l, WORD b, WORD r) { RgnSet(h, t, l, b, r); }

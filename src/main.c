@@ -31,7 +31,7 @@
 #include "mac.h"
 
 extern struct ExecBase *SysBase;
-static const char Version[] __attribute__((used)) = "$VER: Execintosh 0.11.6 (17.12.2026)";
+static const char Version[] __attribute__((used)) = "$VER: Execintosh 0.11.7 (19.12.2026)";
 
 ULONG MacA5, MacStackLo, MacStackHi;
 ULONG PollLo, PollHi;           /* the running stack, for the VBlank poll (entry.s, thread.c) */
@@ -779,6 +779,7 @@ int main(void)
     MemInstallTraps();
     ResInstallTraps();
     MiscInstallTraps();
+    { extern void PrintInstallTraps(void); PrintInstallTraps(); }
     QDInstallTraps();
     WinInstallTraps();
     PalInstallTraps();
@@ -844,6 +845,7 @@ int main(void)
 out_heap:
     TimeCleanup();
     { extern void ThreadCleanup(void); ThreadCleanup(); }   /* (after TimeCleanup: no poll runs on a thread stack any more) */
+    { extern void PrintCleanup(void); PrintCleanup(); }
     { extern void MusicCleanup(void); MusicCleanup(); }
     { extern void SoundCleanup(void); SoundCleanup(); }
     { extern void NetCleanup(void); NetCleanup(); }

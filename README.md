@@ -58,7 +58,7 @@ The full list, and how far each one gets, is [at the end of this page](#programs
 * No CD audio (music tracks): games that play their music from the CD are silent.
 * No QuickTime films: they are skipped. QuickTime music (DOOM, Marathon) is played, on a synthesizer of
   Execintosh's own, so it does not sound like QuickTime's instruments.
-* No printing.
+* Printing is in black and white at 72 dots per inch, as sharp as the screen (see [Printing](#printing)).
 * Without `WINDOW`, the Mac screen is 640x480 or smaller (`SIZE`), in 2, 16 or 256 colours (`DEPTH`).
 * `.dmg` (UDIF) images cannot be read on the Amiga (copy the files over instead, see [Adding a game](docs/adding-games.md)).
 * PowerPC-only programs cannot run; only 68K code.
@@ -129,7 +129,7 @@ Saving and loading, game by game: [docs/save-load.md](docs/save-load.md).
 
 | Application | State |
 |---|---|
-| Microsoft Word 5.1 | typing, formatting dialogs, tables, Find/Replace, Save/Open, Print Preview |
+| Microsoft Word 5.1 | typing, formatting dialogs, tables, Find/Replace, Save/Open, Print Preview, Page Setup and Print |
 | Microsoft Excel 4.0 | worksheets, formulas, menus and dialogs, Save/Open |
 | Microsoft Excel 5.0 (68k) | workbooks with sheet tabs, toolbars, formulas, Format Cells, Save ([setup note](docs/game-notes.md#microsoft-excel-50)) |
 | ClarisWorks 2.1 | word processing, spreadsheet, drawing, painting, database |
@@ -137,6 +137,15 @@ Saving and loading, game by game: [docs/save-load.md](docs/save-load.md).
 | ClarisImpact 2.0 | starts, opens a drawing and draws |
 | Adobe Photoshop 4.0 | painting, selections, layers, filters with plug-ins, Save/Open in its own dialogs |
 | Adobe Photoshop 2.0.1 and 3.0.4 | start, make and paint an image; 2.0.1 saves and reopens |
+
+### Printing
+
+A Mac program's Print goes to the Amiga's printer through printer.device: the printer driver and port
+set in Printer prefs. Execintosh has its own Page Setup box (US Letter or A4, portrait or landscape)
+and Print box (copies, pages); a program adds its own options to them, as on a Mac. Pages are printed
+in black and white at 72 dots per inch. With the PostScript printer driver, pages came out black
+until its shading was set to grey scale in Printer prefs. So far only Microsoft Word 5.1 has been
+tried.
 
 ## Licence
 

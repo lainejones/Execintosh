@@ -5459,6 +5459,161 @@ static ULONG T_Pack0(Regs *r, ULONG sp)
  * the Standard File calls they extend: shown as those, without the preview. sel: the Pack3 selector */
 ULONG SFPreviewCall(Regs *r, ULONG sp, int sel) { return Pack3Sel(r, sp - 2, sel); }
 
+/* ---- the Printing Manager's boxes (print.c): Execintosh's own Page Setup and Print. A TPrDlg is a
+ * DialogRecord and after it pFltrProc, pItemProc, hPrintUsr, fDoIt, fDone and four longs for the program.
+ * PrStlInit/PrJobInit make the box (hidden); a program may add items of its own with AppendDITL and put
+ * its own pItemProc in front of ours, as on the Mac (Word 5.1 adds its Section Range and options);
+ * PrDlgMain runs it. Our pItemProc is the private trap PRITEM. ---- */
+#define PRITEM 0xAB89
+#define PD_FILTER 170
+#define PD_ITEMPROC 174
+#define PD_HPRINT 178
+#define PD_DOIT 182
+#define PD_DONE 183
+void PrSetPage(ULONG hp, int paper, int land);
+int PrPaper(ULONG hp);
+int PrLand(ULONG hp);
+static ULONG PrDlgW;
+static int PrDlgJob;
+static ULONG DitlItem(ULONG p, int t, int l, int b, int r, int type, const char *s)
+{
+    int n = strlen(s);
+    WL(p, 0); WW(p + 4, t); WW(p + 6, l); WW(p + 8, b); WW(p + 10, r); WB(p + 12, type); WB(p + 13, n);
+    memcpy((void *)(p + 14), s, n);
+    return p + 14 + ((n + 1) & ~1);
+}
+static void PrRadio(ULONG d, int n, int on)
+{
+    ULONG it = DItem(d, n, 0, 0), a = it ? CtlField(RL(it), 18) : 0;
+    if (a && SW(a) != on) { WW(a, on); if (RB(d + W_VIS)) DrawCtl(RL(it)); }
+}
+static int PrNum(ULONG d, int n)                /* the number typed in edit item n; -1 if none */
+{
+    ULONG it = DItem(d, n, 0, 0), h = it ? RL(it) : 0;
+    int i, len = h && RL(h) ? MMGetHandleSize(h) : 0, v = -1;
+    for (i = 0; i < len; i++) {
+        UBYTE c = RB(RL(h) + i);
+        if (c >= '0' && c <= '9') v = (v < 0 ? 0 : v * 10) + c - '0';
+        else if (c != ' ') break;
+        if (v > 9999) v = 9999;
+    }
+    return v;
+}
+ULONG WinPrDialog(int job, ULONG hp)
+{
+    ULONG ditl = MMNewHandle(400, 1), q, d = 0, st;
+    UBYTE rect[8];
+    int h = job ? 132 : 128, w = 320, first = 1, last = 9999, copies = 1, all;
+    char cs[8], fs[8], ls[8];
+    if (!ditl || !(st = MMNewPtr(204, 1))) { if (ditl) MMDisposeHandle(ditl); return 0; }
+    if (hp && RL(hp)) { first = SW(RL(hp) + 62); last = SW(RL(hp) + 64); copies = SW(RL(hp) + 66); }
+    all = first <= 1 && last >= 9999;
+    copies = 1;                                         /* as the Mac's drivers: each Print box starts at one copy */
+    sprintf(cs, "%d", copies);
+    if (all) fs[0] = ls[0] = 0; else { sprintf(fs, "%d", first); sprintf(ls, "%d", last); }
+    q = RL(ditl) + 2;
+    if (job) {
+        WW(RL(ditl), 10);
+        q = DitlItem(q, 100, 240, 120, 310, 4, "Print");
+        q = DitlItem(q, 100, 150, 120, 220, 4, "Cancel");
+        q = DitlItem(q, 10, 12, 26, 310, 8 | 128, "Print on the Amiga printer");
+        q = DitlItem(q, 38, 12, 54, 70, 8 | 128, "Copies:");
+        q = DitlItem(q, 38, 78, 54, 112, 16, cs);
+        q = DitlItem(q, 66, 12, 82, 70, 8 | 128, "Pages:");
+        q = DitlItem(q, 65, 74, 83, 124, 6, "All");
+        q = DitlItem(q, 65, 128, 83, 186, 6, "From:");
+        q = DitlItem(q, 66, 190, 82, 224, 16, fs);
+        q = DitlItem(q, 66, 234, 82, 258, 8 | 128, "To:");
+        q = DitlItem(q, 66, 264, 82, 298, 16, ls);
+    } else {
+        WW(RL(ditl), 7);
+        q = DitlItem(q, 96, 240, 116, 310, 4, "OK");
+        q = DitlItem(q, 96, 150, 116, 220, 4, "Cancel");
+        q = DitlItem(q, 14, 12, 30, 96, 8 | 128, "Paper:");
+        q = DitlItem(q, 13, 100, 31, 194, 6, "US Letter");
+        q = DitlItem(q, 13, 200, 31, 260, 6, "A4");
+        q = DitlItem(q, 46, 12, 62, 96, 8 | 128, "Orientation:");
+        q = DitlItem(q, 45, 100, 63, 194, 6, "Portrait");
+        q = DitlItem(q, 45, 200, 63, 300, 6, "Landscape");
+    }
+    MMSetHandleSize(ditl, q - RL(ditl));
+    rect[0] = 0; rect[1] = 40; rect[2] = 0; rect[3] = 0; rect[4] = (40 + h) >> 8; rect[5] = 40 + h; rect[6] = w >> 8; rect[7] = w;
+    AutoPos(rect, 0x280A, 8);
+    d = MakeDialog(st, (ULONG)rect, (const UBYTE *)"\0", 0, 1, 0xFFFFFFFF, 0, ditl, 0);
+    MMDisposeHandle(ditl);
+    if (!d) { MMDisposePtr(st); return 0; }
+    WL(d + PD_FILTER, 0);
+    WL(d + PD_ITEMPROC, TrapStub(PRITEM));
+    WL(d + PD_HPRINT, hp);
+    WB(d + PD_DOIT, 0); WB(d + PD_DONE, 0);
+    SetCancelItem(d, 2);
+    if (job) { PrRadio(d, 6, all); PrRadio(d, 7, !all); WW(d + D_EDIT, 4); }
+    else { int pa = PrPaper(hp), la = PrLand(hp); PrRadio(d, 4, !pa); PrRadio(d, 5, pa); PrRadio(d, 7, !la); PrRadio(d, 8, la); }
+    PrDlgW = d; PrDlgJob = job;
+    Log("Print: %s box made\n", job ? "Print" : "Page Setup");
+    return d;
+}
+/* our pItemProc(dlg, item) */
+static ULONG T_PrItem(Regs *r, ULONG sp)
+{
+    ULONG d = RL(sp + 2), hp = RL(d + PD_HPRINT), p = hp ? RL(hp) : 0;
+    int it = SW(sp);
+    if (d != PrDlgW) return sp + 6;
+    if (PrDlgJob) {
+        if (it == 1) {
+            int c = PrNum(d, 5), f = PrNum(d, 9), l = PrNum(d, 11);
+            ULONG a = CtlField(RL(DItem(d, 7, 0, 0)), 18);
+            if (c < 1) c = 1;
+            if (c > 99) c = 99;
+            if (a && SW(a)) {                   /* From: an empty field is the first or the last page */
+                if (f < 1) f = 1;
+                if (l < 1) l = 9999;
+                if (l < f) l = f;
+            } else { f = 1; l = 9999; }
+            if (p) { WW(p + 62, f); WW(p + 64, l); WW(p + 66, c); WB(p + 68, 0); }
+            WB(d + PD_DOIT, 1); WB(d + PD_DONE, 1);
+        } else if (it == 2) WB(d + PD_DONE, 1);
+        else if (it == 6) { PrRadio(d, 6, 1); PrRadio(d, 7, 0); }
+        else if (it == 7 || it == 8 || it == 10) { PrRadio(d, 6, 0); PrRadio(d, 7, 1); }
+    } else {
+        if (it == 1) {
+            ULONG a = CtlField(RL(DItem(d, 5, 0, 0)), 18), b = CtlField(RL(DItem(d, 8, 0, 0)), 18);
+            PrSetPage(hp, a && SW(a), b && SW(b));
+            WB(d + PD_DOIT, 1); WB(d + PD_DONE, 1);
+        } else if (it == 2) WB(d + PD_DONE, 1);
+        else if (it == 4 || it == 5) { PrRadio(d, 4, it == 4); PrRadio(d, 5, it == 5); }
+        else if (it == 7 || it == 8) { PrRadio(d, 7, it == 7); PrRadio(d, 8, it == 8); }
+    }
+    return sp + 6;
+}
+/* PrDlgMain's loop: show the box, ModalDialog with its filter, its pItemProc on each item until fDone */
+int WinPrRun(ULONG d)
+{
+    ULONG save = QDThePort(), iv = MMNewPtr(2, 1);
+    int doit;
+    if (!d) return 0;
+    WB(d + PD_DONE, 0);
+    ToFront(d);
+    Shown(d);
+    DlgShow(d);
+    DlgOutline(d, SW(d + D_DEF));
+    while (!RB(d + PD_DONE)) {
+        int it = ModalLoop(d, RL(d + PD_FILTER), iv);
+        UWORD a[3];
+        a[0] = it; a[1] = d >> 16; a[2] = d;
+        QDSetPort(d);
+        Call68kStack(RL(d + PD_ITEMPROC), (ULONG)a, 6);
+    }
+    doit = RB(d + PD_DOIT) != 0;
+    Log("Print: %s box -> %s\n", d == PrDlgW && PrDlgJob ? "Print" : "Page Setup", doit ? "OK" : "Cancel");
+    if (d == PrDlgW) PrDlgW = 0;
+    DlgClosed(d, 0);
+    MMDisposePtr(d);
+    if (iv) MMDisposePtr(iv);
+    QDSetPort(save);
+    return doit;
+}
+
 void WinInstallTraps(void)
 {
     SetTB(0xA912, T_InitWindows);
@@ -5549,6 +5704,7 @@ void WinInstallTraps(void)
     SetTB(0xA97C, T_GetNewDialog);
     SetTB(0xAA68, T_DialogDispatch);
     SetTB(STDFILTER, T_StdFilter);
+    SetTB(PRITEM, T_PrItem);
     SetTB(STDCDEF, T_StdCDEF);
     SetTB(STDWDEF, T_StdWDEF);
     SetTB(STDMDEF, T_StdMDEF);

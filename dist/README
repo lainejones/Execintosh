@@ -61,7 +61,7 @@ Programs:
                                             mission, with music
   Star Wars: X-Wing (CD)                    intro, concourse, flying in the Proving Ground
   Microsoft Word 5.1                        typing, formatting dialogs, tables, Find/Replace,
-                                            Save/Open, Print Preview
+                                            Save/Open, Print Preview, Page Setup and Print
   Microsoft Excel 4.0                       worksheets, formulas, menus and dialogs, Save/Open
   Microsoft Excel 5.0 (68k)                 workbooks with sheet tabs, toolbars, formulas, Format
                                             Cells, Save (see below)
@@ -76,6 +76,13 @@ Programs:
                                             reopens
 
 Saving and loading, game by game: docs/save-load.md.
+
+Printing: a Mac program's Print goes to the Amiga's printer through printer.device: the printer
+driver and port set in Printer prefs. Execintosh has its own Page Setup box (US Letter or A4,
+portrait or landscape) and Print box (copies, pages); a program adds its own options to them, as
+on a Mac. Pages are printed in black and white at 72 dots per inch. With the PostScript printer
+driver, pages came out black until its shading was set to grey scale in Printer prefs. So far only
+Microsoft Word 5.1 has been tried.
 
 Microsoft Excel 5.0 looks for its helper files next to the program: copy the contents of its
 extensions for system folder and VBA Ext 68k folders into the Excel folder itself. It warns once
@@ -468,7 +475,7 @@ Known limits
 * No CD audio (music tracks): games that play their music from the CD are silent.
 * No QuickTime films: they are skipped. QuickTime music (DOOM, Marathon) is played, on a synthesizer of
   Execintosh's own, so it does not sound like QuickTime's instruments.
-* No printing.
+* Printing is in black and white at 72 dots per inch, as sharp as the screen (see Printing).
 * Without WINDOW, the Mac screen is 640x480 or smaller (SIZE), in 2, 16 or 256 colours (DEPTH).
 * .dmg (UDIF) images cannot be read on the Amiga (copy the files over instead, see "Getting the
   Mac files onto the Amiga").

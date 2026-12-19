@@ -730,45 +730,6 @@ static ULONG T_Pack11(Regs *r, ULONG sp)
     return sp + args;
 }
 
-/* PrGlue ($A8FD), the Printing Manager: no printer to print on, but a program sets up its print record
- * at the start (Photoshop 2.0). Selector long on top; its bits 8-15 = bytes of parameters. PrOpen and
- * friends succeed, PrintDefault fills a US Letter page at 72 dpi, the dialogs are cancelled. */
-static WORD PrErr;
-static void PrDefault(ULONG hp)
-{
-    ULONG p;
-    if (!hp || !(p = RL(hp)) || MMGetHandleSize(hp) < 120) return;
-    memset((void *)p, 0, 120);
-    WW(p, 3);                                                   /* iPrVersion */
-    WW(p + 2, 0); WW(p + 4, 72); WW(p + 6, 72);                 /* prInfo: iDev, iVRes, iHRes */
-    WW(p + 8, 0); WW(p + 10, 0); WW(p + 12, 734); WW(p + 14, 576);       /* rPage */
-    WW(p + 16, -30); WW(p + 18, -18); WW(p + 20, 762); WW(p + 22, 594);  /* rPaper */
-    WW(p + 24, 0x0300); WW(p + 26, 792); WW(p + 28, 612);       /* prStl: wDev, iPageV, iPageH */
-    memcpy((void *)(p + 32), (void *)(p + 2), 14);              /* prInfoPT */
-    WW(p + 62, 1); WW(p + 64, 9999); WW(p + 66, 1);             /* prJob: first, last page, copies */
-}
-static ULONG T_PrGlue(Regs *r, ULONG sp)
-{
-    /* parameter bytes in bits 8-15: PrOpenDoc $04000C00 has 12, PrSetError $C0000200 2 (bits 16-23
-     * were used: right only for PrintDefault/PrValidate & co, and PrSetError's 2 bytes left Photoshop
-     * 4.0's stack two bytes off) */
-    ULONG sel = RL(sp), res = sp + 4 + ((sel >> 8) & 0xFF);
-    switch (sel >> 24) {
-    case 0xC8: case 0xD0: case 0x80: case 0x88: case 0x94: case 0x90: case 0x9C: PrErr = 0; return res;   /* PrOpen, PrClose, PrDrvrOpen/Close, PrCtlCall, PrPurge, PrNoPurge */
-    case 0xBA: WW(res, PrErr); return res;                      /* PrError */
-    case 0xC0: PrErr = SW(sp + 4); return res;                  /* PrSetError */
-    case 0x20: PrDefault(RL(sp + 4)); return res;               /* PrintDefault */
-    case 0x52: WW(res, 0); return res;                          /* PrValidate: unchanged */
-    case 0x2A: case 0x32: WW(res, 0); return res;               /* PrStlDialog, PrJobDialog: cancelled */
-    case 0x58: return res;                                      /* PrJobMerge */
-    case 0x70: if (RL(sp + 4)) WW(RL(sp + 4) + 2, 2); return res;   /* PrGeneral: iError = opNotImpl (Photoshop 4.0) */
-    }
-    { static int n; if (n++ < 8) Log("PrGlue $%08lX: no printing\n", sel); }
-    PrErr = -128;                                               /* iPrAbort */
-    if ((sel >> 24) == 0x04 || (sel >> 24) == 0x10) WL(res, 0); /* PrOpenDoc, PrOpenPage-style results */
-    return res;
-}
-
 /* Pack12, the Color Picker package: the colour-space conversions (Photoshop 2.0's own picker uses them).
  * SmallFract = 0..65535 for 0..1; records go by address: (src, VAR dst) = sp+6, sp+2 */
 static double Frac(ULONG a, int i) { return RW(a + 2 * i) / 65535.0; }
@@ -1478,7 +1439,6 @@ void MiscInstallTraps(void)
     SetTB(0xA9ED, T_Pack6);
     SetTB(0xA82D, T_Pack11);
     SetTB(0xA82E, T_Pack12);
-    SetTB(0xA8FD, T_PrGlue);
     SetTB(0xA9BA, T_GetString);
     SetTB(0xA906, T_NewString);
     SetTB(0xA9C3, T_KeyTranslate);
