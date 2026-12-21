@@ -8,6 +8,9 @@
 #include <devices/inputevent.h>
 #include <proto/exec.h>
 #include <proto/intuition.h>
+#include <devices/input.h>
+#include <devices/timer.h>
+#include <proto/timer.h>
 #include <string.h>
 #include "mac.h"
 
@@ -126,10 +129,77 @@ static void SetKey(int code, int down)
     if (down) WB(a, RB(a) | (1 << (code & 7))); else WB(a, RB(a) & ~(1 << (code & 7)));
 }
 
+static ULONG MouseSet;          /* the place SetMouse last wrote: any other value was written by the program */
 static void SetMouse(WORD x, WORD y)
 {
     ULONG p = ((ULONG)(UWORD)y << 16) | (UWORD)x;
     WL(LM_Mouse, p); WL(LM_RawMouse, p); WL(LM_MTemp, p);
+    MouseSet = p;
+}
+
+/* a program that moves the mouse itself (Settlers II puts it into each box it opens; Pirates! before a duel;
+ * Marathon re-centres it every frame to read how far it moved) writes MTemp/RawMouse (or Mouse). The hidden
+ * Amiga pointer is moved there too, so the next move of the real mouse carries on from that place, as on a
+ * Mac, instead of jumping back. Moves Intuition reported before the jump still count, as steps from the new
+ * place (Off); everything after the jump is absolute again. */
+static struct MsgPort *InPort;
+static struct IOStdReq *InReq;
+static int InOpen, InBusy, Warps, WarpOn, NeedJump;
+static WORD AmiX, AmiY, OffX, OffY;     /* the last Amiga position seen (Mac coordinates); the step to the jump */
+static ULONG JumpS = 0xFFFFFFFF, JumpM; /* system time the jump was sent: earlier messages get Off */
+static struct InputEvent JumpIE;        /* (the request is sent and not waited for: never block on */
+static struct IEPointerPixel JumpPP;    /*  input.device here - this can run in the VBlank's poll) */
+extern struct Device *TimerBase;
+static void MouseWarp(void)
+{
+    ULONG raw = RL(LM_RawMouse), mt = RL(LM_MTemp), ms = RL(LM_Mouse), p;
+    WORD x, y;
+    if (raw != MouseSet || mt != MouseSet || ms != MouseSet) {
+        p = raw != MouseSet ? raw : mt != MouseSet ? mt : ms;
+        x = (WORD)p; y = (WORD)(p >> 16);
+        if (x < 0) x = 0;
+        if (y < 0) y = 0;
+        if (x > SCRW - 1) x = SCRW - 1;
+        if (y > SCRH - 1) y = SCRH - 1;
+        SetMouse(x, y);
+        if (!Win) return;
+        OffX = x - AmiX; OffY = y - AmiY;  /* from now every move is a step from here */
+        WarpOn = 1; JumpS = 0xFFFFFFFF;
+        NeedJump = 1;
+        if (Warps++ < 5) Log("mouse: the program moved it to %d,%d\n", x, y);
+    }
+    if (!NeedJump || !Win || Verify) return;
+    if (!InOpen) {
+        InOpen = -1;
+        if ((InPort = CreateMsgPort()) && (InReq = (struct IOStdReq *)CreateIORequest(InPort, sizeof(*InReq)))
+            && !OpenDevice("input.device", 0, (struct IORequest *)InReq, 0)) InOpen = 1;
+    }
+    if (InOpen < 0) return;                 /* steps only: the Amiga pointer stays where it is */
+    if (InBusy) {
+        if (!CheckIO((struct IORequest *)InReq)) return;   /* the last jump is still on its way */
+        WaitIO((struct IORequest *)InReq);
+        InBusy = 0;
+    }
+    /* the Amiga pointer goes where the Mac mouse is now; moves stamped after this are absolute again */
+    {
+        struct timeval tv;
+        x = (WORD)MouseSet; y = (WORD)(MouseSet >> 16);
+        JumpPP.iepp_Screen = Win->WScreen;
+        JumpPP.iepp_Position.X = Win->LeftEdge + WinOX + x;
+        JumpPP.iepp_Position.Y = Win->TopEdge + WinOY + y - WinSkipY;
+        memset(&JumpIE, 0, sizeof(JumpIE));
+        JumpIE.ie_Class = IECLASS_NEWPOINTERPOS;
+        JumpIE.ie_SubClass = IESUBCLASS_PIXEL;
+        JumpIE.ie_EventAddress = (APTR)&JumpPP;
+        InReq->io_Command = IND_WRITEEVENT;
+        InReq->io_Data = (APTR)&JumpIE;
+        InReq->io_Length = sizeof(JumpIE);
+        GetSysTime(&tv);
+        JumpS = tv.tv_secs; JumpM = tv.tv_micro;
+        JumpIE.ie_TimeStamp = tv;
+        SendIO((struct IORequest *)InReq);
+        InBusy = 1; NeedJump = 0;
+    }
 }
 
 /* SCRIPT="secs:item,..." - scripted input for tests (secs may have a fraction: 32.5). Items: esc, return, space, tab,
@@ -324,12 +394,50 @@ int InputMenuSelect(ULONG *pick)
     Push(2, 0);                                 /* the mouse-up that ends the program's click in its menu bar */
     return 1;
 }
+/* keys that came while the event queue was full wait here, in order, until the program has taken some
+ * events. Only keys wait: mouse moves and buttons always go through, so a program that reads the mouse
+ * with GetMouse/Button and leaves its events alone (Settlers II while building a road) keeps a live
+ * pointer - holding back every message froze the pointer and the button once the queue was full */
+static UWORD KeyWait[64][2];
+static int KeyWaitN;
+static int QueueRoom(void) { return ((QTail + 2) & 31) != QHead && ((QTail + 1) & 31) != QHead; }
+/* RMB=OPTION (main.c): the right button is Option and the button, held as long as the right button is
+ * (Settlers II scrolls the map with Option-drag); else it is Command-click, as before */
+int RmbOption;
+static UWORD ModsOf(UWORD q)
+{
+    UWORD md = 0;
+    if (RmbOption && (q & IEQUALIFIER_RBUTTON)) md |= optionKey;
+    if (q & (IEQUALIFIER_LSHIFT | IEQUALIFIER_RSHIFT)) md |= shiftKey;
+    if (q & IEQUALIFIER_CAPSLOCK) md |= alphaLock;
+    if (q & (IEQUALIFIER_LALT | IEQUALIFIER_RALT)) md |= optionKey;
+    if (q & IEQUALIFIER_CONTROL) md |= controlKey;
+    if (q & (IEQUALIFIER_LCOMMAND | IEQUALIFIER_RCOMMAND)) md |= cmdKey;
+    return md;
+}
+static void KeyIn(UWORD code, UWORD q)
+{
+    int up = code & 0x80, rk = code & 0x7F, mc;
+    if (rk >= 0x68) return;
+    mc = MacCode[rk];
+    if (mc == 0xFF) return;
+    Mods = ModsOf(q);
+    SetKey(mc, !up);
+    if (rk < 0x60) {
+        UBYTE ch = (Mods & shiftKey) ? Shifted[rk] : Plain[rk];
+        ULONG msg = ((ULONG)mc << 8) | ch;
+        if (!up) { Push(q & IEQUALIFIER_REPEAT ? 5 : 3, msg); LastKey = rk; }
+        else Push(4, msg);
+    }
+}
+
 void InputPoll(void)
 {
     struct IntuiMessage *m;
     /* CrsrNew ($8CE): a program that moves the pointer itself writes the mouse variables, sets this and waits
      * until the Mac's cursor task has taken the new place (Pirates!, before a duel) */
     if (RB(0x8CE)) WB(0x8CE, 0);
+    MouseWarp();
     RunScript();
     if (!Win) return;
     if (HaveMenus) {
@@ -346,17 +454,25 @@ void InputPoll(void)
             WinSkipY = DisplayHideBar(AMenuReady() && bar > 0 && bar <= 40 ? bar : 0);
         }
     }
+    while (KeyWaitN && QueueRoom()) {
+        KeyIn(KeyWait[0][0], KeyWait[0][1]);
+        memmove(KeyWait[0], KeyWait[1], --KeyWaitN * sizeof(KeyWait[0]));
+    }
     /* nothing waiting (the usual case; games ask thousands of times a second): skip GetMsg's Disable/Enable.
      * A message that arrives this instant is seen at the next call. */
     if (Win->UserPort->mp_MsgList.lh_Head->ln_Succ == 0) return;
-    /* the queue full (room for two: a message can post a key-down and key-up): the rest stays in the
-     * window's port until the program has taken some events. Typing faster than the program reads
-     * keeps every key, as on the Mac - a burst of typed text lost all but its first 31 characters */
-    while (((QTail + 2) & 31) != QHead && ((QTail + 1) & 31) != QHead
-           && (m = (struct IntuiMessage *)GetMsg(Win->UserPort))) {
+    /* every message is taken; keys that do not fit in the queue wait in KeyWait (a burst of typed text
+     * faster than the program reads keeps every key - it once lost all but the first 31 characters) */
+    while ((m = (struct IntuiMessage *)GetMsg(Win->UserPort))) {
         ULONG cl = m->Class;
         UWORD code = m->Code, q = m->Qualifier;
         WORD x = m->MouseX - WinOX, y = m->MouseY - WinOY + WinSkipY;
+        if (WarpOn) {                   /* reported before the pointer jumped: a step from the new place */
+            WORD ax = x, ay = y;
+            if (m->Seconds < JumpS || (m->Seconds == JumpS && m->Micros < JumpM)) { x += OffX; y += OffY; }
+            else WarpOn = 0;                /* (JumpS is all ones until the jump is sent) */
+            AmiX = ax; AmiY = ay;
+        } else { AmiX = x; AmiY = y; }
         int inside = x >= 0 && y >= WinSkipY && x < SCRW && y < SCRH;
         if (cl == IDCMP_MENUVERIFY) {
             if (code == MENUHOT && HaveMenus && AMenuReady() && !Verify) {
@@ -398,39 +514,35 @@ void InputPoll(void)
             continue;
         }
         if (InWin && cl == IDCMP_MOUSEBUTTONS && (code == SELECTDOWN || code == MENUDOWN) && !inside) continue;
-        Mods = 0;
-        if (q & (IEQUALIFIER_LSHIFT | IEQUALIFIER_RSHIFT)) Mods |= shiftKey;
-        if (q & IEQUALIFIER_CAPSLOCK) Mods |= alphaLock;
-        if (q & (IEQUALIFIER_LALT | IEQUALIFIER_RALT)) Mods |= optionKey;
-        if (q & IEQUALIFIER_CONTROL) Mods |= controlKey;
-        if (q & (IEQUALIFIER_LCOMMAND | IEQUALIFIER_RCOMMAND)) Mods |= cmdKey;
         SetMouse(x, y);
+        if (cl == IDCMP_RAWKEY) {
+            if (!(code & 0x80) && (code & 0x7F) == 0x10 && (q & IEQUALIFIER_CONTROL) && (q & IEQUALIFIER_LCOMMAND)) {
+                Log("Ctrl-Amiga-Q: quitting\n");    /* emergency exit, whatever the game does */
+                MacExit(0);
+            }
+            if (KeyWaitN || !QueueRoom()) {
+                if (KeyWaitN < 64) { KeyWait[KeyWaitN][0] = code; KeyWait[KeyWaitN][1] = q; KeyWaitN++; }
+            } else KeyIn(code, q);
+            continue;
+        }
+        Mods = ModsOf(q);
         if (cl == IDCMP_MOUSEBUTTONS) {
             if (code == SELECTDOWN || code == MENUDOWN) {
-                if (code == MENUDOWN) Mods |= cmdKey;
+                if (code == MENUDOWN) {
+                    if (RmbOption) { Mods |= optionKey; SetKey(0x3A, 1); }   /* GetKeys sees Option held too */
+                    else Mods |= cmdKey;
+                }
                 ButtonDown = 1;
                 WB(LM_MBState, 0);
                 Push(1, 0);                     /* mouseDown */
             } else if (code == SELECTUP || code == MENUUP) {
+                if (code == MENUUP && RmbOption && !(q & (IEQUALIFIER_LALT | IEQUALIFIER_RALT))) {
+                    SetKey(0x3A, 0);
+                    Mods &= ~optionKey;
+                }
                 ButtonDown = 0;
                 WB(LM_MBState, 0x80);
                 Push(2, 0);                     /* mouseUp */
-            }
-        } else if (cl == IDCMP_RAWKEY) {
-            int up = code & 0x80, rk = code & 0x7F, mc;
-            if (rk >= 0x68) continue;
-            if (!up && rk == 0x10 && (q & IEQUALIFIER_CONTROL) && (q & IEQUALIFIER_LCOMMAND)) {
-                Log("Ctrl-Amiga-Q: quitting\n");    /* emergency exit, whatever the game does */
-                MacExit(0);
-            }
-            mc = MacCode[rk];
-            if (mc == 0xFF) continue;
-            SetKey(mc, !up);
-            if (rk < 0x60) {
-                UBYTE ch = (Mods & shiftKey) ? Shifted[rk] : Plain[rk];
-                ULONG msg = ((ULONG)mc << 8) | ch;
-                if (!up) { Push(q & IEQUALIFIER_REPEAT ? 5 : 3, msg); LastKey = rk; }
-                else Push(4, msg);
             }
         }
     }
@@ -540,6 +652,11 @@ void InputClose(void)
         CloseWindow(Win);
     }
     Win = 0;
+    if (InBusy) { AbortIO((struct IORequest *)InReq); WaitIO((struct IORequest *)InReq); InBusy = 0; }
+    if (InOpen > 0) CloseDevice((struct IORequest *)InReq);
+    if (InReq) DeleteIORequest((struct IORequest *)InReq);
+    if (InPort) DeleteMsgPort(InPort);
+    InOpen = 0; InReq = 0; InPort = 0;
     if (BlankPtr) { FreeMem(BlankPtr, 12); BlankPtr = 0; }
 }
 

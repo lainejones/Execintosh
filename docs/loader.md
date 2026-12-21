@@ -73,7 +73,7 @@ without redirection.
 | `fmsyn.c`, `fmloop.s` | the synthesizer: two-operator FM voices like the OPL2's, the player for QuickTime's note events, built-in instruments, and the sample loops in 68020 assembler; builds on a PC too (`FMSYN_HOST`) |
 | `ae.c` | AppleEvents: handlers, the launch 'oapp' event |
 | `display.c` | 640x480x8 Intuition screen (BestModeID, else HIRES LACE); every 5th VBlank the dirty box (marked by QuickDraw and Execintosh's own drawing) is compared with a shadow copy and changed rows go out with WriteChunkyPixels (whole screen checked every 50th time); on a standard 8-plane (AGA) bitmap Execintosh's own c2p instead: each 32-pixel block of the dirty box is compared with the shadow as 8 longs and only changed blocks are converted (five merge steps, checked by `tools/c2ptest.c`) and written to the planes; palette by LoadRGB32 |
-| `input.c` | backdrop window IDCMP → Mac mouse/button/KeyMap and event queue; right button = Command-click; Ctrl-LeftAmiga-Q quits |
+| `input.c` | backdrop window IDCMP → Mac mouse/button/KeyMap and event queue; right button = Command-click, or Option + button with `RMB=OPTION` (Settlers II); Ctrl-LeftAmiga-Q quits |
 | `misc.c` | Gestalt, SysEnvirons, Process Manager (OSDispatch), Pack7/14, fixed point, rects, events |
 
 ## Where it is (2026-11-19, late)

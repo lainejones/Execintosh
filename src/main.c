@@ -31,7 +31,7 @@
 #include "mac.h"
 
 extern struct ExecBase *SysBase;
-static const char Version[] __attribute__((used)) = "$VER: Execintosh 0.11.7 (19.12.2026)";
+static const char Version[] __attribute__((used)) = "$VER: Execintosh 0.11.8 (20.12.2026)";
 
 ULONG MacA5, MacStackLo, MacStackHi;
 ULONG PollLo, PollHi;           /* the running stack, for the VBlank poll (entry.s, thread.c) */
@@ -552,7 +552,7 @@ static int SetIcon(const char *cd, LONG *heap)
 }
 int main(void)
 {
-    static LONG args[27];
+    static LONG args[28];
     struct RDArgs *rda;
     ULONG heap = 16 * 1024, above, below, jtsize, jtoff, code0;
     MacHandle h0;
@@ -566,7 +566,7 @@ int main(void)
         int n;
         static char tt[512];
         if (_WBenchMsg) {               /* Workbench: Execintosh's own tool types make the argument line */
-            static const char *keys[] = { "DIR", "HEAP", "PEER", "NETPORT", "LOG", "TIME", "SCRIPT", "SHOTS", "TRACEAT", "APP", "CD", "CUE", "SIZE", "MODEID", "DEPTH", "MUSIC", 0 };
+            static const char *keys[] = { "DIR", "HEAP", "PEER", "NETPORT", "LOG", "TIME", "SCRIPT", "SHOTS", "TRACEAT", "APP", "CD", "CUE", "SIZE", "MODEID", "DEPTH", "MUSIC", "RMB", 0 };
             static const char *sw[] = { "TRACE", "STRICT", "PROF", "WINDOW", "VRAM", "VRAMLOCK", "MEM24", 0 };
             struct Library *IconBase = OpenLibrary("icon.library", 36);
             struct WBArg *wa = _WBenchMsg->sm_ArgList;
@@ -601,7 +601,7 @@ int main(void)
         src->RDA_Source.CS_Buffer = line;
         src->RDA_Source.CS_Length = n;
         src->RDA_Source.CS_CurChr = 0;
-        rda = ReadArgs("DIR,HEAP/K/N,TRACE/S,TIME/K/N,STRICT/S,LOG/K,SCRIPT/K,SHOTS/K/N,TRACEAT/K/N,PROF/S,PEER/K,NETPORT/K/N,APP/K,CD/K,CUE/K,SETICON/S,DRAWERNAME/S,LAUNCHER/S,GAMENAME/S,WINDOW/S,SIZE/K,VRAM/S,MODEID/K,VRAMLOCK/S,MEM24/S,DEPTH/K/N,MUSIC/K", args, src);
+        rda = ReadArgs("DIR,HEAP/K/N,TRACE/S,TIME/K/N,STRICT/S,LOG/K,SCRIPT/K,SHOTS/K/N,TRACEAT/K/N,PROF/S,PEER/K,NETPORT/K/N,APP/K,CD/K,CUE/K,SETICON/S,DRAWERNAME/S,LAUNCHER/S,GAMENAME/S,WINDOW/S,SIZE/K,VRAM/S,MODEID/K,VRAMLOCK/S,MEM24/S,DEPTH/K/N,MUSIC/K,RMB/K", args, src);
         if (!rda) {
             char m[200];
             Fault(IoErr(), (STRPTR)"Execintosh", (STRPTR)m, sizeof m);
@@ -758,6 +758,12 @@ int main(void)
         extern int WantMusic;
         const char *z = (const char *)args[26];
         WantMusic = !stricmp(z, "OFF") ? 0 : !stricmp(z, "LOW") ? 1 : !stricmp(z, "HIGH") ? 2 : -1;
+    }
+    {   /* RMB=OPTION or COMMAND: what the right button is (input.c). Settlers II scrolls the map with
+         * Option-drag, so there it is Option unless RMB= says otherwise */
+        extern int RmbOption;
+        if (args[27]) RmbOption = !strnicmp((const char *)args[27], "OPT", 3);
+        else RmbOption = !strnicmp(AppName, "Settlers II", 11);
     }
     FreeArgs(rda); FreeDosObject(DOS_RDARGS, rda);   /* (our own RDArgs: FreeArgs leaves it) */
 
