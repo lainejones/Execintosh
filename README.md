@@ -122,6 +122,14 @@ Other 68k Mac programs may run, but expect missing pieces.
 | Day of the Tentacle | the intro plays through to the first room, with music and speech |
 | Star Wars: Dark Forces (Special Edition CD) | intro, agent menu, briefing, walking in the first mission, with music |
 | Star Wars: X-Wing (CD) | intro, concourse, flying in the Proving Ground |
+| SimCity 2000 (1.1, 1.2) | a new city: the newspaper, the map, the months going by |
+| SimCity (1.4c) | its start screen with the scenarios, in 16 colours (it picks them itself) |
+| SimAnt (colour, black and white) | a quick game: the nest and the map (colour in 16 colours, black and white in 2) |
+| SimEarth, SimLife (colour and black and white) | start: SimEarth's world map, SimLife's experiment window |
+| SimFarm | to choosing a region |
+| The (Even More) Incredible Machine, The Incredible Machine 3 | the title and demo; TIM 3 to signing in a player |
+| Monkey Island 2: LeChuck's Revenge | to its Mix'n'Mojo question (the code wheel from the box) |
+| Warlords | a new game, to its first turn on the map |
 
 Saving and loading, game by game: [docs/save-load.md](docs/save-load.md).
 
@@ -135,8 +143,16 @@ Saving and loading, game by game: [docs/save-load.md](docs/save-load.md).
 | ClarisWorks 2.1 | word processing, spreadsheet, drawing, painting, database |
 | ClarisWorks 5.0 | word processing, spreadsheet, drawing, painting, database, assistants; save, close and reopen |
 | ClarisImpact 2.0 | starts, opens a drawing and draws |
+| ClarisDraw 1.0 | starts with a new drawing and its tools |
 | Adobe Photoshop 4.0 | painting, selections, layers, filters with plug-ins, Save/Open in its own dialogs |
 | Adobe Photoshop 2.0.1 and 3.0.4 | start, make and paint an image; 2.0.1 saves and reopens |
+| SuperPaint 2.0 | starts with a new document, tools and patterns |
+| MacPaint 1.4 and 1.5 | start with a new document |
+| MacDraw 0.9, MacDraw II 1.0 | MacDraw opens a drawing; MacDraw II takes its owner's name and shows its menus |
+| Painter 1.2 and 2.0 | start with their palettes |
+| MacDraw Pro 1.5 | opens a new drawing with its tools, pen and fill bars |
+| HyperCard 1.01 and 1.2.1 | the Home card and its stacks |
+| ResEdit 2.1.3 | starts (its own code is stored compressed, the System 7 way) |
 
 ### Printing
 

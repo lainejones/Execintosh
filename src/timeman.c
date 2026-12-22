@@ -191,6 +191,7 @@ void TimeRun(void)
     int i, k, ran = 1;
     if (InTask) return;
     TimePoll = 0;
+    { extern void MacClock(void); MacClock(); }
     DisplayRefresh(0);
     { InTask = 1; VBLRun(); InTask = 0; }               /* VBL tasks (Mac code) */
     { extern void SoundPoll(void), NetPoll(void); InTask = 1; SoundPoll(); NetPoll(); InTask = 0; }   /* sound queues (callbacks are Mac code) */

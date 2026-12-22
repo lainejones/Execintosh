@@ -241,6 +241,8 @@ _CrashUSP:	ds.l	1
 _CrashSR:	ds.w	1
 		ds.w	1
 _CrashRegs:	ds.l	16
+_C68Depth:	ds.l	1		; Call68kStack: nesting depth and the stack pointers to return to
+_C68Save:	ds.l	64
 		ds.b	16384
 CrashStackTop:	ds.l	4
 
@@ -286,10 +288,19 @@ _Call68kStack:	tst.l	_DepthOn
 		bra.s	.c2
 .c1:		move.w	(a3)+,(a1)+
 .c2:		dbra	d2,.c1
+		move.l	_C68Depth,d0		; the stack to come back to, kept in memory: the routine (or what it
+		lsl.l	#2,d0			; calls) need not keep d3. MacDraw Pro's 'oapp' handler came back with
+		lea	_C68Save,a0		; d3 = 0, and the rts after it jumped to address 0
+		move.l	d3,(a0,d0.l)
+		addq.l	#1,_C68Depth
 		move.l	_MacA5,a5
 		jsr	(a2)
 		move.l	(sp),d0			; a Pascal function's result (if the caller left room for one)
-		move.l	d3,sp
+		subq.l	#1,_C68Depth
+		move.l	_C68Depth,d1
+		lsl.l	#2,d1
+		lea	_C68Save,a0
+		move.l	(a0,d1.l),sp
 		movem.l	(sp)+,d2-d7/a2-a6
 		move.l	_DepthOn,_DepthStale
 		rts

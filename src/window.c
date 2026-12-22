@@ -144,6 +144,20 @@ static void WinFree(ULONG w)
     for (j = DEADW - 1; j > 0; j--) DeadW[j] = DeadW[j - 1];
     DeadW[0] = w;
 }
+/* the bitmap a window draws into: a colour window's PixMap, or the BitMap (portBits) of a plain GrafPort.
+ * Both start with baseAddr, rowBytes and bounds, which is all the Window Manager uses */
+ULONG WinMap(ULONG w)
+{
+    if (!w) return 0;
+    if ((RW(w + 6) & 0xC000) == 0xC000) return RL(w + 2) ? RL(RL(w + 2)) : 0;
+    return w + 2;
+}
+/* PlainWindows (main.c): NewWindow and GetNewWindow make old GrafPorts, as on a real Mac, for programs
+ * that read portBits from their windows. HyperCard 1.x takes its window's place on the screen from
+ * portBits.bounds; in a colour port that is the grafVars handle, so it saw no screen deeper than 1 bit and
+ * wrote its 1-bit cards straight into the 8-bit screen */
+int PlainWindows;
+void QDInitOldPort(ULONG p);
 static ULONG MakeWindow(ULONG storage, ULONG bounds, const UBYTE *title, int vis, WORD proc, ULONG behind,
                         int goaway, ULONG refcon, ULONG size)
 {
@@ -152,8 +166,14 @@ static ULONG MakeWindow(ULONG storage, ULONG bounds, const UBYTE *title, int vis
     ULONG save = QDThePort();
     if (!w) return 0;
     if (storage) memset((void *)w, 0, size);
-    QDInitCPort(w);
-    pm = RL(RL(w + 2));
+    {
+        extern void CurTrapInfo(UWORD *trap, ULONG *pc);
+        UWORD tr; ULONG pc;
+        CurTrapInfo(&tr, &pc);
+        if (PlainWindows && (tr & 0xF3FF) != 0xA245 && (tr & 0xF3FF) != 0xA246) QDInitOldPort(w);   /* not NewCWindow/GetNewCWindow */
+        else QDInitCPort(w);
+    }
+    pm = WinMap(w);
     WW(pm + 6, -t); WW(pm + 8, -l); WW(pm + 10, SCRH - t); WW(pm + 12, SCRW - l);
     WW(w + 16, 0); WW(w + 18, 0); WW(w + 20, b - t); WW(w + 22, rr - l);
     QDRgnSet(RL(w + 24), 0, 0, b - t, rr - l);
@@ -689,7 +709,7 @@ static void Unlink(ULONG w)
 }
 static ULONG T_MoveWindow(Regs *r, ULONG sp)
 {
-    ULONG w = RL(sp + 6), pm = RL(RL(w + 2));
+    ULONG w = RL(sp + 6), pm = WinMap(w);
     WORD v = SW(sp + 2), h = SW(sp + 4), wd = SW(w + 22) - SW(w + 18), ht = SW(w + 20) - SW(w + 16);
     int dlgup = DLGWIN(w) && RB(w + W_VIS);
     { extern int TraceOn; if (TraceOn) Log("MoveWindow $%08lX to %d,%d%s\n", w, h, v, dlgup ? " (dialog on screen)" : ""); }
@@ -800,7 +820,7 @@ static ULONG T_InvalRgn(Regs *r, ULONG sp)
  * record and offsets it itself; a local one made it redraw the wrong part of a moved dialog */
 static void LocalOrigin(ULONG w, WORD *dv, WORD *dh)    /* global = local + (dv, dh) */
 {
-    if ((RW(w + 6) & 0xC000) == 0xC000 && RL(w + 2) && RL(RL(w + 2))) { ULONG pm = RL(RL(w + 2)); *dv = -SW(pm + 6); *dh = -SW(pm + 8); }
+    if (WinMap(w)) { ULONG pm = WinMap(w); *dv = -SW(pm + 6); *dh = -SW(pm + 8); }
     else { *dv = -SW(w + 8); *dh = -SW(w + 10); }
 }
 static void UpdAll(ULONG w)
@@ -937,6 +957,41 @@ static void MenuColours(void)
     WL(0x0D50, h);
 }
 static ULONG T_InitMenus(Regs *r, ULONG sp) { NumMenus = 0; BuildMenuList(); MenuColours(); return sp; }
+/* GetMCInfo: a copy of the menu colour table (MacApp's Warlords took NIL as out of memory); SetMCInfo
+ * (table): MenuCInfo becomes a copy of it; DisposeMCInfo; GetMCEntry(menuID, item): the entry's
+ * address in the table, or NIL. Execintosh's own menus keep their colours either way. */
+static ULONG MCCopy(ULONG src)
+{
+    ULONG n = src && RL(src) ? MMGetHandleSize(src) : 0, h;
+    if (!n) return 0;
+    h = MMNewHandle(n, 0);
+    if (h && RL(h)) memcpy((void *)RL(h), (void *)RL(src), n);
+    return h;
+}
+static ULONG T_GetMCInfo(Regs *r, ULONG sp) { MenuColours(); WL(sp, MCCopy(RL(0x0D50))); return sp; }
+static ULONG T_SetMCInfo(Regs *r, ULONG sp)
+{
+    ULONG h = MCCopy(RL(sp));
+    if (h) { if (RL(0x0D50)) MMDisposeHandle(RL(0x0D50)); WL(0x0D50, h); }
+    return sp + 4;
+}
+static ULONG T_DisposeMCInfo(Regs *r, ULONG sp) { if (RL(sp) && RL(sp) != RL(0x0D50)) MMDisposeHandle(RL(sp)); return sp + 4; }
+/* SetMCEntries(count, entries): Execintosh's menus keep their own colours (Warlords) */
+static ULONG T_SetMCInfoEntries(Regs *r, ULONG sp) { return sp + 6; }
+static ULONG T_GetMCEntry(Regs *r, ULONG sp)
+{
+    WORD item = SW(sp), id = SW(sp + 2);
+    ULONG h = RL(0x0D50), p, n, res = 0, i;
+    if (h && (p = RL(h))) {
+        n = MMGetHandleSize(h) / 30;
+        for (i = 0; i < n; i++, p += 30) {
+            if (SW(p) == -99) break;
+            if (SW(p) == id && SW(p + 2) == item) { res = p; break; }
+        }
+    }
+    WL(sp + 4, res);
+    return sp + 4;
+}
 /* menuProc of every menu: a handle to a 68k MDEF that does nothing. Execintosh draws and tracks menus
  * itself, but Warcraft calls the MDEF directly to ask whether it is Mercutio (message $2A2A, answer
  * 'CUST' in the rect); with no answer it treats the menu as standard and uses MenuKey. */
@@ -1189,7 +1244,7 @@ static ULONG T_GetMenuBar(Regs *r, ULONG sp)
 
 static void PortGlobal(ULONG w, WORD *t, WORD *l, WORD *b, WORD *rr)
 {
-    ULONG pm = RL(RL(w + 2));
+    ULONG pm = WinMap(w);
     WORD bt = SW(pm + 6), bl = SW(pm + 8);
     *t = SW(w + 16) - bt; *l = SW(w + 18) - bl; *b = SW(w + 20) - bt; *rr = SW(w + 22) - bl;
 }
@@ -1198,7 +1253,7 @@ static void CalcVisW(ULONG w)
     RgnB v, g, t;
     ULONG f, pm;
     WORD a, b, c, d;
-    if (!w || !RL(w + 24) || !RL(w + 2) || !RL(RL(w + 2))) return;
+    if (!w || !RL(w + 24) || !WinMap(w)) return;
     if (!RB(w + W_VIS) && (DLGWIN(w) || DocShown)) {
         /* a hidden window draws nowhere, as on the Mac: Warcraft draws its quit dialog's OK ring
          * before moving and showing the dialog, which left a stray ring on the screen; SimCity 2000
@@ -1222,7 +1277,7 @@ static void CalcVisW(ULONG w)
         RgnFree(&v); RgnFree(&g);
         v = t;
     }
-    pm = RL(RL(w + 2));
+    pm = WinMap(w);
     RgnOffset(&v, SW(pm + 6), SW(pm + 8));
     RgnEncode(&v, RL(w + 24));
     RgnFree(&v);
@@ -1260,7 +1315,7 @@ static void PaintWin(ULONG start, ULONG rgn, int one)
     }
     for (w = start ? start : RL(LM_WindowList); w; w = one ? 0 : RL(w + W_NEXT)) {
         WORD a, bb, c, e;
-        if (!RB(w + W_VIS) || !RL(w + 2) || !RL(RL(w + 2))) continue;
+        if (!RB(w + W_VIS) || !WinMap(w)) continue;
         if (!DLGWIN(w) && RL(w + W_STRUC) && RL(RL(w + W_STRUC))) {
             ULONG s = RL(RL(w + W_STRUC));
             a = SW(s + 2); bb = SW(s + 4); c = SW(s + 6); e = SW(s + 8);
@@ -1436,7 +1491,7 @@ static LONG CallWDEF(ULONG w, int msg, LONG param)
      * A CGrafPort has grafVars, chExtra and pnLocHFrac there. Civilization's WDEF 200 offsets portRect by
      * -portBits.bounds even for its colour windows (on a real Mac they get the right frames), and with
      * grafVars there its windoid frames went far off the screen. */
-    pm = RL(w + 2) ? RL(RL(w + 2)) : 0;
+    pm = WinMap(w);
     if (pm) { memcpy(keep, (void *)(w + 8), 8); memcpy((void *)(w + 8), (void *)(pm + 6), 8); }
     { extern int TraceOn; if (TraceOn) Log("  WDEF call: window $%08lX message %d param $%08lX\n", w, msg, param); }
     res = Call68kStack(RL(def), (ULONG)args, 16);
@@ -2154,6 +2209,14 @@ static ULONG T_SetItemMark(Regs *r, ULONG sp)
     if (p) WB(p + RB(p) + 3, RB(sp + 1));
     return sp + 8;
 }
+static ULONG T_SetItemIcon(Regs *r, ULONG sp)
+{
+    ULONG p = ItemAddr(RL(sp + 4), SW(sp + 2), 0);
+    if (p) WB(p + RB(p) + 1, RB(sp + 1));
+    return sp + 8;
+}
+/* SetControlAction(ctl, proc): contrlAction (SimLife) */
+static ULONG T_SetControlAction(Regs *r, ULONG sp) { ULONG c = RL(sp + 4); if (c && RL(c)) WL(RL(c) + 32, RL(sp)); return sp + 8; }
 static ULONG T_GetItemMark(Regs *r, ULONG sp)
 {
     ULONG p = ItemAddr(RL(sp + 6), SW(sp + 4), 0);
@@ -2317,14 +2380,14 @@ static ULONG FrontVis(void) { ULONG w = RL(LM_WindowList); while (w && !RB(w + W
  * scroll bars were drawn a second time in the middle of the window) */
 static void L2G(ULONG w, int *x, int *y)
 {
-    ULONG pm = RL(RL(w + 2)), cr = RL(w + W_CONT), sb = RL(LM_ScrnBase), b = RL(pm);
+    ULONG pm = WinMap(w), cr = RL(w + W_CONT), sb = RL(LM_ScrnBase), b = RL(pm);
     if ((b < sb || b >= sb + (ULONG)RW(0x106) * ScrH) && cr && RL(cr)) {
         *x += SW(RL(cr) + 4) - SW(w + 18); *y += SW(RL(cr) + 2) - SW(w + 16);
         return;
     }
     *x -= SW(pm + 8); *y -= SW(pm + 6);
 }
-static void G2L(ULONG w, int *x, int *y) { ULONG pm = RL(RL(w + 2)); *x += SW(pm + 8); *y += SW(pm + 6); }
+static void G2L(ULONG w, int *x, int *y) { ULONG pm = WinMap(w); *x += SW(pm + 8); *y += SW(pm + 6); }
 static void RectG(ULONG w, ULONG rect, int *l, int *t, int *rr, int *b)
 {
     *l = SW(rect + 2); *t = SW(rect); *rr = SW(rect + 6); *b = SW(rect + 4);
@@ -2638,7 +2701,7 @@ static LONG SBarCtl(ULONG h, int msg, LONG param)
     {
         int gl, gt, gr, gb, bk = Black(), al;
         RgnB v, g, x;
-        ULONG pm = RL(RL(w + 2));
+        ULONG pm = WinMap(w);
         RectG(w, c + C_RECT, &gl, &gt, &gr, &gb);
         { extern int TraceOn; if (TraceOn) Log("  scroll bar $%08lX drawn at (%d,%d)-(%d,%d), bounds %d,%d, portRect %d,%d\n", h, gl, gt, gr, gb, SW(pm + 8), SW(pm + 6), SW(w + 18), SW(w + 16)); }
         if (!RL(w + 24) || !OffBegin()) return 0;
@@ -3254,7 +3317,7 @@ static void EraseContentColour(ULONG w, WORD gt, WORD gl, WORD gb, WORD gr)
     UBYTE rgb[6], idx[4];
     ULONG save, p, pm;
     WORD t, l, b, r;
-    if (!HasContentColour(w) || !RB(w + W_VIS) || !RL(w + 2) || !(pm = RL(RL(w + 2)))) return;
+    if (!HasContentColour(w) || !RB(w + W_VIS) || !(pm = WinMap(w))) return;
     t = SW(w + 16); l = SW(w + 18); b = SW(w + 20); r = SW(w + 22);       /* the port rect, cut to the area */
     if (gt + SW(pm + 6) > t) t = gt + SW(pm + 6);
     if (gl + SW(pm + 8) > l) l = gl + SW(pm + 8);
@@ -4645,7 +4708,7 @@ void WinSBarsAfterCopy(ULONG dst, ULONG rect)
 {
     ULONG w, h;
     for (w = RL(LM_WindowList); w; w = RL(w + W_NEXT))
-        if (w + 2 == dst || ((RW(w + 6) & 0xC000) == 0xC000 && RL(w + 2) && RL(RL(w + 2)) == dst)) break;   /* (or its PixMap) */
+        if (w + 2 == dst || ((RW(w + 6) & 0xC000) == 0xC000 && RL(w + 2) && WinMap(w) == dst)) break;   /* (or its PixMap) */
     if (!w || !RB(w + W_VIS) || DLGWIN(w)) return;
     for (h = RL(w + W_CTLS); h && RL(h); h = RL(RL(h) + C_NEXT)) {
         ULONG c = RL(h);
@@ -4949,6 +5012,8 @@ static ULONG T_GetCursor(Regs *r, ULONG sp)    /* 'CURS' */
         if (!sys[id - 1] && (sys[id - 1] = MMNewHandle(68, 0)))
             for (i = 0; i < 34; i++) WW(RL(sys[id - 1]) + 2 * i, SysCursData[id - 1][i]);
         h = sys[id - 1];
+        if (h) WW(LM_ResErr, noErr);    /* it is there, as on the Mac: The Incredible Machine asks ResError
+                                         * after GetCursor(watchCursor) and calls -192 a damaged program */
     }
     if (!h) Log("GetCursor %d: no such CURS\n", id);
     WL(sp + 2, h);
@@ -4974,7 +5039,7 @@ static ULONG T_TETextBox(Regs *r, ULONG sp)
     LONG len = RL(sp + 6);
     int l, t, rr, b;
     if (len <= 0 || !port) return sp + 14;
-    if (!Screen || !RL(port + 2) || !(pm = RL(RL(port + 2))) || RL(pm) != SCRBASE) {   /* offscreen: QuickDraw text */
+    if (!Screen || !(pm = WinMap(port)) || RL(pm) != SCRBASE) {   /* offscreen: QuickDraw text */
         extern void QDTextBox(const UBYTE *s, LONG len, ULONG box, int just);
         QDTextBox((UBYTE *)RL(sp + 10), len, box, just);
         return sp + 14;
@@ -5663,6 +5728,11 @@ void WinInstallTraps(void)
     SetTB(0xA90C, T_PaintOne);
     SetTB(0xA90B, T_Pop4);              /* ClipAbove */
     SetTB(0xA930, T_InitMenus);
+    SetTB(0xAA61, T_GetMCInfo);
+    SetTB(0xAA62, T_SetMCInfo);
+    SetTB(0xAA63, T_DisposeMCInfo);
+    SetTB(0xAA64, T_GetMCEntry);
+    SetTB(0xAA65, T_SetMCInfoEntries);
     SetTB(0xA9BF, T_GetMenu);
     SetTB(0xA931, T_NewMenu);
     SetTB(0xA933, T_AppendMenu);
@@ -5763,6 +5833,8 @@ void WinInstallTraps(void)
     SetTB(0xA902, T_RealFont);
     SetTB(0xA903, T_Pop2);              /* SetFontLock */
     SetTB(0xA9B9, T_GetCursor);
+    SetTB(0xA940, T_SetItemIcon);
+    SetTB(0xA96B, T_SetControlAction);
     SetTB(0xAA42, T_GetAuxWin);
     SetTB(0xAA41, T_SetWinColor);
     SetTB(0xAA44, T_GetAuxCtl);
@@ -5789,7 +5861,7 @@ void WinDump(void)
                             SW(RL(g) + 8), SW(RL(g) + 6), RW(RL(g)), SW(LM_MBarHeight));
     }
     for (w = RL(LM_WindowList); w && n < 12; w = RL(w + W_NEXT), n++) {
-        ULONG vr = RL(w + 24), cr = RL(w + 28), pm = RL(w + 2) ? RL(RL(w + 2)) : 0;
+        ULONG vr = RL(w + 24), cr = RL(w + 28), pm = WinMap(w);
         Log("  win $%08lX kind %d vis %d rect (%d,%d)-(%d,%d) origin %d,%d visRgn $%08lX (%d,%d)-(%d,%d) clip (%d,%d)-(%d,%d)\n",
             w, SW(w + W_KIND), RB(w + W_VIS) != 0,
             SW(w + 18), SW(w + 16), SW(w + 22), SW(w + 20),

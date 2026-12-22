@@ -83,6 +83,27 @@ names and paths.
   Background Music is ticked in its Preferences; it uses Execintosh's own instruments, or those of a
   `GENMIDI` file (the instrument list from a DOOM .WAD) or a .WAD in its drawer.
 
+## Maxis games, The Incredible Machine, Monkey Island 2
+
+* SimCity 1.4c, SimAnt and SimLife ask for 16 colours; Execintosh gives them 16 by itself (`DEPTH=8`
+  keeps 256, and then SimAnt and SimLife ask whether to switch). SimAnt's black and white build gets
+  2 colours: it draws its nest in 1 bit.
+* SimCity 2000 1.2 asks for the owner's name the first time.
+* The Incredible Machine opens its data files by name, and the names have a (TM) sign in them.
+  MacBrowse writes that sign as `T` ("TimT Audio"), and Execintosh looks for the files the same way,
+  so copy the game with MacBrowse or InstallGame, not with a tool that drops the sign.
+* Monkey Island 2 asks its Mix'n'Mojo question from the code wheel in the box.
+
+## HyperCard 1.x
+
+* HyperCard looks for the Home stack next to the program: copy Home there from the HyperCard Stacks
+  folder.
+
+## ClarisWorks 2.1
+
+* A copy compressed with AutoDoubler can say at the start that it "has been modified by another program
+  or virus": its size check comes out too small here. Continue starts it as usual.
+
 ## Microsoft Excel 5.0
 
 Excel 5.0 looks for its helper files next to the program: copy the contents of its

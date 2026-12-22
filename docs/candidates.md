@@ -13,7 +13,7 @@ The scan found 1217 68k applications, 91 fat ones and 73 PowerPC-only ones. The 
 `ref/mac-collection-cpu.tsv`, with one line per application: folder, file, application, class
 and the number of CODE resources.
 
-## Status in 0.11.8 (2026-12-20)
+## Status in 0.11.9 (2026-12-21)
 
 Run with Execintosh by now, from this collection or its sources:
 
@@ -41,8 +41,18 @@ Run with Execintosh by now, from this collection or its sources:
 | Day of the Tentacle (from the CD image, no installer needed) | intro to the first room |
 | Dark Forces Special Edition (CD image; needs `HEAP=8192`) | intro, menus, first mission |
 | X-Wing (CD) | intro, concourse, Proving Ground flight |
+| SimCity 2000 1.1 and 1.2 (the original, not the SE) | a new city, the map running |
+| SimCity 1.4c, SimAnt, SimEarth, SimLife, SimFarm | start; SimAnt plays a quick game, SimFarm to choosing a region |
+| The (Even More) Incredible Machine, TIM 3 (68k part of the fat program) | title and demo; TIM 3 to its player sign-in |
+| Monkey Island 2 (from its disk image) | to the Mix'n'Mojo copy protection |
+| Warlords | a new game to its first turn (its dice are seeded from the Mac clock) |
 
-Next candidates: Monkey Island 2 (a disk image, not started yet), Comanche (fat, its image reads since
+Since 2026-12-21 also HyperCard 1.01 and 1.2.1 (Home card), ResEdit
+2.1.3, MacDraw Pro 1.5, ClarisDraw 1.0 (an AutoDoubler-compressed copy; opens its untitled drawing).
+
+HyperCard 2.3 and Painter 3.0 are PowerPC only. Photoshop 2.5.1 and HyperCard 2.4.1 are installers, not tried.
+
+Next candidates: Comanche (fat, its image reads since
 MacBrowse 1.4).
 
 "Fits" says how close a game is to what already runs. Warcraft I and II, The Settlers II and

@@ -588,6 +588,7 @@ void TEInstallTraps(void)
 {
     SetTB(0xA9CC, T_TEInit);
     SetTB(0xA9D2, T_TENew);
+    SetTB(0xA83E, T_TENew);     /* TEStyleNew: the same arguments (SimAnt) */
     SetTB(0xA9CD, T_TEDispose);
     SetTB(0xA9CF, T_TESetText);
     SetTB(0xA9CB, T_TEGetText);

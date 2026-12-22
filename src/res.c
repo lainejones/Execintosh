@@ -24,6 +24,7 @@ typedef struct RFile {
     char path[300];
     UBYTE *buf;
     ULONG bufsize;
+    ULONG used, cap;    /* StoreRes: resources written since the fork was read lie after it in buf */
     RRef *refs;
     int nrefs, maxrefs;
     int changed;
@@ -130,6 +131,10 @@ int ResOpenFork(const char *path, const char *macname)
     memset(f, 0, sizeof *f);
     strncpy(f->path, path, sizeof f->path - 1);
     fh = Open((STRPTR)path, MODE_OLDFILE);
+    if (fh && Seek(fh, 0, OFFSET_END) >= 0 && Seek(fh, 0, OFFSET_BEGINNING) == 0) {
+        /* an empty NAME.rsrc (left by an earlier run) is no resource fork: the AppleDouble file then */
+        Close(fh); fh = 0;
+    }
     if (!fh) {
         /* no "<name>.rsrc": try the AppleDouble file "._<name>" that MacBrowse/MacMount write when a Mac
          * file is copied on Workbench (entry 2 = the resource fork) */
@@ -242,8 +247,82 @@ static int FileIndex(WORD refnum)
 }
 
 static int StubPatch(RRef *r, RFile *f);
+static int LoadRef(RRef *r, RFile *f);
+static ULONG MapEntry(RFile *f, RRef *r);
+/* the resource's handle in its entry of the map in memory, as the Resource Manager keeps it there: also an
+ * empty one (ResLoad off). AutoDoubler's GetResourceSizeOnDisk patch finds a resource by its handle in the
+ * map; not found, it gave size 0 and ClarisDraw called itself "modified by a virus" */
+static void MapSetH(RFile *f, RRef *r) { ULONG e = MapEntry(f, r); if (e) WL(e + 8, r->h); }
+/* a 'dcmp' (decompressor) resource: the open files from the current one down, then any other */
+static ULONG FindDcmp(int id)
+{
+    int i, j, pass;
+    for (pass = 0; pass < 2; pass++)
+        for (i = pass ? 0 : Cur; i >= 0 && i < NumFiles; i = pass ? i + 1 : Below(i)) {
+            if (!Files[i].refnum) continue;
+            for (j = 0; j < Files[i].nrefs; j++) {
+                RRef *d = &Files[i].refs[j];
+                if (d->type == 0x64636D70 && d->id == id && LoadRef(d, &Files[i])) return d->h;
+            }
+        }
+    return 0;
+}
+/* System 7 compressed resources (resource attribute bit 0, data starting with the extended header
+ * $A89F6572): decompressed by the 'dcmp' the header names, as the System 7 Resource Manager does, in
+ * the handle itself. Header (from the signature): +4 header length, +6 version, +7 attributes (bit 0
+ * compressed), +8 decompressed size; version 8: +12 working buffer fraction, +13 expansion, +14 dcmp
+ * ID (0 or 1), called at its start as (source, dest, working, working size); version 9: +12 dcmp ID
+ * (2), +14 expansion, with a table of init/decompress/cleanup at its start, called as (header),
+ * (source, dest, header), (header). The compressed bytes go to the end of the handle, as ResEdit
+ * 2.1.3's own System 6 loader puts them (ResEdit's code is stored this way) */
+extern ULONG Call68kStack(ULONG addr, ULONG args, ULONG nbytes);
+static void Decompress(RRef *r)
+{
+    ULONG h = r->h, p = RL(h), len = MMGetHandleSize(h), dsize, total, clen, dh, dp, hdr, src;
+    int ver, id, ok = 1;
+    if (len < 18 || RL(p) != 0xA89F6572 || !(RB(p + 7) & 1)) return;
+    ver = RB(p + 6); dsize = RL(p + 8);
+    if (ver == 8) { id = RW(p + 14); total = dsize + RB(p + 13); }
+    else if (ver == 9) { id = RW(p + 12); total = dsize + RW(p + 14); }
+    else { Log("resource '%c%c%c%c' %d: compressed with header version %d, left as it is\n", (int)(r->type >> 24), (int)(r->type >> 16 & 255), (int)(r->type >> 8 & 255), (int)(r->type & 255), r->id, ver); return; }
+    if (!(dh = FindDcmp(id)) || !(dp = RL(dh))) { Log("resource '%c%c%c%c' %d: no 'dcmp' %d to decompress it\n", (int)(r->type >> 24), (int)(r->type >> 16 & 255), (int)(r->type >> 8 & 255), (int)(r->type & 255), r->id, id); return; }
+    clen = len - RW(p + 4);
+    hdr = MMNewPtr(RW(p + 4), 0);
+    if (!hdr) return;
+    memcpy((void *)hdr, (void *)p, RW(p + 4));
+    if (total < clen || MMSetHandleSize(h, total)) { MMDisposePtr(hdr); return; }
+    p = RL(h);
+    memmove((void *)(p + total - clen), (void *)(p + len - clen), clen);  /* (p + header length) */
+    src = p + total - clen;
+    MMSetFlags(h, MPF_LOCK, 0); MMSetFlags(dh, MPF_LOCK, 0);
+    dp = RL(dh);
+    if (ver == 8) {
+        UBYTE frac = RB(hdr + 12);
+        ULONG wsize = (frac ? ((ULONG)(frac + 1) * (total >> 8) + (((frac + 1) * (total & 255)) >> 8)) : 0) + 4;
+        ULONG w = MMNewPtr(wsize, 0), a[4];
+        if (!w) ok = 0;
+        else {
+            a[0] = wsize; a[1] = w; a[2] = p; a[3] = src;      /* lowest address = last pushed */
+            Call68kStack(dp, (ULONG)a, 16);
+            MMDisposePtr(w);
+        }
+    } else {
+        ULONG a[3];
+        a[0] = hdr; Call68kStack(dp + (WORD)RW(dp), (ULONG)a, 4);
+        a[0] = hdr; a[1] = p; a[2] = src; Call68kStack(dp + (WORD)RW(dp + 2), (ULONG)a, 12);
+        a[0] = hdr; Call68kStack(dp + (WORD)RW(dp + 4), (ULONG)a, 4);
+    }
+    MMSetFlags(h, 0, MPF_LOCK); MMSetFlags(dh, 0, MPF_LOCK);
+    MMDisposePtr(hdr);
+    if (ok) MMSetHandleSize(h, dsize);
+    {
+        static int n;
+        if (n++ < 12) Log("resource '%c%c%c%c' %d: decompressed by 'dcmp' %d, %lu -> %lu bytes\n", (int)(r->type >> 24), (int)(r->type >> 16 & 255), (int)(r->type >> 8 & 255), (int)(r->type & 255), r->id, id, len, dsize);
+    }
+}
 static int LoadRef(RRef *r, RFile *f)
 {
+    ULONG len;
     if (r->h && RL(r->h)) return 1;
     if (r->off == ~0UL) return r->h != 0;
     if (r->type == 0x57444546 || r->type == 0x4D424446 || r->type == 0x43444546 || r->type == 0x4D444546)
@@ -251,9 +330,12 @@ static int LoadRef(RRef *r, RFile *f)
     if (!r->h) {
         r->h = MMNewHandle(r->len, 0);
         if (!r->h) return 0;
+        MapSetH(f, r);
     } else if (MMSetHandleSize(r->h, r->len)) return 0;
     memcpy((void *)RL(r->h), f->buf + r->off, r->len);
-    if (r->type == 0x434F4445 && r->len > 16) {
+    if (r->attrs & 1) Decompress(r);
+    len = MMGetHandleSize(r->h);
+    if (r->type == 0x434F4445 && len > 16) {
         /* old run-time glue calls a trap whose number is in D1 by building "trap word; rts" on the stack
          * and jumping there: move.w #$4E75,-(sp); move.w d1,-(sp); jsr (sp); addq.l #4,sp. A 68040 or
          * 68060 may still have the stack's old contents in its instruction cache (Defender of the
@@ -261,7 +343,7 @@ static int LoadRef(RRef *r, RFile *f)
          * private trap $AFFE, "the trap in D1" (trap.c), and four nops. */
         static const UWORD pat[5] = { 0x3F3C, 0x4E75, 0x3F01, 0x4E97, 0x588F };
         UWORD *c = (UWORD *)RL(r->h);
-        ULONG k, nw = r->len / 2, hits = 0;
+        ULONG k, nw = len / 2, hits = 0;
         for (k = 0; k + 5 <= nw; k++)
             if (c[k] == pat[0] && c[k + 1] == pat[1] && c[k + 2] == pat[2] && c[k + 3] == pat[3] && c[k + 4] == pat[4]) {
                 c[k] = 0xAFFE; c[k + 1] = c[k + 2] = c[k + 3] = c[k + 4] = 0x4E71;
@@ -291,7 +373,7 @@ static int LoadRef(RRef *r, RFile *f)
             if (c[k] == 0xB318 && c[k + 1] == 0xB1CA && (c[k + 2] & 0xFF00) == 0x6D00 && c[k + 3] == 0x4CDF && c[k + 5] == 0x4E75) { c[k + 5] = 0xAFFD; hits++; k += 5; }
         if (hits) Log("CODE %d: a routine that decrypts code now clears the caches\n", r->id);
     }
-    CacheClearE((APTR)RL(r->h), r->len, CACRF_ClearI | CACRF_ClearD);   /* it may be code (CODE, MDEF, the game's own loader): 040/060 copyback */
+    CacheClearE((APTR)RL(r->h), len, CACRF_ClearI | CACRF_ClearD);   /* it may be code (CODE, MDEF, the game's own loader): 040/060 copyback */
     MMSetFlags(r->h, MPF_RSRC | ((r->attrs & 0x04) ? MPF_LOCK : 0) | ((r->attrs & 0x20) ? MPF_PURGE : 0), 0);
     return StubPatch(r, f);
 }
@@ -506,6 +588,7 @@ static MacHandle Get(ResType type, WORD id, const UBYTE *name, int one)
         if (!LoadRef(r, f)) { SetResErr(memFullErr); return r->h; }
     } else if (!r->h) {
         r->h = MMNewEmptyHandle();          /* ResLoad off: an empty handle (master pointer NULL) */
+        if (r->h) { MMSetFlags(r->h, MPF_RSRC, 0); MapSetH(f, r); }
     }
     SetResErr(noErr);
     return r->h;
@@ -598,14 +681,45 @@ static ULONG T_Get1NamedResource(Regs *r, ULONG sp)
     WL(sp + 8, Get(RL(sp + 4), 0, (UBYTE *)RL(sp), 1));
     return sp + 8;
 }
+/* A new or changed resource's data goes from its handle into the fork in memory, as WriteResource puts it
+ * on the disk; WriteFork writes the file later. ResEdit's AddResource, WriteResource, DetachResource left
+ * its preferences with empty resources, and SuperPaint's too: "damaged" at the next start. 0 = no memory */
+static int StoreRes(RFile *f, RRef *r)
+{
+    ULONG len, end;
+    if (!r->h || !RL(r->h) || (r->off != ~0UL && !(r->attrs & 0x02))) return 1;
+    len = MMGetHandleSize(r->h);
+    if (r->off == ~0UL || len > r->len) {
+        if (f->used < f->bufsize) f->used = f->bufsize;
+        if (f->used < 16) f->used = 16;
+        if (f->cap < f->bufsize) f->cap = f->bufsize;
+        end = (f->used + 3) & ~3UL;
+        if (end + len > f->cap || !f->buf) {
+            ULONG cap = end + len + (end + len) / 4 + 1024;
+            UBYTE *nb = AllocVec(cap, MEMF_ANY | MEMF_CLEAR);
+            if (!nb) return 0;
+            if (f->buf) { memcpy(nb, f->buf, f->used < f->cap ? f->used : f->cap); FreeVec(f->buf); }
+            f->buf = nb; f->cap = cap;
+        }
+        r->off = end;
+        f->used = end + len;
+    }
+    memcpy(f->buf + r->off, (void *)RL(r->h), len);
+    r->len = len;
+    r->attrs &= ~0x02;
+    f->changed = 1;
+    return 1;
+}
 static ULONG T_ReleaseResource(Regs *r, ULONG sp)
 {
     RFile *f;
     RRef *rr = ByHandle(RL(sp), &f);
     if (!rr) { SetResErr(resNotFound); return sp + 4; }
-    if (rr->off != ~0UL) {          /* keep added resources */
+    StoreRes(f, rr);
+    if (rr->off != ~0UL) {          /* keep added resources (no memory to store one) */
         MMDisposeHandle(rr->h);
         rr->h = 0;
+        MapSetH(f, rr);
     }
     SetResErr(noErr);
     return sp + 4;
@@ -618,9 +732,11 @@ int ResDisposeHandle(ULONG h)
     RFile *f;
     RRef *rr = h ? ByHandle(h, &f) : 0;
     if (!rr) return 0;
+    StoreRes(f, rr);
     MMSetFlags(rr->h, 0, MPF_RSRC);
     MMDisposeHandle(rr->h);
     rr->h = 0;
+    MapSetH(f, rr);
     return 1;
 }
 static ULONG T_DetachResource(Regs *r, ULONG sp)
@@ -631,8 +747,10 @@ static ULONG T_DetachResource(Regs *r, ULONG sp)
         Log("DetachResource $%08lX: not a resource (-192)%s\n", RL(sp), FindStandIn(RL(sp)) >= 0 ? " - a system stand-in" : "");
         SetResErr(resNotFound); return sp + 4;
     }
+    StoreRes(f, rr);
     MMSetFlags(rr->h, 0, MPF_RSRC);
     rr->h = 0;
+    MapSetH(f, rr);
     SetResErr(noErr);
     return sp + 4;
 }
@@ -650,6 +768,18 @@ static ULONG T_HomeResFile(Regs *r, ULONG sp)
     RRef *rr = ByHandle(RL(sp), &f);
     WW(sp + 4, rr ? f->refnum : -1);
     SetResErr(rr ? noErr : resNotFound);
+    return sp + 4;
+}
+/* RsrcMapEntry(h): LONG - where the resource's entry lies in its file's map (from the map's start), 0 if
+ * it is no resource. ClarisDraw's check of its own resources reads it; the stub's 0 called the program
+ * "modified by a virus" and left it without its menus and documents */
+static ULONG T_RsrcMapEntry(Regs *r, ULONG sp)
+{
+    RFile *f;
+    RRef *rr = ByHandle(RL(sp), &f);
+    ULONG e = rr ? MapEntry(f, rr) : 0;
+    WL(sp + 4, e && f->maph && RL(f->maph) ? e - RL(f->maph) : 0);
+    SetResErr(e ? noErr : resNotFound);
     return sp + 4;
 }
 static ULONG T_CurResFile(Regs *r, ULONG sp)
@@ -714,6 +844,9 @@ const UBYTE *ResIndName(ResType t, int idx)
             if (Files[i].refs[j].type == t && ++n == idx) return Files[i].refs[j].name;
     return 0;
 }
+static int Count(ResType t, int one);
+/* how many resources of a type the program has (main.c: which build of a program this is) */
+int ResCount1(ResType t) { return Count(t, 1); }
 static int Count(ResType t, int one)
 {
     int i, j, n = 0;
@@ -726,6 +859,34 @@ static int Count(ResType t, int one)
 }
 static ULONG T_CountResources(Regs *r, ULONG sp) { WW(sp + 4, Count(RL(sp), 0)); SetResErr(noErr); return sp + 4; }
 static ULONG T_Count1Resources(Regs *r, ULONG sp) { WW(sp + 4, Count(RL(sp), 1)); SetResErr(noErr); return sp + 4; }
+/* the distinct resource types of the current file (one) or of the chain from it down, in order */
+static int TypeList(ResType *out, int max, int one)
+{
+    int i, j, k, n = 0;
+    for (i = Cur; i >= 0; i = Below(i)) {
+        for (j = 0; j < Files[i].nrefs; j++) {
+            ResType t = Files[i].refs[j].type;
+            for (k = 0; k < n && out[k] != t; k++) ;
+            if (k == n && n < max) out[n++] = t;
+        }
+        if (one) break;
+    }
+    return n;
+}
+/* CountTypes / Count1Types: INTEGER; GetIndType / Get1IndType(VAR theType, index): four NULs past the
+ * end (ResEdit lists a file's types with them) */
+static ULONG T_CountTypes(Regs *r, ULONG sp) { ResType l[512]; WW(sp, TypeList(l, 512, 0)); SetResErr(noErr); return sp; }
+static ULONG T_Count1Types(Regs *r, ULONG sp) { ResType l[512]; WW(sp, TypeList(l, 512, 1)); SetResErr(noErr); return sp; }
+static ULONG IndType(ULONG sp, int one)
+{
+    ResType l[512];
+    int n = TypeList(l, 512, one), idx = SW(sp);
+    WL(RL(sp + 2), idx >= 1 && idx <= n ? l[idx - 1] : 0);
+    SetResErr(idx >= 1 && idx <= n ? noErr : resNotFound);
+    return sp + 6;
+}
+static ULONG T_GetIndType(Regs *r, ULONG sp) { return IndType(sp, 0); }
+static ULONG T_Get1IndType(Regs *r, ULONG sp) { return IndType(sp, 1); }
 static MacHandle GetInd(ResType t, int idx, int one)
 {
     int i, j, n = 0;
@@ -734,7 +895,7 @@ static MacHandle GetInd(ResType t, int idx, int one)
             if (Files[i].refs[j].type == t && ++n == idx) {
                 RRef *rr = &Files[i].refs[j];
                 if (RB(LM_ResLoad)) LoadRef(rr, &Files[i]);
-                else if (!rr->h) rr->h = MMNewEmptyHandle();   /* ResLoad off: an empty handle, as GetResource
+                else if (!rr->h && (rr->h = MMNewEmptyHandle())) { MMSetFlags(rr->h, MPF_RSRC, 0); MapSetH(&Files[i], rr); }   /* ResLoad off: an empty handle, as GetResource
                                                                  * gives (ClarisWorks 2.1 sizes its CODE through
                                                                  * them; nil made it "modified by a virus") */
                 SetResErr(noErr);
@@ -893,7 +1054,7 @@ static int WriteFork(int i)
     }
     if (f->buf) FreeVec(f->buf);
     f->buf = nb;
-    f->bufsize = total;
+    f->bufsize = f->used = f->cap = total;
     f->changed = 0;
     Log("UpdateResFile: wrote %s (%ld resources, %ld bytes)\n", f->path, (long)f->nrefs, (long)total);
     return 1;
@@ -941,6 +1102,7 @@ static ULONG T_WriteResource(Regs *r, ULONG sp)
 {
     RFile *f;
     RRef *rr = ByHandle(RL(sp), &f);
+    if (rr && !StoreRes(f, rr)) { SetResErr(memFullErr); return sp + 4; }
     SetResErr(rr ? (SoonWrite(f - Files) ? noErr : ioErr) : resNotFound);
     return sp + 4;
 }
@@ -1067,6 +1229,7 @@ void ResInstallTraps(void)
     SetTB(0xA992, T_DetachResource);
     SetTB(0xA9A2, T_LoadResource);
     SetTB(0xA9A4, T_HomeResFile);
+    SetTB(0xA9C5, T_RsrcMapEntry);
     SetTB(0xA994, T_CurResFile);
     SetTB(0xA998, T_UseResFile);
     SetTB(0xA9AF, T_ResError);
@@ -1077,6 +1240,10 @@ void ResInstallTraps(void)
     SetTB(0xA9A6, T_GetResAttrs);
     SetTB(0xA99C, T_CountResources);
     SetTB(0xA80D, T_Count1Resources);
+    SetTB(0xA99E, T_CountTypes);
+    SetTB(0xA81C, T_Count1Types);
+    SetTB(0xA99F, T_GetIndType);
+    SetTB(0xA80F, T_Get1IndType);
     SetTB(0xA99D, T_GetIndResource);
     SetTB(0xA80E, T_Get1IndResource);
     SetTB(0xA997, T_OpenResFile);

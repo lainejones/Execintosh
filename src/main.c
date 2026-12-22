@@ -31,7 +31,7 @@
 #include "mac.h"
 
 extern struct ExecBase *SysBase;
-static const char Version[] __attribute__((used)) = "$VER: Execintosh 0.11.8 (20.12.2026)";
+static const char Version[] __attribute__((used)) = "$VER: Execintosh 0.11.9 (21.12.2026)";
 
 ULONG MacA5, MacStackLo, MacStackHi;
 ULONG PollLo, PollHi;           /* the running stack, for the VBlank poll (entry.s, thread.c) */
@@ -278,6 +278,8 @@ static void ChainRun(void)
 
 /* the Mac screen a program needs, when no SIZE= or DEPTH= says otherwise: known by its creator code (the
  * first long of its 'BNDL') */
+/* the program's creator (its 'BNDL' owner): GetProcessInformation's processSignature */
+ULONG AppCreator = 0x3F3F3F3F;
 static void ScreenFor(void)
 {
     static const struct { ULONG creator; UWORD bits, w, h; } known[] = {
@@ -285,6 +287,11 @@ static void ScreenFor(void)
         { 0x6463326A, 1, 512, 342 },        /* 'dc2j' Beyond Dark Castle: 2 colours, rows of 64 bytes */
         { 0x44464452, 0, 512, 342 },        /* 'DFDR' Defender of the Crown */
         { 0x4B494E47, 0, 512, 342 },        /* 'KING' The King of Chicago */
+        { 0x4D435250, 4, 0, 0 },            /* 'MCRP' SimCity 1.4c: quits on more than 16 colours */
+        { 0x53414E54, 4, 0, 0 },            /* 'SANT' SimAnt Color: asks to switch to 16 colours; the
+                                             * black and white build (no 'clut') draws in 1 bit */
+        { 0x534D4C53, 4, 0, 0 },            /* 'SMLS' SimLife: the same */
+        { 0x57494C44, 0, 0, 0 },            /* 'WILD' HyperCard: plain GrafPort windows (below) */
     };
     extern int WantW, WantH;
     static const WORD ids[] = { 128, 132, 0 };
@@ -296,8 +303,17 @@ static void ScreenFor(void)
         ULONG c;
         if (!h || !RL(h) || MMGetHandleSize(h) < 4) continue;
         c = RL(RL(h));
+        AppCreator = c;
         for (k = 0; k < (int)(sizeof known / sizeof known[0]); k++) if (known[k].creator == c) {
             if (known[k].bits && !WantDepth) ScrBits = known[k].bits;
+            if (c == 0x57494C44) {             /* 'WILD' HyperCard 1.x: its windows are old GrafPorts (window.c) */
+                extern int PlainWindows;
+                PlainWindows = 1;
+            }
+            if (c == 0x53414E54 && !WantDepth) {
+                extern int ResCount1(ULONG type);
+                if (!ResCount1(0x636C7574)) ScrBits = 1;
+            }
             if (known[k].w && !WantW && !WantH) { WantW = known[k].w; WantH = known[k].h; }
             Log("this program is known: screen %dx%d, %d bits\n", WantW ? WantW : 640, WantH ? WantH : 480, ScrBits);
         }
@@ -401,12 +417,26 @@ static int CheckMachine(void)
     return 1;
 }
 
+/* the clock as the Mac has it in Time ($20C): seconds since 1 January 1904, local time, from the Amiga's.
+ * It stayed 0: every program saw 1904, and Warlords, which seeds its dice from it, threw a 1 every time
+ * and never got past setting up a new game. TimeRun (timeman.c) moves it on */
+static ULONG TimeBase;
+void MacClock(void) { WL(LM_Time, TimeBase + RL(LM_Ticks) / 60); }
+static void MacClockInit(void)
+{
+    struct DateStamp ds;
+    DateStamp(&ds);
+    TimeBase = (ULONG)(ds.ds_Days + 27029) * 86400UL + (ULONG)ds.ds_Minute * 60UL + (ULONG)ds.ds_Tick / TICKS_PER_SECOND;
+    TimeBase -= RL(LM_Ticks) / 60;
+    MacClock();
+}
 static void SetupLowMem(void)
 {
     char app[64];
     app[0] = strlen(AppName) > 31 ? 31 : strlen(AppName);
     memcpy(app + 1, AppName, app[0]);
     memset((void *)0x100, 0, LM_END - 0x100);
+    MacClockInit();
     WL(LM_Lo3Bytes, 0x00FFFFFF);
     WW(LM_ROM85, 0x3FFF);                   /* Color QuickDraw, 128K ROMs or later */
     WB(LM_CPUFlag, (SysBase->AttnFlags & AFF_68040) ? 4 : (SysBase->AttnFlags & AFF_68030) ? 3 : 2);
@@ -422,7 +452,35 @@ static void SetupLowMem(void)
     WB(LM_KbdType, 2);
     WW(LM_SysEvtMask, 0xFFEF);
     WW(LM_FSFCBLen, 94);                    /* HFS */
-    WL(LM_ROMBase, 0x40800000);
+    {   /* ROMBase: a ROM header with only the version word at +8 ($067C, the 32-bit clean Color QuickDraw
+         * ROMs of the IIci/Quadra days); there is no ROM at the Mac's $40800000 here. HyperCard 1.2.1 reads
+         * the version there and said it "requires more recent ROMs" */
+        static ULONG rom[64];
+        memset(rom, 0, sizeof rom);
+        WW((ULONG)rom + 8, 0x067C);
+        WL(LM_ROMBase, (ULONG)rom);
+    }
+    {   /* jCacheFlush ($6F4): the routine a program calls to flush the caches after making code, here
+         * move.l d0,-(sp); moveq #1,d0; _HWPriv; move.l (sp)+,d0; rts. ResEdit 2.1.3 calls it on a 68020
+         * and up; with 0 there it ran through low memory into an illegal instruction */
+        static UWORD flush[6] = { 0x2F00, 0x7001, 0xA198, 0x201F, 0x4E75, 0 };
+        WL(0x6F4, (ULONG)flush);
+        CacheClearU();
+    }
+    {   /* JSwapFont ($8E0): the Font Manager's FMSwapFont, which HyperCard 1.x calls directly with the trap's
+         * Pascal arguments (result space, inRec) and a return address on top. The stub takes the return
+         * address off, makes the trap, and puts it back:
+         * move.l (sp)+,ret; _FMSwapFont; move.l ret,-(sp); rts */
+        static UWORD swap[10];
+        static ULONG ret;
+        ULONG a = (ULONG)&ret;
+        swap[0] = 0x23DF; swap[1] = a >> 16; swap[2] = a;           /* move.l (a7)+,ret.l */
+        swap[3] = 0xA901;                                           /* _FMSwapFont */
+        swap[4] = 0x2F39; swap[5] = a >> 16; swap[6] = a;           /* move.l ret.l,-(a7) */
+        swap[7] = 0x4E75;                                           /* rts */
+        WL(0x8E0, (ULONG)swap);
+        CacheClearU();
+    }
     {   /* the Mac's hardware pointers (VIA $1D4, SoundBase $266, ASCBase $CC0) lead to dummy memory: a
          * program that drives the sound hardware itself writes there instead of at address 0 and the
          * low vectors. Lemmings' music driver (MDRV 11, a VBL task) fills the Mac Plus sound buffer at

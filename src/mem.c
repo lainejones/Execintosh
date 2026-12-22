@@ -424,7 +424,15 @@ static void T_DisposeHandle(Regs *r, UWORD t) { MMDisposeHandle(r->a[0]); RES(r,
 static void T_SetHandleSize(Regs *r, UWORD t) { RES(r, MMSetHandleSize(r->a[0], r->d[0])); }
 static void T_GetHandleSize(Regs *r, UWORD t)
 {
-    ULONG n = MMGetHandleSize(r->a[0]);
+    ULONG n;
+    if (ValidH(r->a[0]) && !RL(r->a[0])) {
+        /* an empty handle (a resource got with ResLoad off, a purged block): the trap answers nilHandleErr
+         * in D0, as on the Mac (AutoDoubler's GetResourceSizeOnDisk patch tests it) */
+        SetMemErr(nilHandleErr);
+        RES(r, nilHandleErr);
+        return;
+    }
+    n = MMGetHandleSize(r->a[0]);
     RES(r, SW(LM_MemErr) ? SW(LM_MemErr) : (LONG)n);
 }
 static void T_NewPtr(Regs *r, UWORD t) { r->a[0] = MMNewPtr(r->d[0], (t & 0x200) != 0); RES(r, SW(LM_MemErr)); }

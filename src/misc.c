@@ -84,6 +84,14 @@ static ULONG T_NewString(Regs *r, ULONG sp)
     WL(sp + 4, h);
     return sp + 4;
 }
+/* SetString(h, s): h takes a copy of s (Warlords) */
+static ULONG T_SetString(Regs *r, ULONG sp)
+{
+    const UBYTE *s = (const UBYTE *)RL(sp);
+    ULONG h = RL(sp + 4);
+    if (h && !MMSetHandleSize(h, s[0] + 1) && RL(h)) memmove((void *)RL(h), s, s[0] + 1);
+    return sp + 8;
+}
 /* Mac Roman case and diacritics: each accented capital, its small letter, and the plain letter */
 static const UBYTE Accents[][3] = {
     { 0x80, 0x8A, 'A' }, { 0x81, 0x8C, 'A' }, { 0x82, 0x8D, 'C' }, { 0x83, 0x8E, 'E' }, { 0x84, 0x96, 'N' },
@@ -424,6 +432,7 @@ static ULONG T_WaitNextEvent(Regs *r, ULONG sp)
     extern ULONG TrapPatchTB(UWORD trap);
     extern ULONG Call68kStack(ULONG addr, ULONG args, ULONG nbytes);
     ULONG gne = TrapPatchTB(0xA970);
+    { extern int TraceOn; static int n; if (TraceOn && n++ < 4) Log("WaitNextEvent mask $%04X%s\n", RW(sp + 12), gne ? " (GetNextEvent patched)" : ""); }
     if (gne) {
         UWORD a[4];
         LONG res;
@@ -685,14 +694,15 @@ static ULONG T_Pack6(Regs *r, ULONG sp)
         PStr((UBYTE *)RL(sp), b);
         return sp + (sel ? 14 : 10);
     }
-    case 2: case 16: {                          /* IUTime(P)String(dateTime, wantSeconds, VAR result) */
+    case 2: case 16: {                          /* IUTime(P)String(dateTime, wantSeconds, VAR result): 2 has no itl handle, and read as 16
+                                                 * it took the time from the wrong place (HyperCard's clock) */
         int y, mo, d, h, mi, s, wd;
         char b[32];
-        MacDate(RL(sp + (sel ? 10 : 6)), &y, &mo, &d, &h, &mi, &s, &wd);
+        MacDate(RL(sp + (sel == 16 ? 10 : 6)), &y, &mo, &d, &h, &mi, &s, &wd);
         if (RB(sp + 4)) sprintf(b, "%d:%02d:%02d %s", (h + 11) % 12 + 1, mi, s, h < 12 ? "AM" : "PM");
         else sprintf(b, "%d:%02d %s", (h + 11) % 12 + 1, mi, h < 12 ? "AM" : "PM");
         PStr((UBYTE *)RL(sp), b);
-        return sp + (sel ? 14 : 10);
+        return sp + (sel == 16 ? 14 : 10);
     }
     case 4: WW(sp, 0); return sp;               /* IUMetric: FALSE */
     case 6: WL(sp + 2, IntlRes(SW(sp))); return sp + 2;   /* IUGetIntl(theID): Handle */
@@ -839,6 +849,8 @@ static ULONG T_ScriptUtil(Regs *r, ULONG sp)
         case 90: v = 0x7F; break;                   /* smScriptValidStyles */
         }
         WL(res, v);
+    } else if (sel == 0x82060010) {             /* CharByte(textBuf, textOffset): smSingleByte in Roman (Warlords) */
+        WW(res, 0);
     } else if (sel == 0x820E0018) {
         /* Transliterate(srcHandle, dstHandle, target, srcMask): OSErr - the text copied, with the case
          * changed when target says so (smTransUpper $8000, smTransLower $4000). Microsoft Word 5.1 calls
@@ -910,6 +922,27 @@ static ULONG T_FixMul(Regs *r, ULONG sp)
     WL(sp + 8, (ULONG)(p >> 16));
     return sp + 8;
 }
+/* Fract (2.30) routines: FracSin/FracCos(x: Fixed radians), FracMul, FracDiv, Fix2Frac, Frac2Fix
+ * (MacDraw Pro, Painter) */
+static LONG ToFract(double v) { v *= 1073741824.0; return v >= 2147483647.0 ? 0x7FFFFFFF : v <= -2147483648.0 ? (LONG)0x80000000 : (LONG)(v + (v < 0 ? -0.5 : 0.5)); }
+static ULONG T_FracSin(Regs *r, ULONG sp) { WL(sp + 4, ToFract(sin((LONG)RL(sp) / 65536.0))); return sp + 4; }
+static ULONG T_FracCos(Regs *r, ULONG sp) { WL(sp + 4, ToFract(cos((LONG)RL(sp) / 65536.0))); return sp + 4; }
+static ULONG T_FracMul(Regs *r, ULONG sp)
+{
+    long long v = (long long)(LONG)RL(sp + 4) * (LONG)RL(sp);
+    v = (v + (1LL << 29)) >> 30;
+    WL(sp + 8, v > 0x7FFFFFFFLL ? 0x7FFFFFFF : v < -0x80000000LL ? 0x80000000 : (ULONG)(LONG)v);
+    return sp + 8;
+}
+static ULONG T_FracDiv(Regs *r, ULONG sp)
+{
+    LONG y = RL(sp), x = RL(sp + 4);
+    long long v = y ? ((long long)x << 30) / y : (x < 0 ? -0x80000000LL : 0x7FFFFFFFLL);
+    WL(sp + 8, v > 0x7FFFFFFFLL ? 0x7FFFFFFF : v < -0x80000000LL ? 0x80000000 : (ULONG)(LONG)v);
+    return sp + 8;
+}
+static ULONG T_Fix2Frac(Regs *r, ULONG sp) { long long v = (long long)(LONG)RL(sp) << 14; WL(sp + 4, v > 0x7FFFFFFFLL ? 0x7FFFFFFF : v < -0x80000000LL ? 0x80000000 : (ULONG)(LONG)v); return sp + 4; }
+static ULONG T_Frac2Fix(Regs *r, ULONG sp) { LONG v = RL(sp); WL(sp + 4, (ULONG)((v + (1 << 13)) >> 14)); return sp + 4; }
 static ULONG T_FixRatio(Regs *r, ULONG sp)
 {
     WORD d = SW(sp), n = SW(sp + 2);
@@ -1059,15 +1092,29 @@ static ULONG T_OSDispatch(Regs *r, ULONG sp)
     case 0x39:                                          /* GetFrontProcess(VAR psn, dummy -1) */
         WL(RL(a + 4), 0); WL(RL(a + 4) + 4, 2); WW(a + 8, 0); return a + 8;
     case 0x3A: {                                        /* GetProcessInformation(psn, info) */
-        ULONG info = RL(a);
+        ULONG info = RL(a), psn = RL(a + 4);
+        if (psn && !RL(psn) && RL(psn + 4) == 1) {
+            /* the Finder (process 0,1), the launcher of every program here: ClarisDraw opens its untitled
+             * document at 'oapp' only when the Finder started it */
+            if (RL(info + 4)) memcpy((void *)RL(info + 4), "\006Finder", 7);
+            WL(info + 8, 0); WL(info + 12, 1);
+            WL(info + 16, 0x464E4452); WL(info + 20, 0x4D414353);       /* 'FNDR'/'MACS' */
+            WL(info + 24, 0x5800);
+            WL(info + 28, 0); WL(info + 32, 0x80000); WL(info + 36, 0x40000);
+            WL(info + 40, 0); WL(info + 44, 0); WL(info + 48, 0); WL(info + 52, 0);
+            WW(a + 8, 0);
+            return a + 8;
+        }
         if (RL(info + 4)) memcpy((void *)RL(info + 4), (void *)LM_CurApName, RB(LM_CurApName) + 1);
         WL(info + 8, 0); WL(info + 12, 2);
+        /* processSignature stays 'War1' (Warcraft's): with the program's own, Photoshop 4.0 recognised its own
+         * process and warned that its partition was larger than the physical RAM left for applications */
         WL(info + 16, 0x4150504C); WL(info + 20, 0x57617231);
         WL(info + 24, 0x5800);
         WL(info + 28, RL(LM_ApplZone));
         WL(info + 32, HeapHi - HeapLo);
         WL(info + 36, HeapHi - HeapLo);
-        WL(info + 40, 0); WL(info + 44, 0);
+        WL(info + 40, 0); WL(info + 44, 1);             /* processLauncher: the Finder */
         WL(info + 48, 0); WL(info + 52, RL(LM_Ticks));
         if (RL(info) >= 60 && RL(info + 56)) {
             ULONG spec = RL(info + 56);
@@ -1185,8 +1232,44 @@ static void Str2Dec(const UBYTE *s, int len, int *idx, ULONG d, int *valid)
     if (!nd) { dig[nd++] = '0'; exp = 0; }
     WB(d, neg); WB(d + 1, 0); WW(d + 2, (UWORD)exp); WB(d + 4, nd); memcpy((void *)(d + 5), dig, nd);
 }
-/* Pack7: NumToString (0: d0 -> a0), StringToNum (1: a0 -> d0), PStr2Dec (2), CStr2Dec (4); selector
- * word on the stack */
+/* SANE's Dec2Str(f: DecForm; d: Decimal; VAR s): the decimal record as text - FIXEDDECIMAL (style 1) with
+ * f.digits places after the point, FLOATDECIMAL (0) as "d.ddde+x"; NaN and INF as SANE writes them.
+ * The record is already rounded to the form (Num2Dec), so the digits are only placed (MacDraw Pro) */
+static void Dec2Str(int style, int digits, ULONG d, UBYTE *out)
+{
+    char b[96], sig[24];
+    int nd = RB(d + 4), exp = SW(d + 2), n = 0, i, p;
+    if (nd > 20) nd = 20;
+    memcpy(sig, (void *)(d + 5), nd); sig[nd] = 0;
+    if (RB(d)) b[n++] = '-';
+    if (nd && (sig[0] == 'N' || sig[0] == 'n')) { memcpy(b + n, "NAN", 3); n += 3; }
+    else if (nd && (sig[0] == 'I' || sig[0] == 'i')) { memcpy(b + n, "INF", 3); n += 3; }
+    else if (!nd) b[n++] = '0';
+    else if (style == 1) {
+        if (digits < 0) digits = 0;
+        if (digits > 40) digits = 40;
+        p = nd + exp;                                   /* digits before the point */
+        if (p <= 0) b[n++] = '0';
+        else for (i = 0; i < p; i++) b[n++] = i < nd ? sig[i] : '0';
+        if (digits) {
+            b[n++] = '.';
+            for (i = 0; i < digits; i++) { int k = p + i; b[n++] = k >= 0 && k < nd ? sig[k] : '0'; }
+        }
+    } else {
+        int e = exp + nd - 1, a;
+        char eb[8]; int en = 0;
+        b[n++] = sig[0];
+        if (nd > 1) { b[n++] = '.'; for (i = 1; i < nd; i++) b[n++] = sig[i]; }
+        b[n++] = 'e'; b[n++] = e < 0 ? '-' : '+';
+        a = e < 0 ? -e : e;
+        do { eb[en++] = '0' + a % 10; a /= 10; } while (a);
+        while (en) b[n++] = eb[--en];
+    }
+    if (n > 80) n = 80;
+    out[0] = n; memcpy(out + 1, b, n);
+}
+/* Pack7: NumToString (0: d0 -> a0), StringToNum (1: a0 -> d0), PStr2Dec (2), Dec2Str (3), CStr2Dec (4);
+ * selector word on the stack */
 static ULONG T_Pack7(Regs *r, ULONG sp)
 {
     UWORD sel = RW(sp);
@@ -1202,6 +1285,10 @@ static ULONG T_Pack7(Regs *r, ULONG sp)
         WW(ip, (UWORD)(sel == 2 ? idx + 1 : idx));
         WB(RL(sp + 2), valid ? 1 : 0);
         return sp + 18;
+    }
+    if (sel == 3) {                                 /* Dec2Str(f (4 bytes, by value), d, VAR s) */
+        Dec2Str(SW(sp + 10), SW(sp + 12), RL(sp + 6), (UBYTE *)RL(sp + 2));
+        return sp + 14;
     }
     if (sel == 0) {
         char b[16];
@@ -1441,6 +1528,7 @@ void MiscInstallTraps(void)
     SetTB(0xA82E, T_Pack12);
     SetTB(0xA9BA, T_GetString);
     SetTB(0xA906, T_NewString);
+    SetTB(0xA907, T_SetString);
     SetTB(0xA9C3, T_KeyTranslate);
     SetTB(0xA858, T_BitAnd);
     SetTB(0xA859, T_BitXor);
@@ -1456,6 +1544,12 @@ void MiscInstallTraps(void)
     SetTB(0xA868, T_FixMul);
     SetTB(0xA869, T_FixRatio);
     SetTB(0xA84D, T_FixDiv);
+    SetTB(0xA847, T_FracCos);
+    SetTB(0xA848, T_FracSin);
+    SetTB(0xA84A, T_FracMul);
+    SetTB(0xA84B, T_FracDiv);
+    SetTB(0xA841, T_Fix2Frac);
+    SetTB(0xA842, T_Frac2Fix);
     SetTB(0xA880, T_SetPt);
     SetTB(0xA86A, T_HiWord);
     SetTB(0xA86B, T_LoWord);

@@ -357,6 +357,30 @@ static int RelOf(const char *path, char *rel, int size)   /* 0: path is outside 
 }
 
 /* Mac path (Pascal string) relative to dirID -> Amiga path; returns 0 on bad directory */
+/* Mac Roman <-> Latin-1 in file names, the same table as MacBrowse (charset.c), so a program finds the
+ * files MacBrowse/InstallGame copied: a Mac character with no Latin-1 one has an ASCII stand-in
+ * ("Tim\xAA Audio" -> "TimT Audio", The Incredible Machine), which is not converted back */
+static const UBYTE M2L[128] = {
+    0xC4,0xC5,0xC7,0xC9,0xD1,0xD6,0xDC,0xE1,0xE0,0xE2,0xE4,0xE3,0xE5,0xE7,0xE9,0xE8,
+    0xEA,0xEB,0xED,0xEC,0xEE,0xEF,0xF1,0xF3,0xF2,0xF4,0xF6,0xF5,0xFA,0xF9,0xFB,0xFC,
+    '+', 0xB0,0xA2,0xA3,0xA7,0xB7,0xB6,0xDF,0xAE,0xA9,'T', 0xB4,0xA8,'#', 0xC6,0xD8,
+    '8', 0xB1,'<', '>', 0xA5,0xB5,'d', 'S', 'P', 'p', 'S', 0xAA,0xBA,'O', 0xE6,0xF8,
+    0xBF,0xA1,0xAC,'v', 'f', '~', 'D', 0xAB,0xBB,'.', 0xA0,0xC0,0xC3,0xD5,'O', 'o',
+    '-', '-', '"', '"', '\'','\'',0xF7,'o', 0xFF,'Y', '/', 0xA4,'<', '>', 'f', 'f',
+    '+', '.', ',', '"', '%', 0xC2,0xCA,0xC1,0xCB,0xC8,0xCD,0xCE,0xCF,0xCC,0xD3,0xD4,
+    '@', 0xD2,0xDA,0xDB,0xD9,'i', '^', '~', 0xAF,'u', '.', 0xB0,0xB8,'"', ',', '^' };
+static UBYTE MacLat(UBYTE c) { return c < 0x80 ? c : M2L[c - 0x80]; }
+static UBYTE LatMac(UBYTE c)
+{
+    int i;
+    if (c < 0x80) return c;
+    for (i = 0; i < 128; i++) if (M2L[i] == c) return 0x80 + i;
+    return c;
+}
+/* an Amiga name as the Mac sees it, in place */
+static void NameToMac(char *s) { for (; *s; s++) *s = LatMac((UBYTE)*s); }
+
+static WORD NoForkErr(const char *rpath);
 static int MacToAmiga(ULONG pname, LONG dirid, char *out, int outsize, char *leaf)
 {
     char rel[256], mac[256];
@@ -400,7 +424,7 @@ static int MacToAmiga(ULONG pname, LONG dirid, char *out, int outsize, char *lea
         comp[j] = 0;
         /* '/' is fine in a Mac name but separates directories in AmigaDOS: Civilization's default
          * saved-game name "Chf. Caesar/4000 BC" was read as a drawer. As MacBrowse does, '/' -> '_' */
-        { char *s; for (s = comp; *s; s++) if (*s == '/') *s = '_'; }
+        { char *s; for (s = comp; *s; s++) { *s = MacLat((UBYTE)*s); if (*s == '/') *s = '_'; } }
         if (mac[i] == ':') i++;
         if (j) AddPart(out, comp, outsize);
         if (leaf) strcpy(leaf, comp);
@@ -545,9 +569,13 @@ int FileDirListIn(LONG dir, UBYTE (*names)[64], ULONG *types, int max, int dirs)
             if (len > 5 && !stricmp(nm + len - 5, ".rsrc")) nm[len -= 5] = 0;
             if (len > 2 && nm[0] == '.' && nm[1] == '_') { memmove(nm, nm + 2, len - 1); len -= 2; }   /* AppleDouble ._NAME: NAME's resource fork */
             if (!len || len > 63) continue;
-            for (i = 0; i < n; i++) if (names[i][0] == len && !strnicmp((char *)names[i] + 1, nm, len)) break;
-            if (i < n) continue;
-            names[n][0] = len; memcpy(names[n] + 1, nm, len);
+            {
+                char mn[64];
+                strcpy(mn, nm); NameToMac(mn);
+                for (i = 0; i < n; i++) if (names[i][0] == len && !strnicmp((char *)names[i] + 1, mn, len)) break;
+                if (i < n) continue;
+                names[n][0] = len; memcpy(names[n] + 1, mn, len);
+            }
             if (isdir) types[n] = FOLDTYPE;
             else {
                 char fp[310];
@@ -615,7 +643,9 @@ void FileDirName(LONG dir, UBYTE *pname)
 
 /* ---- open files ---- */
 #define MAXFCB 24
-static struct { BPTR fh; LONG pos, eof; char path[300]; char leaf[64]; LONG dirid; int rsrc; int ro; } FCB[MAXFCB];
+static struct { BPTR fh; LONG pos, eof, base; char path[300]; char leaf[64]; LONG dirid; int rsrc; int ro; } FCB[MAXFCB];
+/* base: where the fork starts in the Amiga file - not 0 for a resource fork read from the AppleDouble
+ * file "._NAME" (its entry 2), which is then read-only */
 /* File reference numbers start where an application's do on a Mac, well above 2: there 2 is the System
  * file's and no program ever gets it. Caesar II's C library takes file numbers 0 to 2 for the console;
  * with 2 handed out for its first file, the 4000 bytes of a new game's history went to a console window
@@ -642,6 +672,44 @@ static WORD OpenFork(const char *path, const char *leaf, LONG dirid, int perm, i
     for (i = 0; i < MAXFCB && FCB[i].fh; i++) ;
     if (i == MAXFCB) { *err = tmfoErr; return 0; }
     fh = Open((STRPTR)p, (perm == 1) ? MODE_OLDFILE : MODE_OLDFILE);
+    FCB[i].base = 0;
+    if (!fh && rsrc) {
+        /* the resource fork in an AppleDouble "._NAME" (MacBrowse's copies): read from its entry 2.
+         * ResEdit opens its own fork this way to check itself; an empty NAME.rsrc made for it said the
+         * program was damaged, and hid the real fork from the next start */
+        char ad[310];
+        UBYTE hd[26 + 12 * 8];
+        BPTR afh;
+        const char *fp = (const char *)FilePart((STRPTR)path);
+        int pl = fp - path, k, n;
+        if (pl + 2 + strlen(fp) < sizeof ad) {
+            memcpy(ad, path, pl); ad[pl] = '.'; ad[pl + 1] = '_'; strcpy(ad + pl + 2, fp);
+            if ((afh = Open((STRPTR)ad, MODE_OLDFILE))) {
+                if (Read(afh, hd, sizeof hd) >= 26 && hd[0] == 0 && hd[1] == 5 && hd[2] == 0x16 && hd[3] == 7) {
+                    n = (hd[24] << 8) | hd[25];
+                    for (k = 0; k < n && k < 8; k++) {
+                        UBYTE *e = hd + 26 + 12 * k;
+                        if (e[3] == 2 && !e[0] && !e[1] && !e[2]) {
+                            FCB[i].base = (e[4] << 24) | (e[5] << 16) | (e[6] << 8) | e[7];
+                            fh = afh; afh = 0;
+                            strcpy(p, ad);
+                            perm = 1;
+                            {
+                                LONG ln = (e[8] << 24) | (e[9] << 16) | (e[10] << 8) | e[11];
+                                FCB[i].fh = fh; FCB[i].pos = 0; FCB[i].eof = ln;
+                                strcpy(FCB[i].path, p); strncpy(FCB[i].leaf, leaf, 63);
+                                FCB[i].dirid = dirid; FCB[i].rsrc = rsrc; FCB[i].ro = 1;
+                                *err = noErr;
+                                Log("open resource fork \"%s\": refnum %d, %ld bytes (from %s)\n", leaf, REFBASE + i * 2, ln, ad);
+                                return REFBASE + i * 2;
+                            }
+                        }
+                    }
+                }
+                if (afh) Close(afh);
+            }
+        }
+    }
     if (!fh && rsrc) { *err = noErr; fh = Open((STRPTR)p, MODE_NEWFILE); }   /* empty resource fork */
     if (!fh) {
         static int n;
@@ -729,9 +797,9 @@ UBYTE *FileLoadRef(WORD ref, LONG *len)
     if (i < 0 || FCB[i].eof <= 0) return 0;
     b = AllocVec(FCB[i].eof, MEMF_PUBLIC);
     if (!b) return 0;
-    Seek(FCB[i].fh, 0, OFFSET_BEGINNING);
+    Seek(FCB[i].fh, FCB[i].base, OFFSET_BEGINNING);
     *len = Read(FCB[i].fh, b, FCB[i].eof);
-    Seek(FCB[i].fh, FCB[i].pos, OFFSET_BEGINNING);
+    Seek(FCB[i].fh, FCB[i].base + FCB[i].pos, OFFSET_BEGINNING);
     if (*len <= 0) { FreeVec(b); return 0; }
     return b;
 }
@@ -755,7 +823,7 @@ static LONG NewPos(int i, ULONG pb)
 /* PBRead / PBSetFPos / PBGetEOF on a resource file's refnum: the raw resource fork (Microsoft Word 5.1
  * reads its 'PCOD' resources from the fork itself). 1 = it was one and is done */
 UBYTE *ResForkBuf(WORD refnum, ULONG *size, LONG **mark);
-static int ResForkIO(Regs *r, int what)        /* 0 read, 1 set position, 2 get EOF */
+static int ResForkIO(Regs *r, int what)        /* 0 read, 1 set position, 2 get EOF, 3 get position */
 {
     ULONG pb = r->a[0], size;
     LONG *mark, pos, req, off = RL(pb + PB_POSOFF);
@@ -763,6 +831,11 @@ static int ResForkIO(Regs *r, int what)        /* 0 read, 1 set position, 2 get 
     UBYTE *b = ResForkBuf(SW(pb + PB_REF), &size, &mark);
     if (!b) return 0;
     if (what == 2) { WL(pb + PB_MISC, size); Done(r, noErr); return 1; }
+    if (what == 3) {        /* AutoDoubler keeps the place while it reads a resource's uncompressed size: with
+                             * rfNumErr here ClarisDraw's sizes were too small, "modified by a virus" */
+        WL(pb + PB_POSOFF, *mark); WL(pb + PB_REQ, 0); WL(pb + PB_ACT, 0); WW(pb + PB_POSMODE, 0);
+        Done(r, noErr); return 1;
+    }
     pos = m == 1 ? off : m == 2 ? (LONG)size + off : m == 3 ? *mark + off : *mark;
     if (pos < 0) { Done(r, posErr); return 1; }
     if (what == 1) {
@@ -788,7 +861,7 @@ static void T_Read(Regs *r, UWORD t)
     pos = NewPos(i, pb);
     req = RL(pb + PB_REQ);
     if (pos < 0) { WL(pb + PB_ACT, 0); Done(r, posErr); return; }
-    if (pos != FCB[i].pos || 1) Seek(FCB[i].fh, pos, OFFSET_BEGINNING);
+    if (pos != FCB[i].pos || 1) Seek(FCB[i].fh, FCB[i].base + pos, OFFSET_BEGINNING);
     if (pos + req > FCB[i].eof) req = FCB[i].eof - pos;
     if (req < 0) req = 0;
     got = req ? Read(FCB[i].fh, (APTR)RL(pb + PB_BUF), req) : 0;
@@ -809,6 +882,7 @@ static void T_Write(Regs *r, UWORD t)
         return;
     }
     if (i < 0) { Done(r, rfNumErr); return; }
+    if (FCB[i].base) { Done(r, -61); return; }       /* wrPermErr: a fork inside an AppleDouble file: read-only */
     pos = NewPos(i, pb);
     Seek(FCB[i].fh, pos, OFFSET_BEGINNING);
     got = Write(FCB[i].fh, (APTR)RL(pb + PB_BUF), RL(pb + PB_REQ));
@@ -830,6 +904,7 @@ static void T_SetEOF(Regs *r, UWORD t)
 {
     int i = FcbIndex(SW(r->a[0] + PB_REF));
     if (i < 0) { Done(r, rfNumErr); return; }
+    if (FCB[i].base) { Done(r, -61); return; }
     SetFileSize(FCB[i].fh, RL(r->a[0] + PB_MISC), OFFSET_BEGINNING);
     FCB[i].eof = RL(r->a[0] + PB_MISC);
     Done(r, noErr);
@@ -846,7 +921,7 @@ static void T_Allocate(Regs *r, UWORD t)
 static void T_GetFPos(Regs *r, UWORD t)
 {
     int i = FcbIndex(SW(r->a[0] + PB_REF));
-    if (i < 0) { Done(r, rfNumErr); return; }
+    if (i < 0) { if (!ResForkIO(r, 3)) Done(r, rfNumErr); return; }
     WL(r->a[0] + PB_POSOFF, FCB[i].pos);
     WL(r->a[0] + PB_REQ, 0); WL(r->a[0] + PB_ACT, 0);
     Done(r, noErr);
@@ -1036,7 +1111,12 @@ static int IndexedPath(ULONG pb, LONG d, int index, char *path, char *leaf)
     if (!DirEntry(dir, index, leaf, &isdir)) return 0;
     strcpy(path, dir);
     AddPart(path, leaf, 300);
-    if (RL(pb + PB_NAME)) { UBYTE *n = (UBYTE *)RL(pb + PB_NAME); int k = strlen(leaf); if (k > 31) k = 31; n[0] = k; memcpy(n + 1, leaf, k); }
+    if (RL(pb + PB_NAME)) {
+        UBYTE *n = (UBYTE *)RL(pb + PB_NAME); int k = strlen(leaf), i;
+        if (k > 31) k = 31;
+        n[0] = k;
+        for (i = 0; i < k; i++) n[1 + i] = LatMac((UBYTE)leaf[i]);
+    }
     return 1;
 }
 
@@ -1210,6 +1290,13 @@ static void T_Control(Regs *r, UWORD t)
         }
         WL(pb + 28, ic);
         Done(r, ic ? noErr : controlErr);
+        return;
+    }
+    if (SW(pb + PB_REF) == -4 && SW(pb + 26) == 2) {
+        /* the Sound Driver's volume (MPW's SetSoundVol glue: csParam is the level 0-7): into SdVolume, which
+         * the sound code reads. The Incredible Machine sets it in its main loop */
+        WB(0x260, (RB(0x260) & ~7) | (RW(pb + 28) & 7));
+        Done(r, noErr);
         return;
     }
     if (n++ < 8) Log("PBControl refnum %d csCode %d: no driver\n", SW(pb + PB_REF), SW(pb + 26));
@@ -1631,7 +1718,7 @@ static ULONG T_HighLevelFS(Regs *r, ULONG sp)
         strcat(path, ".rsrc");
         ref = ResOpenFork(path, leaf);
         WW(sp + 6, ref ? ref : -1);
-        WW(LM_ResErr, ref ? noErr : fnfErr);
+        WW(LM_ResErr, ref ? noErr : NoForkErr(path));
         return sp + 6;
     }
     case 0x9: case 0xB: {                               /* FSpRename(spec, newName) ($B; Excel 5.0 was seen with 9) */
@@ -1693,15 +1780,29 @@ void FileMacPath(ULONG pname, char *out, int outsize, char *leaf)
     MacToAmiga(pname, 0, out, outsize, leaf);
 }
 
+/* the error for a resource fork that could not be opened (path ends in ".rsrc"): the file is there but has
+ * no resource fork - eofErr, as a Mac gives for an empty fork (HyperCard 1.01 opens every stack's fork and
+ * takes fnfErr as "can't open stack") - or there is no such file */
+static WORD NoForkErr(const char *rpath)
+{
+    char p[310];
+    int l = strlen(rpath);
+    BPTR lk;
+    if (l < 6 || l > 300) return fnfErr;
+    memcpy(p, rpath, l - 5); p[l - 5] = 0;
+    if ((lk = Lock((STRPTR)p, ACCESS_READ))) { UnLock(lk); return -39; }
+    return fnfErr;
+}
 static ULONG T_HOpenResFile(Regs *r, ULONG sp)
 {
     char path[300], leaf[64];
     int ref;
-    MacToAmiga(RL(sp + 2), RL(sp + 6), path, sizeof path, leaf);
+    MacToAmiga(RL(sp + 2), DirFor(SW(sp + 10), RL(sp + 6)), path, sizeof path, leaf);
     strcat(path, ".rsrc");
     ref = ResOpenFork(path, leaf);
+    if (!ref) Log("HOpenResFile vRef %d dirID %ld \"%s\" -> %s: not found\n", SW(sp + 10), (long)RL(sp + 6), leaf, path);
     WW(sp + 12, ref ? ref : -1);
-    WW(LM_ResErr, ref ? noErr : fnfErr);
+    WW(LM_ResErr, ref ? noErr : NoForkErr(path));
     return sp + 12;
 }
 
@@ -1711,11 +1812,12 @@ static ULONG T_OpenRFPerm(Regs *r, ULONG sp)
 {
     char path[300], leaf[64];
     int ref;
-    MacToAmiga(RL(sp + 4), 0, path, sizeof path, leaf);
+    /* OpenRFPerm(name, vRefNum, permission): vRefNum may be a folder's working directory (SuperPaint's plug-ins) */
+    MacToAmiga(RL(sp + 4), DirFor(SW(sp + 2), 0), path, sizeof path, leaf);
     strcat(path, ".rsrc");
     ref = ResOpenFork(path, leaf);
     WW(sp + 8, ref ? ref : -1);
-    WW(LM_ResErr, ref ? noErr : fnfErr);
+    WW(LM_ResErr, ref ? noErr : NoForkErr(path));
     return sp + 8;
 }
 

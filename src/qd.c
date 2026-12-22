@@ -13,6 +13,7 @@
 #include <proto/dos.h>
 #include <string.h>
 #include <stdio.h>
+#include <math.h>
 #include "mac.h"
 #include "rgn.h"
 
@@ -1825,6 +1826,64 @@ static ULONG T_FrameRoundRect(Regs *r, ULONG sp) { R4 x; RArg(RL(sp + 4), &x); S
 static ULONG T_InvertRoundRect(Regs *r, ULONG sp) { R4 x; RArg(RL(sp + 4), &x); Shape(x, SW(sp + 2), SW(sp), 2, 0); return sp + 8; }
 static ULONG T_FillRoundRect(Regs *r, ULONG sp) { R4 x; RArg(RL(sp + 8), &x); Shape(x, SW(sp + 6), SW(sp + 4), 3, RL(sp)); return sp + 12; }
 
+/* ---- arcs: a wedge of the oval in r, from startAngle over arcAngle degrees (clockwise from 12 o'clock,
+ * negative = the other way), angles taken against the rectangle as the Mac does (45 is its corner).
+ * Each row of the oval is cut into the runs whose pixels lie inside the angles; FrameArc keeps only
+ * the rim, a pen wide. (MacDraw Pro fills its colour wheel with FillArc) */
+static int InArc(double nx, double ny, int st, int ar)
+{
+    double a = atan2(nx, -ny) * (180.0 / 3.14159265358979);
+    if (a < 0) a += 360;
+    a -= st;
+    while (a < 0) a += 360;
+    while (a >= 360) a -= 360;
+    return a <= ar;
+}
+static void ArcShape(R4 r, int st, int ar, int op, ULONG pat8)
+{
+    ULONG port = ThePort();
+    Pat p;
+    int mode, y, x, ow = r.r - r.l, oh = r.b - r.t, pw = 0, ph = 0;
+    double cx = (r.l + r.r) / 2.0, cy = (r.t + r.b) / 2.0, hw = ow / 2.0, hh = oh / 2.0;
+    static const UBYTE all[8] = { 255, 255, 255, 255, 255, 255, 255, 255 };
+    R4 in;
+    if (!port || REmpty(&r) || PICHIDDEN()) return;
+    if (ar <= -360 || ar >= 360) { Shape(r, ow, oh, op, pat8); return; }
+    if (ar < 0) { st += ar; ar = -ar; }
+    st %= 360; if (st < 0) st += 360;
+    switch (op) {
+    case 1: PortPat(port, BACK, &p); mode = 8; break;
+    case 2: p.bits = all; p.pix = 0; mode = 10; break;
+    case 3: p.bits = (const UBYTE *)pat8; p.pix = 0; mode = 8; break;
+    default: PortPat(port, PEN, &p); mode = SW(port + 56); break;
+    }
+    if (op == 4) {
+        ph = SW(port + 52); pw = SW(port + 54);
+        if (pw <= 0 || ph <= 0 || SW(port + 66) < 0) return;
+    }
+    in = r; in.l += pw; in.r -= pw; in.t += ph; in.b -= ph;
+    for (y = r.t; y < r.b; y++) {
+        int o = ShapeInset(&r, y, ow, oh), i0 = 0, i1 = 0, run = -1;
+        int hasin = op == 4 && y >= in.t && y < in.b && in.r > in.l;
+        if (hasin) { int i = ShapeInset(&in, y, ow - 2 * pw, oh - 2 * ph); i0 = in.l + i; i1 = in.r - i; }
+        for (x = r.l + o; x <= r.r - o; x++) {
+            int on = x < r.r - o && !(hasin && x >= i0 && x < i1) &&
+                     InArc((x + 0.5 - cx) / (hw > 0 ? hw : 1), (y + 0.5 - cy) / (hh > 0 ? hh : 1), st, ar);
+            if (on && run < 0) run = x;
+            else if (!on && run >= 0) {
+                R4 row; row.t = y; row.b = y + 1; row.l = run; row.r = x;
+                FillArea(port, row, &p, mode);
+                run = -1;
+            }
+        }
+    }
+}
+static ULONG T_FrameArc(Regs *r, ULONG sp) { R4 x; RArg(RL(sp + 4), &x); ArcShape(x, SW(sp + 2), SW(sp), 4, 0); return sp + 8; }
+static ULONG T_PaintArc(Regs *r, ULONG sp) { R4 x; RArg(RL(sp + 4), &x); ArcShape(x, SW(sp + 2), SW(sp), 0, 0); return sp + 8; }
+static ULONG T_EraseArc(Regs *r, ULONG sp) { R4 x; RArg(RL(sp + 4), &x); ArcShape(x, SW(sp + 2), SW(sp), 1, 0); return sp + 8; }
+static ULONG T_InvertArc(Regs *r, ULONG sp) { R4 x; RArg(RL(sp + 4), &x); ArcShape(x, SW(sp + 2), SW(sp), 2, 0); return sp + 8; }
+static ULONG T_FillArc(Regs *r, ULONG sp) { R4 x; RArg(RL(sp + 8), &x); ArcShape(x, SW(sp + 6), SW(sp + 4), 3, RL(sp)); return sp + 12; }
+
 /* ---- polygons: polySize, polyBBox, then points (v,h). OpenPoly hides the pen; while it is open
  * every LineTo/Line adds a point (the first one also adds where the pen started). */
 static void PolyAdd(WORD v, WORD h)
@@ -1958,6 +2017,18 @@ static ULONG T_StdBits(Regs *r, ULONG sp)
     ULONG p = ThePort();
     if (p) QDCopyBits(RL(sp + 14), p + 2, RL(sp + 10), RL(sp + 6), SW(sp + 4), RL(sp));
     return sp + 18;
+}
+/* GetIcon(id): Handle, PlotIcon(rect, icon): the 32x32 'ICON' (HyperCard's buttons had none) */
+static ULONG T_GetIcon(Regs *r, ULONG sp) { WL(sp + 2, ResGet(0x49434F4E, SW(sp), 0)); return sp + 2; }
+static ULONG T_PlotIcon(Regs *r, ULONG sp)
+{
+    ULONG p = ThePort(), h = RL(sp), rc = RL(sp + 4);
+    static UWORD bm[7];
+    if (!p || !rc || !h || !RL(h) || MMGetHandleSize(h) < 128) return sp + 8;
+    bm[0] = RL(h) >> 16; bm[1] = RL(h); bm[2] = 4;
+    bm[3] = bm[4] = 0; bm[5] = bm[6] = 32;
+    QDCopyBits((ULONG)bm, p + 2, (ULONG)(bm + 3), rc, 0, 0);
+    return sp + 8;
 }
 static ULONG T_ScrollRect(Regs *r, ULONG sp)
 {
@@ -2235,6 +2306,24 @@ static ULONG T_GetPixel(Regs *r, ULONG sp)
                     b.base[(v - b.top) * b.rb + h - b.left] != 0);
     return sp + 4;
 }
+/* GetCPixel(h, v, VAR rgb): the colour of a pixel of the port's bits (8-bit only; else black) */
+static ULONG T_GetCPixel(Regs *r, ULONG sp)
+{
+    ULONG p = ThePort(), rgb = RL(sp), ct; Bits b; WORD v = SW(sp + 4), h = SW(sp + 6);
+    UWORD c[3] = { 0, 0, 0 };
+    BitsOf(p + 2, &b);
+    ct = b.ct ? b.ct : DevCT();
+    if (b.depth == 8 && ct && v >= b.top && v < b.bottom && h >= b.left && h < b.right) {
+        int idx = b.base[(v - b.top) * b.rb + h - b.left];
+        if (idx <= SW(ct + 6)) { c[0] = RW(ct + 8 + idx * 8 + 2); c[1] = RW(ct + 8 + idx * 8 + 4); c[2] = RW(ct + 8 + idx * 8 + 6); }
+    }
+    WW(rgb, c[0]); WW(rgb + 2, c[1]); WW(rgb + 4, c[2]);
+    return sp + 8;
+}
+/* GetPattern(id): the 'PAT ' resource (SimCity 1.4c) */
+static ULONG T_GetPattern(Regs *r, ULONG sp) { WL(sp + 2, ResGet(0x50415420, SW(sp), 0)); return sp + 2; }
+/* ProtectEntry and ReserveEntry(index, BOOLEAN): Execintosh's colour table has no protected entries */
+static ULONG T_Pop4Quiet(Regs *r, ULONG sp) { return sp + 4; }
 static ULONG T_Random(Regs *r, ULONG sp)
 {
     ULONG s = QDGlobals ? RL(QDGlobals - 126) : 1;
@@ -2370,6 +2459,8 @@ static ULONG T_GetCTable(Regs *r, ULONG sp)
         }
     }
     if (!nh) Log("GetCTable(%d): not available\n", id);
+    else WW(LM_ResErr, noErr);      /* a System table is there on a Mac: The Incredible Machine asks ResError after
+                                     * GetCTable(8) and calls -192 a damaged program */
     WL(sp + 2, nh);
     return sp + 2;
 }
@@ -2445,6 +2536,13 @@ static ULONG T_SaveEntries(Regs *r, ULONG sp)
     ULONG src = sh ? RL(sh) : DevCT(), dst = rh ? RL(rh) : 0;
     WORD n = SW(sel), i;
     DbgLog(r, "SaveEntries", n, 0);
+    if (rh && n >= 0 && MMGetHandleSize(rh) < (ULONG)(8 + (n + 1) * 8)) {
+        /* the result table grows to fit, as on the Mac: The Incredible Machine 3 passes NewHandle(0) for all
+         * 256 entries, and writing past it broke the heap (its next NewPtr never came back) */
+        if (MMSetHandleSize(rh, 8 + (n + 1) * 8)) return sp + 12;
+        dst = RL(rh);
+        if (dst) { WL(dst, 0); WW(dst + 4, 0); }
+    }
     if (!src || !dst) return sp + 12;
     for (i = 0; i <= n; i++) {
         WORD idx = SW(sel + 2 + i * 2);
@@ -2720,6 +2818,30 @@ static ULONG T_NewPixPat(Regs *r, ULONG sp)
     }
     WL(sp, h);
     return sp;
+}
+/* MakeRGBPat(ppat, rgb): on the Mac a pattern that dithers to the colour; here a full 8x8 pattern of the
+ * nearest screen colour, and black or white in the 1-bit pattern (SimAnt fills its soil with them; the
+ * empty pattern drew noise) */
+static ULONG T_MakeRGBPat(Regs *r, ULONG sp)
+{
+    ULONG h = RL(sp + 4), rgb = RL(sp), pp, pm, dh;
+    UWORD cr = RW(rgb), cg = RW(rgb + 2), cb = RW(rgb + 4);
+    int i;
+    if (!h || !(pp = RL(h))) return sp + 8;
+    if (!RL(pp + 2)) { ULONG nm = NewPixMapOwnCT(); pp = RL(h); WL(pp + 2, nm); }
+    if (!RL(pp + 6)) { ULONG nd = MMNewHandle(64, 0); pp = RL(h); WL(pp + 6, nd); }
+    else MMSetHandleSize(RL(pp + 6), 64);
+    pp = RL(h);
+    pm = RL(pp + 2) ? RL(RL(pp + 2)) : 0;
+    dh = RL(pp + 6);
+    if (!pm || !dh || !RL(dh)) return sp + 8;
+    WW(pm + 4, 0x8008); WW(pm + 6, 0); WW(pm + 8, 0); WW(pm + 10, 8); WW(pm + 12, 8);
+    WW(pm + 32, 8);
+    memset((void *)RL(dh), Color2Idx(cr, cg, cb), 64);
+    WW(pp, 1);
+    WW(pp + 14, -1);
+    for (i = 0; i < 8; i++) WB(pp + 20 + i, (ULONG)cr + cg + cb < 3 * 0x8000UL ? 0xFF : 0x00);
+    return sp + 8;
 }
 static ULONG T_DisposePixPat(Regs *r, ULONG sp) { return sp + 4; }
 static ULONG T_GetPixPat(Regs *r, ULONG sp)
@@ -3251,6 +3373,11 @@ void QDInstallTraps(void)
     SetTB(0xA8B9, T_EraseOval);
     SetTB(0xA8BA, T_InvertOval);
     SetTB(0xA8BB, T_FillOval);
+    SetTB(0xA8BE, T_FrameArc);
+    SetTB(0xA8BF, T_PaintArc);
+    SetTB(0xA8C0, T_EraseArc);
+    SetTB(0xA8C1, T_InvertArc);
+    SetTB(0xA8C2, T_FillArc);
     SetTB(0xA8B0, T_FrameRoundRect);
     SetTB(0xA8B1, T_PaintRoundRect);
     SetTB(0xA8B2, T_EraseRoundRect);
@@ -3297,6 +3424,10 @@ void QDInstallTraps(void)
     SetTB(0xA870, T_LocalToGlobal);
     SetTB(0xA871, T_GlobalToLocal);
     SetTB(0xA865, T_GetPixel);
+    SetTB(0xAA17, T_GetCPixel);
+    SetTB(0xA9B8, T_GetPattern);
+    SetTB(0xAA3D, T_Pop4Quiet);
+    SetTB(0xAA3E, T_Pop4Quiet);
     SetTB(0xA861, T_Random);
     SetTB(0xAA14, T_RGBForeColor);
     SetTB(0xAA15, T_RGBBackColor);
@@ -3326,6 +3457,7 @@ void QDInstallTraps(void)
     SetTB(0xAA2F, T_NewGDevice);
     SetTB(0xAA30, T_DisposeGDevice);
     SetTB(0xAA07, T_NewPixPat);
+    SetTB(0xAA0D, T_MakeRGBPat);
     SetTB(0xAA08, T_DisposePixPat);
     SetTB(0xAA0C, T_GetPixPat);
     SetTB(0xAA0A, T_PenPixPat);
@@ -3336,6 +3468,8 @@ void QDInstallTraps(void)
     SetTB(0xAA04, T_DisposePixMap);
     SetTB(0xAA05, T_CopyPixMap);
     SetTB(0xA9BC, T_GetPicture);
+    SetTB(0xA9BB, T_GetIcon);
+    SetTB(0xA94B, T_PlotIcon);
     SetTB(0xA8F6, T_DrawPicture);
     SetTB(0xA8F5, T_KillPicture);
     SetTB(0xA8F3, T_OpenPicture);
