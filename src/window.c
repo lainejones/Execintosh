@@ -5956,3 +5956,18 @@ void NoteGone(ULONG d)
     if (save != d) QDSetPort(save);
     DisplayRefresh(1);
 }
+
+/* at exit, before QDCleanup frees Screen: the frame buffer (300 KB stayed allocated after every run), and
+ * what lay under the dialogs and menus still open, and the texts of lists not disposed */
+void WindowCleanup(void)
+{
+    int i, k;
+    for (i = 0; i < MAXLISTS; i++) if (Lists[i].h)
+        for (k = 0; k < Lists[i].rows && k < MAXROWS; k++) if (Lists[i].text[k]) { FreeVec(Lists[i].text[k]); Lists[i].text[k] = 0; }
+    for (i = 0; i < MAXDLG; i++) if (DS[i].save) { FreeVec(DS[i].save); DS[i].save = 0; }
+    for (i = 0; i < (int)(sizeof PDs / sizeof PDs[0]); i++) if (PDs[i].save) { FreeVec(PDs[i].save); PDs[i].save = 0; }
+    if (!FrameBuf) return;
+    if (Screen == FrameBuf) Screen = RealScreen;        /* (ended in the middle of drawing a frame) */
+    FreeVec(FrameBuf);
+    FrameBuf = 0;
+}

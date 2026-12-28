@@ -31,7 +31,7 @@
 #include "mac.h"
 
 extern struct ExecBase *SysBase;
-static const char Version[] __attribute__((used)) = "$VER: Execintosh 0.11.9 (21.12.2026)";
+static const char Version[] __attribute__((used)) = "$VER: Execintosh 0.11.10 (27.12.2026)";
 
 ULONG MacA5, MacStackLo, MacStackHi;
 ULONG PollLo, PollHi;           /* the running stack, for the VBlank poll (entry.s, thread.c) */
@@ -917,6 +917,7 @@ out_heap:
     DisplayClose();
     if (QuitNote[0]) Say(QuitNote);
     FileCleanup();
+    { extern void WindowCleanup(void); WindowCleanup(); }
     QDCleanup();
     ResCleanup();
     { extern void WatchdogStop(void); WatchdogStop(); }

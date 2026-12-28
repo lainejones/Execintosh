@@ -16,6 +16,10 @@
 #include <string.h>
 #include "mac.h"
 
+/* work buffers of the text drawing, kept between calls; TextCleanup frees them */
+static UBYTE *SP, *MP, *RB0;
+static ULONG SPSize, MPSize, RBSize;
+
 struct Library *DiskfontBase;
 ULONG QDThePort(void);
 void QDTextPlot(ULONG port, WORD v, WORD h, const UBYTE *mask, int w, int hgt, int rowbytes);
@@ -521,8 +525,6 @@ void TextFontInfo(ULONG fi)
 int TextScaleNum, TextScaleDen;
 static void TPlot(ULONG port, int v, int h, const UBYTE *plane, int w, int hh, int rb)
 {
-    static UBYTE *SP;
-    static ULONG SPSize;
     int num = TextScaleNum, den = TextScaleDen, dw, dh, drb, x, y, pv, ph;
     if (num <= 0 || den <= 0 || num >= den) { QDTextPlot(port, v, h, plane, w, hh, rb); return; }
     dw = (w * num + den - 1) / den; dh = (hh * num + den - 1) / den;
@@ -563,8 +565,6 @@ static int TextDraw1(const UBYTE *s0, int n0)
     if (mf && n0 > 0 && port) {
         /* rendered by the CPU into a buffer of its own: the shared BitMap is cleared and drawn by the
          * blitter, which runs on behind the CPU (half-erased glyphs, a previous button label left in) */
-        static UBYTE *MP;
-        static ULONG MPSize;
         int adv = MWidth(mf, s0, n0, face), fh = FW(mf, 7), asc = FW(mf, 9), rb;
         w = adv + 32 + FW(mf, 3);                       /* 16 pixels of room on the left for negative kerning */
         h = fh + 2;
@@ -702,8 +702,6 @@ int TextRaw(const UBYTE *s0, int n0, int x, int y, int col, int size, int face)
     const UWORD *mf = RawMac(size);
     if (n0 <= 0 || !Screen) return 0;
     if (mf) {
-        static UBYTE *RB0;
-        static ULONG RBSize;
         int adv = MWidth(mf, s0, n0, 0), rb;
         w = adv + 32 + FW(mf, 3); h = FW(mf, 7);
         rb = ((w + 15) >> 4) << 1;
@@ -747,6 +745,12 @@ void TextCleanup(void)
     NF = 0;
     for (i = 0; i < NMF; i++) if (MF[i].f) FreeVec(MF[i].f);
     NMF = 0;
+    for (i = 0; i < NTW; i++) if (TW[i].w) FreeVec(TW[i].w);
+    NTW = 0;
+    if (SP) FreeVec(SP);
+    if (MP) FreeVec(MP);
+    if (RB0) FreeVec(RB0);
+    SP = MP = RB0 = 0; SPSize = MPSize = RBSize = 0;
     for (i = 0; i < NXR; i++) FreeVec(XR[i].d);
     NXR = 0; XLoaded = 0;
     if (BM) FreeBitMap(BM);
