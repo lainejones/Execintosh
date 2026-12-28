@@ -5,11 +5,13 @@ emulation and no Mac ROM: the program's own 68k code runs on the Amiga's CPU, an
 supplies the Mac Toolbox it calls (QuickDraw, windows, menus, dialogs, sound, files and more) on
 top of AmigaOS.
 
-It is made for particular programs and grows program by program: more than thirty games (Warcraft,
-SimCity 2000, Marathon, Lemmings, Dark Forces and others) and applications such as Word, Excel,
-ClarisWorks and Photoshop.
+It is made for particular programs and grows program by program: more than forty games (Warcraft,
+The Settlers II, SimCity 2000, Marathon, Lemmings, Dark Forces and others) and applications such as
+Word, Excel, ClarisWorks, Photoshop and HyperCard.
 
 The full list, and how far each one gets, is [at the end of this page](#programs).
+
+**Download:** [the newest version](https://github.com/lainejones/Execintosh/releases/latest) (an `.lha` archive).
 
 ## What you need
 
@@ -24,7 +26,7 @@ The full list, and how far each one gets, is [at the end of this page](#programs
   chunky-to-planar conversion. Or, with `WINDOW`, a window on the Workbench screen (see [Start options](docs/options.md)).
 * About 20 MB of Fast RAM free: 16 MB for the Mac heap (`HEAP=16384`), the rest for
   Execintosh and the game's program and resources (Warcraft uses about 20 MB in all).
-* AHI for sound (optional).
+* AHI for sound (optional; without it programs run silently).
 * The fonts `helvetica.font`, `times.font` and `courier.font` in `FONTS:` (they come with
   AmigaOS).
 * Optional: your own Mac's System file in `FONTS:Mac`, for the Mac's Chicago, Geneva and Monaco
@@ -34,9 +36,12 @@ The full list, and how far each one gets, is [at the end of this page](#programs
   should work as well.
 * The game itself, from its Mac CD or disk, as a disk image or as files.
 
+Tested on real Amigas: an A4000 (68060, ZZ9000), an A2000 (68030, Picasso II) and an A1200 (AGA).
+Most programs are tried in emulation first, and not every one of them on every machine.
+
 ## Quick start
 
-1. Unpack the archive where you want it, for example to `Work:`. This gives a drawer
+1. Unpack [the archive](https://github.com/lainejones/Execintosh/releases/latest) where you want it, for example to `Work:`. This gives a drawer
    `Work:Execintosh`.
 2. Open that drawer on Workbench and double-click **Execintosh**: the game list.
 3. Click **Add from CD...** (the game's Mac CD in the Amiga's CD drive), **Add from image...** (an
@@ -89,7 +94,7 @@ Other 68k Mac programs may run, but expect missing pieces.
 |---|---|
 | Warcraft: Orcs & Humans | plays, including two players over TCP/IP |
 | Warcraft II: Tides of Darkness (1.22, 1.23) | plays, two players over TCP/IP |
-| The Settlers II (1.1) | plays to its map and further |
+| The Settlers II (1.1) | plays; hold the right mouse button to scroll the map |
 | SimCity 2000 Special Edition | plays: building, scrolling, windows, graphs, with music |
 | Sid Meier's Colonization | runs to the game map, with music and sound |
 | Sid Meier's Civilization (1.1) | runs to the map and the city screen |
@@ -152,7 +157,7 @@ Saving and loading, game by game: [docs/save-load.md](docs/save-load.md).
 | Painter 1.2 and 2.0 | start with their palettes |
 | MacDraw Pro 1.5 | opens a new drawing with its tools, pen and fill bars |
 | HyperCard 1.01 and 1.2.1 | the Home card and its stacks |
-| ResEdit 2.1.3 | starts (its own code is stored compressed, the System 7 way) |
+| ResEdit 2.1.3 | starts, to its box for opening a file |
 
 ### Printing
 

@@ -12,7 +12,8 @@ Programs:
   Warcraft: Orcs & Humans                   plays, including two players over TCP/IP
   Warcraft II: Tides of Darkness (1.22, 1.23)
                                             plays, two players over TCP/IP
-  The Settlers II (1.1)                     plays to its map and further
+  The Settlers II (1.1)                     plays; hold the right mouse button to scroll the
+                                            map
   SimCity 2000 Special Edition              plays: building, scrolling, windows, graphs, with
                                             music
   Sid Meier's Colonization                  runs to the game map, with music and sound
@@ -98,8 +99,7 @@ Programs:
   MacDraw Pro 1.5                           opens a new drawing with its tools, pen and fill
                                             bars
   HyperCard 1.01 and 1.2.1                  the Home card and its stacks
-  ResEdit 2.1.3                             starts (its own code is stored compressed, the
-                                            System 7 way)
+  ResEdit 2.1.3                             starts, to its box for opening a file
 
 Saving and loading, game by game: docs/save-load.md.
 
@@ -129,7 +129,7 @@ What you need
   Execintosh).
 * About 20 MB of Fast RAM free: 16 MB for the Mac heap (HEAP=16384), the rest for
   Execintosh and the game's program and resources (Warcraft uses about 20 MB in all).
-* AHI for sound (optional).
+* AHI for sound (optional; without it programs run silently).
 * The fonts helvetica.font, times.font and courier.font in FONTS: (they come with
   AmigaOS).
 * Optional: your own Mac's System file in FONTS:Mac, for the Mac's Chicago, Geneva and Monaco
@@ -138,6 +138,9 @@ What you need
   two-player Warcraft was tested with on real Amigas; other stacks with a bsdsocket.library
   should work as well.
 * The game itself, from its Mac CD or disk, as a disk image or as files.
+
+Tested on real Amigas: an A4000 (68060, ZZ9000), an A2000 (68030, Picasso II) and an A1200 (AGA).
+Most programs are tried in emulation first, and not every one of them on every machine.
 
 Installing Execintosh
 
