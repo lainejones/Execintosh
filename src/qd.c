@@ -939,6 +939,15 @@ static void QDCopyBits2(ULONG srcbm, ULONG dstbm, ULONG srcr, ULONG dstr, int mo
          * SimCity 2000 scrolling its map) rows go bottom-up when the copy moves down and spans use
          * memmove, or the copy reads rows it has already overwritten (smeared map) */
         int up = s.base == d.base && dr.t > sr.t;
+        if (!cl.complex && G4There()) {                 /* one rectangle: a G4 copies it at once */
+            LONG x0 = k.l, x1 = k.r, y0 = k.t, y1 = k.b, sx0 = sr.l + (x0 - dr.l);
+            if (sx0 < s.left) { x0 += s.left - sx0; sx0 = s.left; }
+            if (sx0 + (x1 - x0) > s.right) x1 = x0 + (s.right - sx0);
+            if (sr.t + (y0 - dr.t) < s.top) y0 = s.top - sr.t + dr.t;
+            if (sr.t + (y1 - dr.t) > s.bottom) y1 = s.bottom - sr.t + dr.t;
+            if (G4Copy(d.base + (y0 - d.top) * d.rb + (x0 - d.left), d.rb, s.base + (sr.t + (y0 - dr.t) - s.top) * s.rb + (sx0 - s.left), s.rb,
+                       x1 - x0, y1 - y0, cm, transp, bk, up)) { ClipFree(&cl); return; }
+        }
         for (y = up ? k.b - 1 : k.t; up ? y >= k.t : y < k.b; y += up ? -1 : 1) {
             LONG syy = sr.t + (y - dr.t);
             const UBYTE *srow;
@@ -2600,6 +2609,10 @@ static void ITabBuild(ULONG ith, ULONG ct)
     }
     n = RW(ct + 6) + 1;
     if (n > 256) n = 256;
+    if (G4InvTable((UBYTE *)t + 6, ct, n, ClutAnimated)) {      /* a G4 made it; CtIdx's black and white rules */
+        WB(t + 6, CtIdx(ct, 0, 0, 0)); WB(t + 6 + 4095, CtIdx(ct, 0xFFFF, 0xFFFF, 0xFFFF));
+        return;
+    }
     for (e = 0; e < n; e++) {
         ULONG p = ct + 8 + e * 8;
         LONG r = RW(p + 2) >> 8, g = RW(p + 4) >> 8, b = RW(p + 6) >> 8;
@@ -2688,7 +2701,8 @@ static void ITabCheck(void)
     static ULONG lastfull, nfull;
     if (!ITabDirty || !MainGD || !(gd = RL(MainGD))) return;
     ith = RL(gd + 6);
-    if (!ITFull && ITHi >= ITLo && ITHi - ITLo < 16 && ITLo > 0 && ITHi < 255 && ith && (t = RL(ith))
+    if (G4There()) ITabBuild(ith, DevCT());                     /* a few ms: always all of it, and at once */
+    else if (!ITFull && ITHi >= ITLo && ITHi - ITLo < 16 && ITLo > 0 && ITHi < 255 && ith && (t = RL(ith))
         && MMGetHandleSize(ith) >= 6 + 4096)
         ITabUpdate(t, DevCT(), ITLo, ITHi);
     else {
@@ -3288,6 +3302,7 @@ void QDCleanup(void)
     { extern UBYTE *DisplayVram(void); if (Screen && Screen != DisplayVram()) FreeMem(Screen, SCRW * SCRH); }
     Screen = 0;
     DepthFree();
+    G4Cleanup();
 }
 
 ULONG QDThePort(void) { return ThePort(); }

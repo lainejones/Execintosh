@@ -352,6 +352,28 @@ static int Convert(int l, int t, int r, int b)
     w = r - l;
     {
     unsigned long long c0 = ProfOn ? ProfNow() : 0, cout = 0;
+    if (G4There()) {                    /* a G4 finds the runs of changed rows, and makes the shadow the same */
+        UWORD run[2 + 4 * 32];
+        for (y = t; y < b; ) {
+            int k, nr = G4Runs(Screen + y * SCRW + l, Shadow + y * SCRW + l, SCRW, w, b - y, run, 32);
+            if (!nr) break;             /* it does not see this memory */
+            for (k = 0; k < nr - 1; k++) {
+                UWORD *q = run + 2 + 4 * k;
+                unsigned long long m0 = ProfOn ? ProfNow() : 0;
+                Out(l + q[2] * 32, y + q[0], (q[3] - q[2]) * 32, y + q[1]);
+                if (ProfOn) {
+                    StWcpT += ProfNow() - m0; StWcp++; StBytes += (ULONG)(q[3] - q[2]) * 32 * (q[1] - q[0]);
+                    cout += ProfNow() - m0;
+                    while (StBytes >= 1024) { StBytes -= 1024; StWcpKB++; }
+                }
+                n += q[1] - q[0];
+            }
+            y += run[1];
+        }
+        if (ProfOn) Prof[PR_ROWDIFF] += ProfNow() - c0 - cout;
+        if (y >= b) return n;
+        t = y; c0 = ProfOn ? ProfNow() : 0; cout = 0;
+    }
     for (y = t; y <= b; y++) {
         int diff = y < b && RowDiff(Screen + y * SCRW + l, Shadow + y * SCRW + l, w, &lo, &hi);
         if (diff && y0 < 0) y0 = y;
@@ -409,11 +431,15 @@ static int Changed(int l, int t, int r, int b, int *nb)
 }
 static int SweepBand(int t, int b)
 {
+    UBYTE tile[128];
+    unsigned long long s0 = ProfOn ? ProfNow() : 0;
+    int g4 = b - t <= 1024 && G4There() && G4Sample(Screen + t * SCRW, Shadow + t * SCRW, SCRW, SCRW & ~31, (b - t + 7) >> 3, tile);
     int y, n = 0, y0 = -1;      /* neighbouring changed tiles go up together: one call to the card, not one per tile */
+    if (ProfOn && g4) Prof[PR_CMP] += ProfNow() - s0;
     for (y = t; y <= b; y += 8) {
         int diff;
         unsigned long long q0 = ProfOn ? ProfNow() : 0;
-        diff = y < b && (RowAny(y + 1) || RowAny(y + 5));
+        diff = y < b && (g4 ? tile[(y - t) >> 3] : RowAny(y + 1) || RowAny(y + 5));
         if (ProfOn) Prof[PR_CMP] += ProfNow() - q0;
         if (diff && y0 < 0) y0 = y;
         if (!diff && y0 >= 0) { n += Convert(0, y0, SCRW, y > b ? b : y); y0 = -1; }

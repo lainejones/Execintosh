@@ -50,8 +50,9 @@ names and paths.
   Macs, from their folders with **Add from folder...**. Defender of the Crown and The King of
   Chicago use the screen of those Macs, 512x342, shown in the middle of the Amiga's; Execintosh
   sets that by itself. Gauntlet starts a game with a held click on its title, then New Game from its
-  menus (Command-N). In Defender of the Crown click a lord's name, not his picture. The King of Chicago
-  starts from its Projector menu, Start the Show (or by itself after a minute); click a thought
+  menus (Command-N). In Defender of the Crown click again if
+  the title does not go on (the game misses some clicks there), and click a lord's name, not his
+  picture. The King of Chicago starts from its Projector menu, Start the Show (or by itself after a minute); click a thought
   balloon to choose.
 
 * **Goblins 3**: from its folder, with **Add from folder...** (the program is `Gob3`). After the title
