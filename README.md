@@ -66,7 +66,8 @@ Most programs are tried in emulation first, and not every one of them on every m
 * Printing is in black and white at 72 dots per inch, as sharp as the screen (see [Printing](#printing)).
 * Without `WINDOW`, the Mac screen is 640x480 or smaller (`SIZE`), in 2, 16 or 256 colours (`DEPTH`).
 * `.dmg` (UDIF) images cannot be read on the Amiga (copy the files over instead, see [Adding a game](docs/adding-games.md)).
-* PowerPC-only programs cannot run; only 68K code.
+* PowerPC programs run only on a G4 Mac mini with MiniKick, or in WinUAE with its CyberStorm PPC (see
+  [PowerPC programs](docs/powerpc.md)). Everywhere else only 68K code runs.
 * Text uses a Mac bitmap font when there is one at the asked size (the game's own, then
   `FONTS:Mac`); otherwise, and for TrueType-only fonts such as Charcoal, an Amiga font of a similar
   size. Italic, outline and shadow are not drawn in Mac fonts.
@@ -107,6 +108,8 @@ Other 68k Mac programs may run, but expect missing pieces.
 | Lode Runner: The Legend Returns (1.0, 1.1.4) | the first level plays; 1.1.4 from its own Mac installer, run in Execintosh |
 | Lode Runner (the 1984 original) | plays |
 | Oids (1.3) | plays, in 16 colours |
+| Time Pilot (2024) | plays, with sound |
+| MacSkate | plays, with sound |
 | Beyond Dark Castle | the Ante Room and the Computer Room play |
 | Pirates! (1988) | a new career through the story and the opening duel |
 | The Secret of Monkey Island | intro, and walking about Mêlée Island's harbour |
@@ -157,6 +160,7 @@ Saving and loading, game by game: [docs/save-load.md](docs/save-load.md).
 | Painter 1.2 and 2.0 | start with their palettes |
 | MacDraw Pro 1.5 | opens a new drawing with its tools, pen and fill bars |
 | HyperCard 1.01 and 1.2.1 | the Home card and its stacks |
+| Mac Ghost (2020) | a HyperCard stack made into a program; it speaks with MacinTalk |
 | ResEdit 2.1.3 | starts, to its box for opening a file |
 
 ### Printing

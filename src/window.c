@@ -2192,7 +2192,7 @@ static ULONG T_MenuKey(Regs *r, ULONG sp)
 static void SetEnable(ULONG mh, int item, int on)
 {
     ULONG m;
-    if (!mh || !(m = RL(mh)) || item > 31) return;
+    if (!mh || !(m = RL(mh)) || item < 0 || item > 31) return;
     if (on) WL(m + 10, RL(m + 10) | (1UL << item)); else WL(m + 10, RL(m + 10) & ~(1UL << item));
 }
 static ULONG T_EnableItem(Regs *r, ULONG sp) { SetEnable(RL(sp + 2), SW(sp), 1); return sp + 6; }
@@ -3640,6 +3640,23 @@ static int DlgKey(ULONG d, UBYTE ch, UWORD mods)
     }
     DlgDrawItem(d, e + 1);
     return e + 1;
+}
+/* DialogCut, Copy, Paste, Delete (what = 1 to 4) on the field typed into, with TextEdit's clipboard (length $AB0, handle $AB4) */
+void DlgEdit(ULONG d, int what)
+{
+    int e = SW(d + D_EDIT), s0, e0, i, n;
+    ULONG p, th, h = RL(0xAB4);
+    if (e < 0 || !(p = DItem(d, e + 1, 0, 0)) || !(th = RL(p)) || !RL(th)) return;
+    SelGet(d, &s0, &e0);
+    if (what <= 2) {
+        if (e0 <= s0 || !h || MMSetHandleSize(h, e0 - s0)) return;
+        memcpy((void *)RL(h), (void *)(RL(th) + s0), e0 - s0);
+        WW(0xAB0, e0 - s0);
+    }
+    if (what == 3) {
+        n = h && RL(h) ? RW(0xAB0) : 0;
+        if (n) for (i = 0; i < n; i++) DlgKey(d, RB(RL(h) + i), 0);
+    } else if (what != 2 && e0 > s0) DlgKey(d, 8, 0);
 }
 /* the place in the field typed into nearest to local x: between two characters, where the click falls */
 static int FieldPos(ULONG d, ULONG rc, int x)

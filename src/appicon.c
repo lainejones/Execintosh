@@ -25,7 +25,6 @@ static int LoadFork(const char *dir, const char *name)
     char p[300];
     BPTR fh;
     LONG n, off = 0;
-    int ad = 0;
     strncpy(p, dir, sizeof p - 1); p[sizeof p - 1] = 0;
     AddPart((STRPTR)p, (STRPTR)name, sizeof p - 8);
     strcat(p, ".rsrc");
@@ -34,19 +33,17 @@ static int LoadFork(const char *dir, const char *name)
         AddPart((STRPTR)p, (STRPTR)"._", sizeof p - 64);
         strncat(p, name, sizeof p - strlen(p) - 1);
         if (!(fh = Open((STRPTR)p, MODE_OLDFILE))) return 0;
-        ad = 1;
     }
     Seek(fh, 0, OFFSET_END);
     n = Seek(fh, 0, OFFSET_BEGINNING);
-    if (ad) {                                   /* AppleDouble: find the resource fork entry */
+    {                                           /* AppleDouble, under either name (Command & Conquer's .rsrc): find the resource fork entry */
         UBYTE hd[26 + 12 * 16];
         LONG got = Read(fh, hd, sizeof hd), k;
         if (got >= 26 && GL(hd) == 0x00051607) {
             n = 0;
             for (k = 0; k < GW(hd + 24) && 26 + k * 12 + 12 <= got; k++)
                 if (GL(hd + 26 + k * 12) == 2) { off = GL(hd + 30 + k * 12); n = GL(hd + 34 + k * 12); }
-        } else
-            off = 0;                            /* a bare fork under the ._ name */
+        }                                       /* else a bare fork */
     }
     if (n > 16 && n < 0x1000000 && Seek(fh, off, OFFSET_BEGINNING) >= 0 && (Fork = AllocVec(n, MEMF_ANY))) {
         if (Read(fh, Fork, n) == n) ForkLen = n;

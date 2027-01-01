@@ -669,6 +669,7 @@ static ULONG T_Get1Resource(Regs *r, ULONG sp)
     WL(sp + 6, h);
     return sp + 6;
 }
+MacHandle ResGetNamed(ResType type, UBYTE *name) { return Get(type, 0, name, 0); }
 static ULONG T_GetNamedResource(Regs *r, ULONG sp)
 {
     MacHandle h = Get(RL(sp + 4), 0, (UBYTE *)RL(sp), 0);

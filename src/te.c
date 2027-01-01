@@ -567,6 +567,12 @@ static ULONG T_TEDispatch(Regs *r, ULONG sp)
         WL(a + 6, ((ULONG)(UWORD)v << 16) | (UWORD)h);
         break;
     }
+    case 7: {                                           /* TEStyleInsert(text, length, hST, hTE): the text, without its styles (StarCraft's installer) */
+        ULONG b[3];
+        b[0] = RL(a); b[1] = RL(a + 8); b[2] = RL(a + 12);
+        T_TEInsert(r, (ULONG)b);
+        break;
+    }
     case 13: WL(a + 12, 1); break;                      /* TENumStyles: one */
     case 3:                                             /* TEGetStyle(offset, VAR style, VAR lineHeight, VAR fontAscent, hTE) */
         if ((te = Rec(RL(a)))) {

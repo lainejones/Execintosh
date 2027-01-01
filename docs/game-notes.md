@@ -99,6 +99,16 @@ names and paths.
 
 * HyperCard looks for the Home stack next to the program: copy Home there from the HyperCard Stacks
   folder.
+* Stacks that were made into programs of their own (Mac Ghost) run too. Keep their files together.
+
+## Speech: MacinTalk
+
+Programs that speak with the first MacinTalk bring it as a file named `MacinTalk` in their drawer, with its `._` file.
+Keep both next to the program. A phrase is computed first and then played in one piece.
+
+## MacSkate
+
+Push with the right arrow first; a trick (space: ollie) has to follow within a quarter of a second, or it is a wipeout.
 
 ## ClarisWorks 2.1
 

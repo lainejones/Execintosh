@@ -13,7 +13,7 @@ The scan found 1217 68k applications, 91 fat ones and 73 PowerPC-only ones. The 
 `ref/mac-collection-cpu.tsv`, with one line per application: folder, file, application, class
 and the number of CODE resources.
 
-## Status in 0.11.11 (2026-12-30)
+## Status in 0.11.12 (2027-01-01)
 
 Run with Execintosh by now, from this collection or its sources:
 
@@ -46,6 +46,8 @@ Run with Execintosh by now, from this collection or its sources:
 | The (Even More) Incredible Machine, TIM 3 (68k part of the fat program) | title and demo; TIM 3 to its player sign-in |
 | Monkey Island 2 (from its disk image) | to the Mix'n'Mojo copy protection |
 | Warlords | a new game to its first turn (its dice are seeded from the Mac clock) |
+
+Since 2027-01-01 also Time Pilot, MacSkate (games) and Mac Ghost (HyperCard with MacinTalk speech).
 
 Since 2026-12-21 also HyperCard 1.01 and 1.2.1 (Home card), ResEdit
 2.1.3, MacDraw Pro 1.5, ClarisDraw 1.0 (an AutoDoubler-compressed copy; opens its untitled drawing).

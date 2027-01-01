@@ -92,7 +92,8 @@ void SegRegister(int id, ULONG base, ULONG size)
     int i;
     for (i = 0; i < NumSegs; i++)
         if (Segs[i].id == id) break;
-    if (i == NumSegs && NumSegs < 64) NumSegs++;
+    if (i == 64) return;
+    if (i == NumSegs) NumSegs++;
     Segs[i].id = id; Segs[i].base = base; Segs[i].size = size;
 }
 

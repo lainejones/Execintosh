@@ -440,6 +440,33 @@ static void PortPat(ULONG port, int which, Pat *p)
 }
 
 /* fill local rect (t,l,b,r) of port with a pattern in a pattern mode (8..15) */
+/* n pixels of one colour, in long words: the library's memset writes bytes, and a full screen took 65 ms on a G4 Mac mini's 68k */
+static void Row8(UBYTE *d, int c, int n)
+{
+    ULONG v = (UBYTE)c * 0x01010101UL, *p;
+    while (n > 0 && ((ULONG)d & 3)) { *d++ = c; n--; }
+    for (p = (ULONG *)d; n >= 32; n -= 32, p += 8) { p[0] = v; p[1] = v; p[2] = v; p[3] = v; p[4] = v; p[5] = v; p[6] = v; p[7] = v; }
+    for (; n >= 4; n -= 4) *p++ = v;
+    for (d = (UBYTE *)p; n > 0; n--) *d++ = c;
+}
+/* pixels x0 up to x1 of a 1-bit row with one row of a pattern (pb: its set bits), whole bytes at a time; fgb, bkb: the colours. An
+ * erased 640 x 50 mask took 65 ms one by one (Command & Conquer draws its captions through one) */
+static void Row1(UBYTE *row, int x0, int x1, int pb, int mode, int fgb, int bkb)
+{
+    UBYTE v = (fgb ? pb : 0) | (bkb ? ~pb : 0), *d = row + (x0 >> 3), *e = row + ((x1 - 1) >> 3), m = 0xFF >> (x0 & 7), last = 0xFF << (7 - ((x1 - 1) & 7));
+    if (x1 <= x0) return;
+    for (;; d++, m = 0xFF) {
+        UBYTE on;
+        if (d == e) m &= last;
+        else if (m == 0xFF && mode == 8) { int n = e - d; memset(d, v, n); d = e; m = last; }
+        on = pb & m;
+        if (mode == 8) *d = (*d & ~m) | (v & m);
+        else if (mode == 10) *d ^= on;
+        else if (mode == 9 ? fgb : bkb) *d |= on;
+        else *d &= ~on;
+        if (d == e) return;
+    }
+}
 static void FillAreaMask2(ULONG port, R4 rc, const Pat *pat, int mode, ULONG mask);
 static void FillAreaMask(ULONG port, R4 rc, const Pat *pat, int mode, ULONG mask)
 {
@@ -465,11 +492,11 @@ static void FillAreaMask2(ULONG port, R4 rc, const Pat *pat, int mode, ULONG mas
         mode = 8 + (mode & 3);
         for (y = rc.t; y < rc.b; y++)
         for (ns = ClipSpans(&cl, y, rc.l, rc.r, sp), si = 0; si < ns; si += 2)
-            for (x = sp[si]; x < sp[si + 1]; x++) {
+            if (!pat->pix) Row1(b.base + (LONG)(y - b.top) * b.rb, sp[si] - b.left, sp[si + 1] - b.left, (notp ? ~pat->bits[(y - b.top) & 7] : pat->bits[(y - b.top) & 7]) & 255, mode, fgb, bkb);
+            else for (x = sp[si]; x < sp[si + 1]; x++) {
                 int px = x - b.left, on;
                 UBYTE *d = b.base + (LONG)(y - b.top) * b.rb + (px >> 3), bit = 0x80 >> (px & 7);
-                if (pat->pix) on = pat->pix[((y - b.top) % pat->h) * pat->prb + (px % pat->w)] != 0;
-                else on = (pat->bits[(y - b.top) & 7] >> (7 - (px & 7))) & 1;
+                on = pat->pix[((y - b.top) % pat->h) * pat->prb + (px % pat->w)] != 0;
                 on ^= notp;
                 switch (mode) {
                 case 8: if (on ? fgb : bkb) *d |= bit; else *d &= ~bit; break;
@@ -505,9 +532,9 @@ static void FillAreaMask2(ULONG port, R4 rc, const Pat *pat, int mode, ULONG mas
             UBYTE pb = notp ? ~pat->bits[py] : pat->bits[py];
             int len = sp[si + 1] - sp[si], k;
             if (pb == 0xFF || pb == 0) {
-                if (mode == 8) { memset(d, pb ? fg : bk, len); continue; }
-                if (mode == 9) { if (pb) memset(d, fg, len); continue; }
-                if (mode == 11) { if (pb) memset(d, bk, len); continue; }
+                if (mode == 8) { Row8(d, pb ? fg : bk, len); continue; }
+                if (mode == 9) { if (pb) Row8(d, fg, len); continue; }
+                if (mode == 11) { if (pb) Row8(d, bk, len); continue; }
                 if (!pb) continue;                          /* patXor with nothing set */
             } else if (mode == 8) {
                 UBYTE tile[8];
@@ -516,6 +543,14 @@ static void FillAreaMask2(ULONG port, R4 rc, const Pat *pat, int mode, ULONG mas
                 for (k = 0; k < len; k++) d[k] = tile[(px0 + k) & 7];
                 continue;
             }
+        } else if (mode == 8 && pat->w > 0 && pat->h > 0) {
+            /* a row of a colour pattern: one colour, or its pixels in turn (px and y - b.top are not negative: inside the pixels) */
+            const UBYTE *q = pat->pix + ((y - b.top) % pat->h) * pat->prb;
+            int len = sp[si + 1] - sp[si], k, at = (sp[si] - b.left) % pat->w;
+            for (k = 1; k < pat->w && q[k] == q[0]; k++) ;
+            if (k == pat->w) { Row8(d, q[0], len); continue; }
+            for (k = 0; k < len; k++) { d[k] = q[at]; if (++at == pat->w) at = 0; }
+            continue;
         }
         for (x = sp[si]; x < sp[si + 1]; x++, d++) {
             int on, px = (x - b.left);
@@ -972,6 +1007,15 @@ static void QDCopyBits2(ULONG srcbm, ULONG dstbm, ULONG srcr, ULONG dstr, int mo
         }
         ClipFree(&cl);
         return;
+    }
+    if (s.depth == 8 && !cl.complex && (mode == 0 || mode == 8 || transp) && s.base != d.base && sr.l >= s.left && sr.r <= s.right && sr.t >= s.top && sr.b <= s.bottom
+        && k.l >= dr.l && k.t >= dr.t && sw > 0 && sh > 0 && G4There()) {     /* scaled, one rectangle */
+        ULONG q[14];
+        q[0] = (transp ? 0x100 : 0) | (ULONG)(bk & 255) << 16;
+        q[1] = (ULONG)(d.base + (k.t - d.top) * d.rb + (k.l - d.left)); q[2] = d.rb; q[3] = k.r - k.l; q[4] = k.b - k.t;
+        q[5] = (ULONG)(s.base + (sr.t - s.top) * s.rb + (sr.l - s.left)); q[6] = s.rb; q[7] = (ULONG)cm;
+        q[8] = k.l - dr.l; q[9] = k.t - dr.t; q[10] = sw; q[11] = dw; q[12] = sh; q[13] = dh;
+        if (G4Stretch(q)) { ClipFree(&cl); return; }
     }
     for (y = k.t; y < k.b; y++)
     for (ns = ClipSpans(&cl, y, k.l, k.r, sp), si = 0; si < ns; si += 2) {
@@ -2603,6 +2647,12 @@ static void ITabBuild(ULONG ith, ULONG ct)
     if (!ith || MMSetHandleSize(ith, 6 + 4096) || !(t = RL(ith))) return;
     WL(t, RL(ct)); WW(t + 4, 4);
     if (ct != DevCT()) {
+        static const UBYTE none[256];
+        n = RW(ct + 6) + 1;
+        if (n > 0 && G4InvTable((UBYTE *)t + 6, ct, n > 256 ? 256 : n, none)) {
+            WB(t + 6, CtIdx(ct, 0, 0, 0)); WB(t + 6 + 4095, CtIdx(ct, 0xFFFF, 0xFFFF, 0xFFFF));
+            return;
+        }
         for (i = 0; i < 4096; i++)
             WB(t + 6 + i, CtIdx(ct, ((i >> 8) & 15) * 0x1111, ((i >> 4) & 15) * 0x1111, (i & 15) * 0x1111));
         return;
@@ -3228,6 +3278,7 @@ static ULONG T_QDExtensions(Regs *r, ULONG sp)
     case 0x04: {                                    /* DisposeGWorld: pixels, colour table, PixMap, regions, port */
         ULONG gw = RL(sp), pmh, pm;
         if (!gw) break;
+        { extern ULONG PpcDspBack; if (gw == PpcDspBack) { Log("DisposeGWorld of DrawSprocket's back buffer: left alone\n"); break; } }   /* Command & Conquer, after a film */
         if (ThePort() == gw) SetThePort(0);
         if (RL(gw + 108) && RL(gw + 108) != MainGD) {
             if (CurGD == RL(gw + 108)) { CurGD = MainGD; WL(LM_TheGDevice, CurGD); }

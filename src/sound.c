@@ -14,10 +14,12 @@
 #include <proto/dos.h>
 #include <string.h>
 #include "mac.h"
+#include "ppc.h"
 
 extern ULONG Call68kStack(ULONG addr, ULONG args, ULONG nbytes);
 
-#define MAXCH 8
+static int MAXCH = 8;                  /* the Mac channels that can sound at once; PowerPC programs get 16 (Heretic makes 16) */
+#define MOSTCH 16
 #define QLEN 128
 typedef struct { UWORD cmd, p1; ULONG p2; } Cmd;
 typedef struct {
@@ -50,8 +52,13 @@ typedef struct {
     int paused;                     /* SndPauseFilePlay: AHI frequency 0, remainE left to play */
     unsigned long long remainE;
     ULONG hz;
+    /* pieces chained by AHI (PowerPC programs): the queue's next sound is given to AHI while this one still plays */
+    int nch, bits, slot;            /* the playing sound's form, and in which of the channel's two sound slots it is */
+    UBYTE *nbuf;                    /* the next one, already in the other slot (0 = none) */
+    ULONG nlen;
+    int skip;                       /* the queue's next buffer is that one: it plays already */
 } Chan;
-static Chan Ch[MAXCH];
+static Chan Ch[MOSTCH];
 
 static struct MsgPort *AhiPort;
 static struct AHIRequest *AhiIO;
@@ -77,7 +84,7 @@ static void Loudness(void)
     if (n <= LoudMost || !Actrl) return;
     LoudMost = n;
     mv.ahie_Effect = AHIET_MASTERVOLUME;
-    mv.ahiemv_Volume = n >= 3 ? (ULONG)3 * NCH * 0x10000 / (MAXCH + 1) : (ULONG)NCH * 0x10000 / n;    /* (as with MAXCH + 1 channels) */
+    mv.ahiemv_Volume = n >= 3 ? (ULONG)3 * NCH * 0x10000 / 9 : (ULONG)NCH * 0x10000 / n;    /* (as with 9 channels) */
     AHI_SetEffect(&mv, Actrl);
 }
 static int NLog;
@@ -90,6 +97,18 @@ static int NLog;
 #define volumeCmd 46
 #define soundCmd 80
 #define bufferCmd 81
+
+/* AHI calls this when a channel begins its next sound. After a chained one comes silence, unless SoundPoll gives it another in time */
+static volatile UBYTE Begun[32], Chained[32], ChainOn[32];     /* Begun: 1 the sound, 2 the silence behind it, 3 and that is counted */
+static ULONG BegunFunc(register struct Hook *h __asm("a0"), register struct AHIAudioCtrl *ctrl __asm("a2"), register struct AHISoundMessage *m __asm("a1"))
+{
+    UWORD ch = m->ahism_Channel;
+    if (ch >= 32) return 0;
+    if (Begun[ch] < 2) Begun[ch]++;
+    if (Chained[ch]) { Begun[ch] = 1; Chained[ch] = 0; ChainOn[ch] = 1; AHI_SetSound(ch, AHI_NOSOUND, 0, 0, ctrl, AHISF_NONE); }
+    return 0;
+}
+static struct Hook BegunHook = { { 0, 0 }, (ULONG (*)())BegunFunc, 0, 0 };
 
 static void SoundOpen(void)
 {
@@ -124,9 +143,10 @@ static void SoundOpen(void)
                               AHIDB_Name, (ULONG)name, AHIDB_BufferLen, sizeof name, TAG_DONE);
             if (bits >= 14 && pan && !hifi && dl && !strncmp(name, def, dl) && !strstr(name, "alibrat")) { id = m; break; }
         }
-        Actrl = AHI_AllocAudio(AHIA_AudioID, id, AHIA_MixFreq, 22050, AHIA_Channels, NCH, AHIA_Sounds, 2 * MAXCH + 1, TAG_DONE);
+        if (PpcOn) MAXCH = MOSTCH;
+        Actrl = AHI_AllocAudio(AHIA_AudioID, id, AHIA_MixFreq, 22050, AHIA_Channels, NCH, AHIA_Sounds, 3 * MAXCH + 1, PpcOn ? AHIA_SoundFunc : TAG_IGNORE, (ULONG)&BegunHook, TAG_DONE);
         if (!Actrl && id != AHI_DEFAULT_ID)
-            Actrl = AHI_AllocAudio(AHIA_AudioID, AHI_DEFAULT_ID, AHIA_MixFreq, AHI_DEFAULT_FREQ, AHIA_Channels, NCH, AHIA_Sounds, 2 * MAXCH + 1, TAG_DONE);
+            Actrl = AHI_AllocAudio(AHIA_AudioID, AHI_DEFAULT_ID, AHIA_MixFreq, AHI_DEFAULT_FREQ, AHIA_Channels, NCH, AHIA_Sounds, 3 * MAXCH + 1, PpcOn ? AHIA_SoundFunc : TAG_IGNORE, (ULONG)&BegunHook, TAG_DONE);
         if (!Actrl) { Log("sound: AHI_AllocAudio failed, sound is off\n"); return; }
         name[0] = 0;
         AHI_GetAudioAttrs(AHI_INVALID_ID, Actrl, AHIDB_Name, (ULONG)name, AHIDB_BufferLen, sizeof name, TAG_DONE);
@@ -177,13 +197,23 @@ static void Callback(ULONG chan, UWORD cmd, UWORD p1, ULONG p2)
 }
 
 static int Idx(Chan *c) { return c - Ch; }
+static int Snd(Chan *c, int slot) { return slot ? 2 * MAXCH + 1 + Idx(c) : Idx(c); }       /* AHI's number of the channel's sound */
 static void DbStop(Chan *c);
+static void Unchain(Chan *c)                    /* the next sound shall not follow after all */
+{
+    if (!c->nbuf) return;
+    Chained[Idx(c)] = ChainOn[Idx(c)] = 0;
+    AHI_SetSound(Idx(c), AHI_NOSOUND, 0, 0, Actrl, AHISF_NONE);
+    AHI_UnloadSound(Snd(c, !c->slot), Actrl);
+    FreeVec(c->nbuf); c->nbuf = 0;
+}
 static void StopSound(Chan *c)
 {
     if (c->dbh) DbStop(c);
+    if (c->nbuf) { AHI_SetSound(Idx(c), AHI_NOSOUND, 0, 0, Actrl, AHISF_IMM); Unchain(c); }
     if (AhiOK && c->buf) {
         AHI_SetSound(Idx(c), AHI_NOSOUND, 0, 0, Actrl, AHISF_IMM);
-        AHI_UnloadSound(Idx(c), Actrl);
+        AHI_UnloadSound(Snd(c, c->slot), Actrl);
     }
     c->playing = 0;
     c->paused = 0;
@@ -216,8 +246,27 @@ static void SetVol(Chan *c)
 }
 
 static void PlayBuf(Chan *c, ULONG len, int nch, int bits, ULONG hz);
+static void SetEnd(Chan *c, ULONG len, ULONG hz);
 static void FileDone(ULONG chan, ULONG fn);
 static void QueueSnd(Chan *c, ULONG p);
+/* for the log's end: how many sounds were played, in which form, and how loud they were */
+static ULONG StatN[4], StatSilent, StatFrames; static int StatPeak;
+static ULONG GapN[4], GapMax, CutN, CutMax, GapSum;      /* a sound straight after another on its channel: how long after its end (in 0.1 ms), or how much too early */
+static void StatGap(unsigned long long end)
+{
+    extern unsigned long long ProfNow(void); extern ULONG EClockFreq(void);
+    unsigned long long now = ProfNow(); ULONG d, ef = EClockFreq() / 10000 + 1;
+    if (!end) return;
+    if (now >= end) { d = (now - end) / ef; if (d > 2500) return; GapN[d < 10 ? 0 : d < 50 ? 1 : d < 200 ? 2 : 3]++; GapSum += d; if (d > GapMax) GapMax = d; }
+    else { d = (end - now) / ef; CutN++; if (d > CutMax) CutMax = d; }
+}
+static void Stat(ULONG data, ULONG len, int nch, int bits)
+{
+    ULONG i, n = len * nch, step = n / 64 + 1; int p = 0, v;
+    for (i = 0; i < n; i += step) { v = bits == 16 ? (WORD)RW(data + 2 * i) >> 8 : (int)RB(data + i) - 128; if (v < 0) v = -v; if (v > p) p = v; }
+    StatN[(nch - 1) * 2 + (bits == 16)]++; StatFrames += len; if (p < 2) StatSilent++;
+    if (p > StatPeak) StatPeak = p;
+}
 /* a sound header (standard or extended, 8-bit mono): start playing it */
 static void PlayHeader(Chan *c, ULONG h)
 {
@@ -245,6 +294,7 @@ static void PlayHeader(Chan *c, ULONG h)
         if (!data) data = h + 22;
     } else { if (NLog++ < 20) Log("sound: compressed header (encode %d): not played\n", enc); return; }
     if (!len) return;
+    { extern BPTR LogFH; if (LogFH) { Stat(data, len, nch, bits); if (nch == 2) StatGap(c->endE); } }
     StopSound(c);
     bytes = len * nch * (bits / 8);                 /* len counts frames */
     if (AhiOK) {
@@ -270,7 +320,7 @@ static void PlayBuf(Chan *c, ULONG len, int nch, int bits, ULONG hz)
         si.ahisi_Type = SampleType(nch, bits);
         si.ahisi_Address = c->buf;
         si.ahisi_Length = len;
-        if (AHI_LoadSound(Idx(c), AHIST_SAMPLE, &si, Actrl)) { Log("sound: AHI_LoadSound failed\n"); FreeVec(c->buf); c->buf = 0; return; }
+        if (AHI_LoadSound(Snd(c, c->slot), AHIST_SAMPLE, &si, Actrl)) { Log("sound: AHI_LoadSound failed\n"); FreeVec(c->buf); c->buf = 0; return; }
     }
     c->playing = 1;
     c->hz = hz;
@@ -278,9 +328,14 @@ static void PlayBuf(Chan *c, ULONG len, int nch, int bits, ULONG hz)
         Loudness();
         AHI_SetFreq(Idx(c), hz, Actrl, AHISF_IMM);
         SetVol(c);
-        AHI_SetSound(Idx(c), Idx(c), 0, len, Actrl, AHISF_IMM);
+        Begun[Idx(c)] = 0; c->nch = nch; c->bits = bits;
+        AHI_SetSound(Idx(c), Snd(c, c->slot), 0, len, Actrl, AHISF_IMM);
         AHI_SetSound(Idx(c), AHI_NOSOUND, 0, 0, Actrl, AHISF_NONE);    /* then silence: played once */
     }
+    SetEnd(c, len, hz);
+}
+static void SetEnd(Chan *c, ULONG len, ULONG hz)
+{
     c->startTick = RL(LM_Ticks);
     c->endTick = c->startTick + (len * 60 + hz - 1) / hz + 1;
     {   /* the exact end: a sound counted as playing for up to two ticks too long delayed every sound
@@ -459,6 +514,54 @@ static void DbStart(Chan *c, ULONG h)
     DbPoll(c);
 }
 
+/* ---- sounds that follow each other without a gap ----
+ * StarCraft's music comes in pieces of 136 ms, the next always queued in time. Started only when the one before was over, each came 5 to 20 ms late. */
+static ULONG ChainN, ChainMiss, ChainLead = 30;  /* ms */
+static void Exec(Chan *c, UWORD cmd, UWORD p1, ULONG p2, ULONG base);
+static void Chain(Chan *c)                      /* the playing sound has begun: is another of its kind next in the queue? */
+{
+    int i, bits = 8, nch = 1; ULONG h, len, data, bytes; struct AHISampleInfo si;
+    for (i = c->qh; i != c->qt; i = (i + 1) % QLEN) {
+        UWORD k = c->q[i].cmd;
+        if (k == bufferCmd) break;
+        if (k != callBackCmd && k != volumeCmd && k != ampCmd) return;
+    }
+    if (i == c->qt || !(h = c->q[i].p2)) return;
+    len = RL(h + 4); data = RL(h);
+    if (RB(h + 20) == 0xFF) { nch = RL(h + 4); bits = RW(h + 48); len = RL(h + 22); if (!data) data = h + 64; }
+    else if (RB(h + 20)) return;
+    else if (!data) data = h + 22;
+    if (!len || nch != c->nch || bits != c->bits || RL(h + 8) >> 16 != c->hz) return;
+    bytes = len * nch * (bits / 8);
+    if (!(c->nbuf = AllocVec(bytes, MEMF_PUBLIC))) return;
+    ConvertSamples(c->nbuf, data, bytes, bits);
+    si.ahisi_Type = SampleType(nch, bits); si.ahisi_Address = c->nbuf; si.ahisi_Length = len;
+    if (AHI_LoadSound(Snd(c, !c->slot), AHIST_SAMPLE, &si, Actrl)) { FreeVec(c->nbuf); c->nbuf = 0; return; }
+    c->nlen = len;
+    { extern BPTR LogFH; if (LogFH) Stat(data, len, nch, bits); }
+    ChainOn[Idx(c)] = 0;
+    Disable();                                  /* AHI's hook looks at these */
+    Chained[Idx(c)] = 1;
+    /* is it silent already, then at once: AHI never goes on to a sound queued behind silence (MiniKick's driver does) */
+    AHI_SetSound(Idx(c), Snd(c, !c->slot), 0, len, Actrl, Begun[Idx(c)] >= 2 ? AHISF_IMM : AHISF_NONE);
+    Enable();
+}
+static void Follow(Chan *c)                     /* AHI has gone on to it: so does the queue, up to its command */
+{
+    AHI_UnloadSound(Snd(c, c->slot), Actrl);
+    if (c->buf) FreeVec(c->buf);
+    c->buf = c->nbuf; c->nbuf = 0; c->slot = !c->slot; c->skip = 1; ChainN++;
+    ChainOn[Idx(c)] = 0;
+    SetEnd(c, c->nlen, c->hz);
+    while (c->chan && c->skip && c->qh != c->qt) {
+        Cmd m = c->q[c->qh];
+        c->qh = (c->qh + 1) % QLEN;
+        if (m.cmd == bufferCmd) c->skip = 0;
+        else Exec(c, m.cmd, m.p1, m.p2, 0);
+    }
+    c->skip = 0;
+}
+
 /* one command now (SndDoImmediate, or the head of the queue) */
 static void Exec(Chan *c, UWORD cmd, UWORD p1, ULONG p2, ULONG base)
 {
@@ -467,7 +570,7 @@ static void Exec(Chan *c, UWORD cmd, UWORD p1, ULONG p2, ULONG base)
     { extern int TraceOn; if (TraceOn && NLog < 400) { NLog++; Log("sound: chan $%08lX cmd %d p1 %d p2 $%08lX\n", c->chan, k, p1, p2); } }
     switch (k) {
     case quietCmd: StopSound(c); break;
-    case flushCmd: c->qh = c->qt = 0; break;
+    case flushCmd: if (c->nbuf && ChainOn[Idx(c)]) Follow(c); Unchain(c); c->skip = 0; c->qh = c->qt = 0; break;
     case waitCmd: c->waitUntil = RL(LM_Ticks) + (p1 * 60 + 1999) / 2000; break;    /* p1 in half-milliseconds */
     case callBackCmd: Callback(c->chan, cmd, p1, p2); break;
     case ampCmd: c->amp = p1 > 255 ? 255 : p1; SetVol(c); break;
@@ -484,6 +587,10 @@ static void QPush(Chan *c, UWORD cmd, UWORD p1, ULONG p2)
     c->qt = n;
 }
 
+/* qHead in the program's SndChannel says whether anything waits or plays. HyperCard 1.2's "play stop" looks there
+ * until the channel is idle (qHead -1, flags 0): MacGhost's stack never got past it */
+static void QShow(Chan *c) { WW(c->chan + 32, c->playing || c->dbh || c->qh != c->qt ? 0 : 0xFFFF); }
+
 /* run the queues: called at trap boundaries from the Time Manager poll */
 void SoundPoll(void)
 {
@@ -493,8 +600,37 @@ void SoundPoll(void)
         Chan *c = &Ch[i];
         int guard = 0;
         if (!c->chan) continue;
+        QShow(c);
         if (c->dbh) { DbPoll(c); continue; }
         if (c->lingerTick && !c->playing && (LONG)(RL(LM_Ticks) - c->lingerTick) >= 0) StopSound(c);
+        if (c->skip) continue;                  /* (inside Follow: a callback of this channel) */
+        if (c->nbuf) {
+            if (ChainOn[i]) { Follow(c); if (!c->chan) continue; }
+            else if ((LONG)(RL(LM_Ticks) - c->endTick) > 6) { Unchain(c); Begun[i] = 0; }       /* AHI did not go on to it: the usual way */
+        }
+        if (Begun[i] == 2 && c->playing && c->qh != c->qt && c->q[c->qh].cmd == callBackCmd) {
+            /* before the end? Then AHI mixes far ahead (Paula's driver works in whole buffers): the callbacks come earlier from now on */
+            Begun[i] = 3; ChainMiss++;
+            if (ProfNow() < c->endE && ChainLead < 100 && c->endTick - c->startTick > ChainLead * 60 / 500 + 1) ChainLead += 10;
+        }
+        if (PpcOn && AhiOK && c->playing && !c->nbuf && !c->paused && !c->fileDone && Begun[i] && c->qh != c->qt) {
+            Chain(c);
+            /* the callback behind a sound comes 30 ms before its end, about as early as on a Mac, whose Sound Manager is that far ahead of
+             * the loudspeaker: StarCraft queues the next piece of its two endless streams from there, and it still has to follow without a gap */
+            if (!c->nbuf && c->q[c->qh].cmd == callBackCmd && (Begun[i] >= 2 || ((LONG)(RL(LM_Ticks) - c->endLo) >= -(LONG)(ChainLead * 60 / 1000 + 1) && c->endTick - c->startTick > 4))) {
+                extern unsigned long long ProfNow(void); extern ULONG EClockFreq(void);
+                ULONG lead = (c->endTick - c->startTick) * 1000 / 120;  /* no more than half of it */
+                if (lead > ChainLead) lead = ChainLead;
+                if (Begun[i] >= 2 || ProfNow() + EClockFreq() / 1000 * lead >= c->endE) {
+                    Cmd m = c->q[c->qh];
+                    c->qh = (c->qh + 1) % QLEN;
+                    Exec(c, m.cmd, m.p1, m.p2, 0);
+                    if (!c->chan) continue;
+                    if (c->playing && !c->nbuf && !c->dbh && c->qh != c->qt) Chain(c);
+                }
+            }
+        }
+        if (c->nbuf) continue;
         if (c->playing && !c->paused && (LONG)(RL(LM_Ticks) - c->endLo) >= 0) {   /* near its end: now look exactly
                                                                      * (SoundPoll runs some 4000 times a second under Settlers II) */
             extern unsigned long long ProfNow(void);
@@ -515,6 +651,7 @@ void SoundPoll(void)
             Exec(c, m.cmd, m.p1, m.p2, 0);
             if (!c->chan) break;                /* disposed by its own callback */
         }
+        if (c->chan) QShow(c);
     }
 }
 
@@ -545,7 +682,8 @@ static ULONG T_SndNewChannel(Regs *r, ULONG sp)
     if (!chan) { chan = MMNewPtr(1060, 1); WL(pc, chan); WB(chan + 1, 0); }
     if (!chan) { WW(sp + 14, memFullErr); return sp + 14; }
     WL(chan + 8, RL(sp));                       /* userRoutine */
-    WW(chan + 34, QLEN);                        /* qLength */
+    WL(chan + 20, 0); WL(chan + 24, 0); WW(chan + 28, 0); WW(chan + 30, QLEN); WL(chan + 32, 0xFFFFFFFF);
+                                                /* cmdInProgress, flags, qLength; qHead, qTail: -1 = the queue is empty */
     Find(chan, 1);
     WW(sp + 14, noErr);
     return sp + 14;
@@ -587,6 +725,19 @@ static ULONG T_SndPlay(Regs *r, ULONG sp)
     WW(sp + 10, noErr);
     return sp + 10;
 }
+/* a phrase from the speech driver (speech.c), offset binary at the Mac Plus's 22254.5 Hz: back when it has played */
+void SoundSpeech(UBYTE *data, ULONG len)
+{
+    static ULONG m;
+    Chan *c;
+    SoundOpen();
+    if (!m && !(m = MMNewPtr(1060 + 22, 1))) return;
+    if (!(c = Find(m, 1))) return;
+    WL(m + 1060, (ULONG)data); WL(m + 1064, len); WL(m + 1068, 0x56EE8BA3); WB(m + 1081, 60);
+    Exec(c, bufferCmd, 0, m + 1060, 0);
+    WaitIdle(c, "speech");
+    c->chan = 0;
+}
 /* SndDoCommand(chan, cmd, noWait): OSErr - queued */
 static ULONG T_SndDoCommand(Regs *r, ULONG sp)
 {
@@ -601,7 +752,7 @@ static ULONG T_SndDoImmediate(Regs *r, ULONG sp)
 {
     ULONG cmd = RL(sp);
     Chan *c = Find(RL(sp + 4), 1);
-    if (c && cmd) Exec(c, RW(cmd), RW(cmd + 2), RL(cmd + 4), 0);
+    if (c && cmd) { Exec(c, RW(cmd), RW(cmd + 2), RL(cmd + 4), 0); if (c->chan) QShow(c); }
     WW(sp + 8, noErr);
     return sp + 8;
 }
@@ -723,7 +874,7 @@ static ULONG T_SoundDispatch(Regs *r, ULONG sp)
 {
     ULONG d0 = r->d[0], pop = ((d0 >> 24) & 0xFF) * 2;
     switch (d0 & 0x00FFFFFF) {
-    case 0x000C0008: WL(sp, 0x03018000); return sp;                     /* SndSoundManagerVersion 3.1 */
+    case 0x000C0008: WL(sp, PpcOn ? 0x03108000 : 0x03018000); return sp;  /* SndSoundManagerVersion: 3.1; the 68k games were all tried with this 3.0.1 */
     case 0x00100008: {                                                  /* SndChannelStatus(chan, len, status) */
         ULONG st = RL(sp);
         int n = SW(sp + 4);
@@ -883,6 +1034,7 @@ void SoundHWTick(void)
 {
     ULONG sb = RL(0x266);
     int i;
+    { extern int SpeechOn; if (SpeechOn) return; }          /* (the driver's own buffer is at SoundBase) */
     if (!sb || HwState == 3) return;
     if (HwState == 0) { memset((void *)sb, HWMARK, 0x400); HwState = 1; return; }
     if (HwState == 1) {
@@ -997,6 +1149,7 @@ void SoundDrvTick(void)
 {
     UBYTE *sb = (UBYTE *)RL(0x266);
     ULONG pb = DrvPb, buf, req, i;
+    { extern int SpeechOn; if (SpeechOn) return; }
     if (!sb || !DrvUsed) return;
     if (!pb) { for (i = 0; i < 370; i++) sb[2 * i] = 0x80; return; }     /* silence */
     buf = RL(pb + 32); req = RL(pb + 36);
@@ -1101,7 +1254,14 @@ void SoundMusicStop(void)
 
 void SoundCleanup(void)
 {
+    { extern void SpeechCleanup(void); SpeechCleanup(); }
     int i;
+    if (StatN[0] + StatN[1] + StatN[2] + StatN[3]) Log("sound: played %lu mono 8 bit, %lu mono 16, %lu stereo 8, %lu stereo 16; %lu frames, loudest %d of 128, %lu silent\n",
+        StatN[0], StatN[1], StatN[2], StatN[3], StatFrames, StatPeak, StatSilent);
+    if (ChainN) Log("sound: %lu pieces followed without a gap, %lu came too late for that (asked for %lu ms ahead)\n", ChainN, ChainMiss, ChainLead);
+    if (GapN[0] + GapN[1] + GapN[2] + GapN[3] + CutN) Log("sound: stereo pieces in a row: %lu less than 1 ms apart, %lu 1-5 ms, %lu 5-20 ms, %lu longer, longest %lu.%lu ms; %lu cut short, by %lu.%lu ms at most\n",
+        GapN[0], GapN[1], GapN[2], GapN[3], GapMax / 10, GapMax % 10, CutN, CutMax / 10, CutMax % 10);
+    StatN[0] = StatN[1] = StatN[2] = StatN[3] = 0;
     if (HwDry) Log("sound: the Mac sound buffer ran dry %lu times (reserve now %d ticks)\n", HwDry, HwPre);
     if (HwRing) {
         if (AhiOK) { AHI_SetSound(MAXCH, AHI_NOSOUND, 0, 0, Actrl, AHISF_IMM); AHI_UnloadSound(2 * MAXCH, Actrl); }

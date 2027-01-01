@@ -181,6 +181,7 @@ void MiscInstallTraps(void);
 int G4There(void);
 int G4InvTable(UBYTE *t, ULONG ct, int n, const UBYTE *skip);
 int G4Copy(UBYTE *d, LONG drb, const UBYTE *s, LONG srb, int w, int h, const UBYTE *cm, int transp, int bk, int up);
+int G4Stretch(const ULONG *q);
 int G4Runs(const UBYTE *a, UBYTE *b, int stride, int w, int h, UWORD *out, int max);
 int G4Sample(const UBYTE *a, const UBYTE *b, int stride, int w, int n, UBYTE *out);
 void G4Cleanup(void);

@@ -1,7 +1,7 @@
 # Start options
 
 ```
-Execintosh [DIR] [APP=name] [CD=...] [HEAP=kbytes] [CUE=file.cue] [WINDOW] [SIZE=WxH|MAX] [DEPTH=1|4|8] [MUSIC=OFF|LOW|HIGH] [RMB=COMMAND|OPTION] [MEM24] [VRAM|VRAMLOCK] [MODEID=hex] [PEER=host[:port]] [NETPORT=n] [LOG=file] [SETICON] [DRAWERNAME] [GAMENAME] [LAUNCHER]
+Execintosh [DIR] [APP=name] [CD=...] [HEAP=kbytes] [CUE=file.cue] [WINDOW] [SIZE=WxH|MAX] [DEPTH=1|4|8] [MUSIC=OFF|LOW|HIGH] [RMB=COMMAND|OPTION] [MEM24] [PPC] [VRAM|VRAMLOCK] [MODEID=hex] [PEER=host[:port]] [NETPORT=n] [LOG=file] [SETICON] [DRAWERNAME] [GAMENAME] [LAUNCHER]
 ```
 
 * `DIR`: the drawer with the game. The default is the drawer Execintosh is in.
@@ -58,6 +58,9 @@ Execintosh [DIR] [APP=name] [CD=...] [HEAP=kbytes] [CUE=file.cue] [WINDOW] [SIZE
 * `MEM24`: takes the Mac's memory from below 16 MB. Programs of the 24-bit days that cut the top
   byte off addresses need it (The King of Chicago). It needs that much free memory there, so use
   a small `HEAP`, such as `HEAP=1024`.
+* `PPC`: run the PowerPC half of a program that has both kinds of code. It needs a Mac mini G4 with
+  MiniKick 0.12 or later, or WinUAE 6.1 with a CyberStorm PPC. Programs with PowerPC code only start that way by themselves.
+  See [PowerPC programs](powerpc.md).
 * `MODEID`: the screen mode for the Mac screen, as a hexadecimal mode ID (for example
   `MODEID=7A000001`; ScreenMode prefs and most mode lists show it). Without it, Execintosh takes
   the graphics card's 640x480 8-bit mode when there is a card (cybergraphics.library: PrismRTG,

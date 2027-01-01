@@ -7,6 +7,7 @@ static int itab(const u8 *c, u8 *out, int n);
 static int copy(int how, u8 *d, int drb, const u8 *s, int srb, int w, int h, const u8 *cm);
 static int runs(const u8 *a, u8 *b, int stride, int w, int h, unsigned short *out, int max);
 static int sample(const u8 *a, const u8 *b, int stride, int w, int n, u8 *out);
+static int stretch(const u32 *q);
 #define P(x) ((u8 *)(x))
 
 int work(unsigned long job, unsigned long a, unsigned long b, unsigned long c, unsigned long d, unsigned long e, unsigned long f, unsigned long g)
@@ -16,6 +17,7 @@ int work(unsigned long job, unsigned long a, unsigned long b, unsigned long c, u
     case 2: return copy(job, P(a), b, P(c), d, e, f, P(g));
     case 3: return runs(P(a), P(b), c, d, e, (unsigned short *)f, g);
     case 4: return sample(P(a), P(b), c, d, e, P(f));
+    case 5: return stretch((const u32 *)a);
     }
     return 0;
 }
@@ -72,6 +74,35 @@ static int copy(int how, u8 *d, int drb, const u8 *s, int srb, int w, int h, con
         } else {
             for (i = w; i >= 4; i -= 4) *(u32 *)(d + i - 4) = *(const u32 *)(s + i - 4);
             for (; i > 0; i--) d[i - 1] = s[i - 1];
+        }
+    }
+    return 1;
+}
+
+/* CopyBits, 8 bits, scaled, one rectangle. q: how (as in copy), to, its row length, width, height, from (the source rectangle's first pixel),
+ * its row length, colour map or 0, how far the first pixel is from the destination rectangle's left and top, then the rectangles' widths and
+ * heights, source and destination. Pixel x comes from x * sw / dw, the 68k's rounding */
+static int stretch(const u32 *q)
+{
+    int how = q[0], drb = q[2], w = q[3], h = q[4], srb = q[6], bk = how >> 16 & 255, i, y, last = -1;
+    u8 *d = P(q[1]); const u8 *s = P(q[5]), *cm = P(q[7]);
+    unsigned long x0 = q[8], y0 = q[9], sw = q[10], dw = q[11], sh = q[12], dh = q[13], step = sw / dw, part = sw % dw, at = x0 * sw / dw, rest = x0 * sw % dw;
+    for (y = 0; y < h; y++, d += drb) {
+        int from = (y0 + y) * sh / dh;
+        const u8 *p = s + from * srb + at;
+        unsigned long r = rest;
+        if (from == last && !(how & 0x100)) { copy(0, d, 0, d - drb, 0, w, 1, 0); continue; }
+        last = from;
+        if (dw == 2 * sw && !r && !(how & 0x100) && !(w & 1)) {         /* twice as wide */
+            if (cm) for (i = 0; i < w; i += 2) d[i] = d[i + 1] = cm[*p++];
+            else for (i = 0; i < w; i += 2) d[i] = d[i + 1] = *p++;
+            continue;
+        }
+        for (i = 0; i < w; i++) {
+            int v = cm ? cm[*p] : *p;
+            if (!(how & 0x100) || v != bk) d[i] = v;
+            p += step; r += part;
+            if (r >= dw) { r -= dw; p++; }
         }
     }
     return 1;

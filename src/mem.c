@@ -59,6 +59,10 @@ static void UseCur(void) { int i = ZoneIdx(RL(LM_TheZone)); Use(i < 0 ? 0 : i); 
 static void SetMemErr(WORD e) { WW(LM_MemErr, e); }
 
 static ULONG RoundUp(ULONG n) { return (n + 3) & ~3UL; }
+/* PowerPC programs: a little room after each pointer block. The Memory Manager of their Macs left some, and Command & Conquer
+ * writes one long word past the end of its movie record ($A4 bytes): here that was the next block's header */
+extern int PpcOn;
+#define SLACK(tag) (PpcOn && (tag) == TAG_NONREL ? 16 : 0)
 
 static void FreeInsert(ULONG b)
 {
@@ -113,7 +117,7 @@ static int PurgeSome(void)
 /* returns the block header */
 static ULONG BlockAlloc(ULONG logical, UBYTE tag)
 {
-    ULONG need = RoundUp(logical) + HDR, prev, b;
+    ULONG need = RoundUp(logical) + SLACK(tag) + HDR, prev, b;
     int tries;
     if (need < 16) need = 16;
     for (tries = 0; tries < 2; tries++) {
@@ -291,7 +295,7 @@ ULONG MMGetHandleSize(MacHandle h)
 /* change the logical size of block b in place if possible */
 static int Resize(ULONG b, ULONG size)
 {
-    ULONG need = RoundUp(size) + HDR, sz = B_SIZE(b);
+    ULONG need = RoundUp(size) + SLACK(B_TAG(b)) + HDR, sz = B_SIZE(b);
     if (need < 16) need = 16;
     if (need <= sz) {
         if (sz - need >= MINSPLIT) {

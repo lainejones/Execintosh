@@ -225,6 +225,14 @@ static void AddScr(ULONG at, int kind, int rk, int x, int y)
 
 void InputScript(const char *s)
 {
+    static char buf[4000];
+    if (*s == '@') {                            /* SCRIPT=@file: a command line holds only some 500 characters */
+        BPTR fh = Open((STRPTR)s + 1, MODE_OLDFILE); LONG n = 0;
+        if (fh) { n = Read(fh, buf, sizeof buf - 1); Close(fh); }
+        else Log("script: cannot open %s\n", s + 1);
+        buf[n > 0 ? n : 0] = 0; s = buf;
+        while (n > 0) if (buf[--n] == '\n' || buf[n] == '\r') buf[n] = 0;
+    }
     while (*s) {
         ULONG secs = 0, at, rel = 0;
         int rk = -1, x = 0, y = 0, rmb = 0;

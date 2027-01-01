@@ -1,0 +1,48 @@
+CardTest: does our small PowerPC kernel work on a real CyberStorm PPC?
+======================================================================
+
+Execintosh can run PowerPC Mac programs on a CyberStorm PPC. So far that is
+only tried in WinUAE, never on a real card. This test finds out. It comes
+without any warranty; it has never run on real hardware.
+
+What you need
+  - an Amiga with a CyberStorm PPC (not a Blizzard PPC yet)
+  - the card's own memory, 32 MB or more, and Kickstart 3.0 or newer
+  - no PowerUP or WarpOS running: no ppc.library, powerpc.library in memory
+
+What it does
+  It stops and starts the card's PowerPC, puts a 128 KB kernel where that
+  processor starts ($FFF00000, in the card's memory) and puts the old contents
+  back at the end. For the page at address 0 it tests that writes are caught;
+  a few longs from $100 to $1FF are written and put back.
+  It writes nothing to a disk, and does not touch the card's flash ROM or its
+  lock register. The worst to expect is an Amiga that hangs or crashes: save
+  your work, let the disks come to rest, and be ready for a reset.
+
+How to do it
+  1. Start the Amiga without the startup-sequence, or with one that does not
+     start PowerUP or WarpOS. 68060.library and SetPatch should be loaded as
+     usual: they switch the 68k's caches on, and those are what we test.
+  2. Open a Shell and look first. This only reads:
+         Stack 65536
+         cardtest INFO
+  3. Then the test, one to five minutes long:
+         cardtest
+     It says what it does before it does it. If the Amiga hangs, the last
+     line on the screen is the interesting one: a photo of it is enough.
+  4. Restart the Amiga before you use PowerUP or WarpOS again.
+
+What we would like to know
+  - everything that both commands printed (or photos)
+  - the card: 68040 or 68060, the PowerPC's speed, how much memory
+  - which 68060.library (or mmu.library) and which Kickstart
+
+The part "the caches" is the most important one. If a line there says WRONG,
+the two processors do not see the same memory, and the rest means nothing.
+If "lwarx and stwcx." alone is WRONG, that is useful too: the card does not
+allow them in memory that is written through.
+
+When cardtest finds 0 wrong
+  Execintosh still refuses a real card, until this is set:
+         SetEnv ExecintoshCard 1
+  Then its games can be tried. Nobody has done that yet either.

@@ -16,6 +16,7 @@
 ; Build: vasmm68k_mot -Fhunk -m68020 -o entry.o entry.s
 
 		machine	68020
+		fpu	1
 
 		xdef	_TrapCode
 		xdef	_ALineEntry
@@ -232,6 +233,18 @@ _SwapCtx:	move.l	4(sp),a0
 		movem.l	(sp)+,d2-d7/a2-a6
 		rts
 
+; void FpuOut(buf), FpuIn(buf): a thread's floating-point registers (108 bytes)
+		xdef	_FpuOut
+		xdef	_FpuIn
+_FpuOut:	move.l	4(sp),a0
+		fmovem.x fp0-fp7,(a0)
+		fmovem.l fpcr/fpsr/fpiar,96(a0)
+		rts
+_FpuIn:		move.l	4(sp),a0
+		fmovem.x (a0),fp0-fp7
+		fmovem.l 96(a0),fpcr/fpsr/fpiar
+		rts
+
 		section	bss,bss
 _SavedSP:	ds.l	1
 _FrameEnd:	ds.l	1
@@ -256,6 +269,8 @@ CrashStackTop:	ds.l	4
 
 ; ULONG Call68k(addr, a0, a1, d0): call Mac code as a subroutine (A5 = Mac A5), result d0
 		xref	_DepthOn
+		xdef	_C68Depth
+		xdef	_C68Save
 		xref	_DepthStale
 		xref	_DepthOut
 _Call68k:	tst.l	_DepthOn		; what a trap drew so far goes to the program's low-colour screen
@@ -327,6 +342,56 @@ _Call68kRegs:	movem.l	d2-d7/a2-a6,-(sp)
 		movem.l	(sp)+,d2-d7/a2-a6
 		rts
 
+; ULONG CallRS(addr, regs, args, nbytes): call 68k code with d0-d7/a0-a4/a6 from regs[0..12], regs[14] and nbytes of arguments on the
+; stack (as Call68kStack); the registers afterwards go to regs, the answer is what the stack then points at (ppcmac.c)
+		xdef	_CallRS
+_CallRS:	tst.l	_DepthOn
+		beq.s	.nd
+		jsr	_DepthOut
+.nd:		movem.l	d2-d7/a2-a6,-(sp)
+		move.l	12+44(sp),a3
+		move.l	16+44(sp),d2
+		move.l	sp,d3
+		move.l	4+44(sp),_RSAddr
+		move.l	8+44(sp),a6
+		sub.l	d2,sp
+		move.l	sp,a1
+		lsr.l	#1,d2
+		bra.s	.c2
+.c1:		move.w	(a3)+,(a1)+
+.c2:		dbra	d2,.c1
+		move.l	_C68Depth,d0
+		lsl.l	#2,d0
+		lea	_C68Save,a0
+		move.l	d3,(a0,d0.l)
+		addq.l	#1,_C68Depth
+		pea	.back(pc)
+		move.l	_RSAddr,-(sp)
+		movem.l	(a6),d0-d7/a0-a4
+		move.l	56(a6),a6
+		move.l	_MacA5,a5
+		rts				; into addr
+.back:		movem.l	d0-d7/a0-a6,_RSRegs	; (nothing of ours runs in between: InTrap)
+		move.l	(sp),_RSAddr
+		subq.l	#1,_C68Depth
+		move.l	_C68Depth,d1
+		lsl.l	#2,d1
+		lea	_C68Save,a0
+		move.l	(a0,d1.l),sp
+		move.l	8+44(sp),a1
+		lea	_RSRegs,a0
+		moveq	#14,d0
+.c3:		move.l	(a0)+,(a1)+
+		dbra	d0,.c3
+		move.l	_RSAddr,d0
+		movem.l	(sp)+,d2-d7/a2-a6
+		move.l	_DepthOn,_DepthStale
+		rts
+		section	bss,bss
+_RSAddr:	ds.l	1
+_RSRegs:	ds.l	15
+		section	code,code
+
 ; VERTB interrupt server: ask the dispatcher to run due Time Manager tasks
 ; also counts the Mac Ticks ($16A) at 60 per second from the 50/60 Hz VBlank.
 ; If the poll is still pending from the frame before (the Mac code made no trap call since, e.g. a
@@ -396,6 +461,14 @@ _VBlankCode:	tst.b	_TimePoll
 		xref	_ExceptPoll
 		xref	_PollLo
 		xref	_PollHi
+; the speech driver (speech.c) has filled the Mac's sound buffer: called from its code, every register kept
+		xdef	_SpeechHook
+		xref	_SpeechFrame
+_SpeechHook:	movem.l	d0-d7/a0-a6,-(sp)
+		jsr	_SpeechFrame
+		movem.l	(sp)+,d0-d7/a0-a6
+		rts
+
 _ExceptEntry:	movem.l	d0-d7/a0-a6,-(sp)
 		tst.w	_InTrap
 		bne.s	.ex

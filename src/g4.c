@@ -82,6 +82,18 @@ int G4Copy(UBYTE *d, LONG drb, const UBYTE *s, LONG srb, int w, int h, const UBY
     if (drb < 0 || srb < 0 || !Sees(d, drb * (h - 1) + w) || !Sees(s, srb * (h - 1) + w) || (cm && !Sees(cm, 256))) return 0;
     return Call(2 | (transp ? 0x100 : 0) | (up ? 0x200 : 0) | (ULONG)(bk & 255) << 16, (ULONG)d, drb, (ULONG)s, srb, w, h, (ULONG)cm);
 }
+/* the same, scaled: q as stretch() in tools/g4/work.c has it; the source rectangle lies in its picture */
+int G4Stretch(const ULONG *q)
+{
+    ULONG i, *p;
+    if (!Tried) Find();
+    if (!Board) return 0;
+    if ((LONG)q[3] <= 0 || (LONG)q[4] <= 0) return 1;
+    if ((LONG)q[2] < 0 || (LONG)q[6] < 0 || !q[10] || !q[11] || !q[12] || !q[13] || q[10] > 32767 || q[11] > 32767 || q[12] > 32767 || q[13] > 32767) return 0;
+    if (!Sees((void *)q[1], q[2] * (q[4] - 1) + q[3]) || !Sees((void *)q[5], q[6] * (q[12] - 1) + q[10]) || (q[7] && !Sees((void *)q[7], 256))) return 0;
+    for (i = 0, p = (ULONG *)Sh->col; i < 14; i++) p[i] = q[i];
+    return Call(5, (ULONG)p, 0, 0, 0, 0, 0, 0);
+}
 /* what differs between a and its shadow b, which gets it: see runs() in tools/g4/work.c. 0: not done */
 int G4Runs(const UBYTE *a, UBYTE *b, int stride, int w, int h, UWORD *out, int max)
 {

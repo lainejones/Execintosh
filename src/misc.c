@@ -9,6 +9,7 @@
 #include <math.h>
 #include <string.h>
 #include "mac.h"
+#include "ppc.h"
 
 extern struct ExecBase *SysBase;
 #define RES(r, e) ((r)->d[0] = (ULONG)(LONG)(e))
@@ -44,7 +45,11 @@ static void T_ADBReInit(Regs *r, UWORD t) { (void)t; r->d[0] = 0; }
 static void T_Delay(Regs *r, UWORD t)
 {
     ULONG n = r->a[0];
-    if (n) Delay((n * 50 + 59) / 60);
+    extern int PpcOn; extern volatile UBYTE TimePoll; void TimeRun(void); int PollAllowed(void);
+    if (n && PpcOn) {                           /* a Mac's sound and timer tasks go on meanwhile: Hexen's music had gaps while its title fades in */
+        ULONG end = RL(LM_Ticks) + n;
+        while ((LONG)(end - RL(LM_Ticks)) > 0) { Delay(1); if (TimePoll && PollAllowed()) TimeRun(); }
+    } else if (n) Delay((n * 50 + 59) / 60);
     r->d[0] = RL(LM_Ticks);
 }
 static UBYTE Lower(UBYTE c) { return (c >= 'A' && c <= 'Z') ? c + 32 : c; }
@@ -196,7 +201,7 @@ static void T_SysEnvirons(Regs *r, UWORD t)
     ULONG p = r->a[0];
     WW(p + 0, 2);                               /* environsVersion */
     WW(p + 2, 36);                              /* machineType: a Quadra-class machine */
-    WW(p + 4, 0x0755);                          /* systemVersion */
+    WW(p + 4, RW(LM_SysVersion));                          /* systemVersion */
     WW(p + 6, RB(LM_CPUFlag) + 1);              /* processor: env68020 = 3, env68030 = 4, env68040 = 5 */
     WB(p + 8, (SysBase->AttnFlags & (AFF_68881 | AFF_68882 | AFF_FPU40)) != 0);
     WB(p + 9, 1);                               /* hasColorQD */
@@ -264,6 +269,7 @@ static void T_Gestalt(Regs *r, UWORD t)
         RES(r, (WORD)res);
         return;
     }
+    if (PpcGestalt(sel, &v)) { r->a[0] = v; RES(r, noErr); return; }
     switch (sel) {
     case OST('v','e','r','s'): v = 2; break;
     case OST('e','v','n','t'): v = 1; break;                 /* AppleEvents present */

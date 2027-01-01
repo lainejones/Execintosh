@@ -124,7 +124,7 @@ static void Compare(double d, double s)
 }
 
 /* decimal record: sgn (word, sign in the high byte), exp (word), sig (Pascal string, <= 20) */
-static double DecToD(ULONG rec)
+double DecToD(ULONG rec)
 {
     int n = RB(rec + 4), i, neg = RB(rec) != 0;
     double v = 0;
@@ -136,7 +136,7 @@ static double DecToD(ULONG rec)
 }
 
 /* decform: style (word: 0 float, 1 fixed, in the high byte), digits (word) */
-static void DToDec(double x, ULONG form, ULONG rec)
+void DToDec(double x, ULONG form, ULONG rec)
 {
     int fixed = RB(form) != 0, digits = SW(form + 2), ex, n, i;
     char buf[24];

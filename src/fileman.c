@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "mac.h"
+#include "ppc.h"
 
 #define RES(r, e) ((r)->d[0] = (ULONG)(LONG)(e))
 extern char AppDir[256];
@@ -775,6 +776,7 @@ static void T_Open(Regs *r, UWORD t)
             Done(r, noErr);
             return;
         }
+        { extern int SpeechOpen(ULONG pb, WORD *err); if (SpeechOpen(pb, &e)) { Done(r, e); return; } }
         Log("PBOpen driver %.*s: not available\n", RB(RL(pb + PB_NAME)), (char *)RL(pb + PB_NAME) + 1);
         Done(r, (WORD)-28);                                     /* notOpenErr */
         return;
@@ -803,9 +805,12 @@ UBYTE *FileLoadRef(WORD ref, LONG *len)
     if (*len <= 0) { FreeVec(b); return 0; }
     return b;
 }
+int SpeechCall(ULONG pb, int what, WORD *err);                  /* speech.c */
 static void T_Close(Regs *r, UWORD t)
 {
     int i = FcbIndex(SW(r->a[0] + PB_REF));
+    WORD e;
+    if (SpeechCall(r->a[0], 3, &e)) { Done(r, e); return; }
     if (i < 0) { Done(r, rfNumErr); return; }
     Close(FCB[i].fh);
     FCB[i].fh = 0;
@@ -881,6 +886,7 @@ static void T_Write(Regs *r, UWORD t)
         r->d[0] = (ULONG)(LONG)SoundDrvWrite(pb, t & 0x0400);
         return;
     }
+    { WORD e; if (SpeechCall(pb, 0, &e)) { Done(r, e); return; } }
     if (i < 0) { Done(r, rfNumErr); return; }
     if (FCB[i].base) { Done(r, -61); return; }       /* wrPermErr: a fork inside an AppleDouble file: read-only */
     pos = NewPos(i, pb);
@@ -986,6 +992,7 @@ static void T_GetVInfo(Regs *r, UWORD t)
         int k = n[0], v = 0;
         while (v < k && n[1 + v] != ':') v++;                   /* the volume part of a path */
         if (IsCDName((char *)n + 1, v)) cd = 1;
+        else if (PpcOn && v == k) cd = SW(pb + PB_VREF) == CDVREF;       /* no colon: no volume's name, the vRefNum says which (Metrowerks' fopen: Heretic) */
         else if (!(v == 10 && !strnicmp((char *)n + 1, "Execintosh", 10)) &&
                  !(v == 6 && !strnicmp((char *)n + 1, "WarMac", 6))) {   /* the old name still works */
             Log("GetVInfo: no volume \"%.*s\"\n", n[0], (char *)n + 1);
@@ -1036,6 +1043,7 @@ static void T_GetVInfo(Regs *r, UWORD t)
     WW(pb + 46, 65535);                         /* allocation blocks */
     WL(pb + 48, 4096);                          /* block size */
     WL(pb + 52, 4096);
+    if (cd && PpcOn) { WL(pb + 48, 9728); WL(pb + 52, 9728); }  /* 637 MB in all: StarCraft wants a CD's size, 650 MB at most */
     WW(pb + 56, 0);
     WL(pb + 58, 100);
     WW(pb + 62, 32768);                         /* free blocks: 128 MB */
@@ -1156,6 +1164,13 @@ static void T_GetFInfo(Regs *r, UWORD t)
     FreeDosObject(DOS_FIB, fib);
     UnLock(lock);
     Done(r, noErr);
+}
+static int IsDrawer(const char *path)
+{
+    BPTR l = Lock((STRPTR)path, ACCESS_READ); struct FileInfoBlock *fib; int d = 0;
+    if (l && (fib = AllocDosObject(DOS_FIB, 0))) { d = Examine(l, fib) && fib->fib_DirEntryType > 0; FreeDosObject(DOS_FIB, fib); }
+    if (l) UnLock(l);
+    return d;
 }
 static void T_SetFInfo(Regs *r, UWORD t)
 {
@@ -1299,6 +1314,7 @@ static void T_Control(Regs *r, UWORD t)
         Done(r, noErr);
         return;
     }
+    if (SpeechCall(pb, 1, &e)) { Done(r, e); return; }
     if (n++ < 8) Log("PBControl refnum %d csCode %d: no driver\n", SW(pb + PB_REF), SW(pb + 26));
     Done(r, controlErr);
 }
@@ -1328,6 +1344,14 @@ static void T_Status(Regs *r, UWORD t)
         Done(r, noErr);
         return;
     }
+    if (SW(pb + PB_REF) == CDDRVREF && CDDir[0] && SW(pb + 26) == 43) {         /* driver gestalt: StarCraft's installer wants a CD-ROM */
+        ULONG sel = RL(pb + 28), v = sel == 0x64657674 ? 0x6364726D : sel == 0x76657273 ? 0x05108000 : 0;     /* 'devt': 'cdrm'; 'vers' */
+        if (sel == 0x73796E63) { WL(pb + 32, 0); Done(r, noErr); return; }      /* 'sync' */
+        if (v) WL(pb + 32, v);
+        Done(r, v ? noErr : statusErr);
+        return;
+    }
+    { WORD e; if (SpeechCall(pb, 2, &e)) { Done(r, e); return; } }
     if (n++ < 8) Log("PBStatus refnum %d csCode %d: no driver\n", SW(pb + PB_REF), SW(pb + 26));
     Done(r, statusErr);
 }
@@ -1503,7 +1527,16 @@ static void T_HFSDispatch(Regs *r, UWORD t)
         Done(r, noErr);
         break;
     }
-    case 0x0A: Done(r, noErr); break;                   /* SetCatInfo */
+    case 0x0A: {                                        /* SetCatInfo: a file's type and creator (StarCraft's installer sets them so) */
+        char path[300], leaf[64];
+        MacToAmiga(RL(pb + PB_NAME), PBDir(pb, 0x200), path, sizeof path, leaf);
+        if (RL(pb + PB_NAME) && !(RB(pb + 30) & 0x10) && !IsDrawer(path)) {
+            SetFInfo(path, RL(pb + 32), RL(pb + 36));
+            SaveFInfo(path, RL(pb + 32), RL(pb + 36));
+        }
+        Done(r, noErr);
+        break;
+    }
     case 0x1A: T_Open(r, 0xA200); break;                /* OpenDF */
     case 0x10: case 0x11: Done(r, noErr); break;        /* LockRng, UnlockRng: one program, nobody to lock out (Excel 4.0 locks a range before it saves) */
     case 0x18: {                                        /* PBCatSearch: no matches (the search is done) */

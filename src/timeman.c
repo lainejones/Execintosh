@@ -230,9 +230,10 @@ extern struct Task *volatile MainTask;
 static BYTE ExceptSig = -1;
 ULONG ExceptPolls;
 int PollAllowed(void);
+extern volatile UBYTE CardBusy;         /* card/card.c: the PowerPC runs a context meanwhile */
 void ExceptPoll(void)
 {
-    if (!TimePoll || InTask || !PollAllowed()) return;
+    if (!TimePoll || InTask || CardBusy || !PollAllowed()) return;
     ExceptPolls++;
     TimeRun();
 }

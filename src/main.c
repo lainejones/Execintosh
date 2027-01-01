@@ -29,9 +29,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "mac.h"
+#include "ppc.h"
+static int WantPpc;                     /* PPC: the PowerPC half of a program that has both */
 
 extern struct ExecBase *SysBase;
-static const char Version[] __attribute__((used)) = "$VER: Execintosh 0.11.11 (30.12.2026)";
+static const char Version[] __attribute__((used)) = "$VER: Execintosh 0.11.12 (1.1.2027)";
 
 ULONG MacA5, MacStackLo, MacStackHi;
 ULONG PollLo, PollHi;           /* the running stack, for the VBlank poll (entry.s, thread.c) */
@@ -298,6 +300,11 @@ static void ScreenFor(void)
     int i, k;
     ScrBits = WantDepth == 1 || WantDepth == 4 ? WantDepth : 8;
     if (WantDepth && ScrBits != WantDepth && WantDepth != 8) Log("DEPTH=%ld: only 1, 4 and 8 are there\n", WantDepth);
+    {   /* HyperCard 1.x under another creator: a stack made into a program of its own (MacGhost) */
+        extern MacHandle ResGetNamed(ULONG type, UBYTE *name);
+        extern int PlainWindows;
+        if (ResGetNamed(0x434F4445, (UBYTE *)"\011HyperTalk")) { PlainWindows = 1; Log("this program is HyperCard: old GrafPort windows\n"); }
+    }
     for (i = 0; i < 3; i++) {
         MacHandle h = ResGet(0x424E444C, ids[i], 1);
         ULONG c;
@@ -437,10 +444,16 @@ static void SetupLowMem(void)
     memcpy(app + 1, AppName, app[0]);
     memset((void *)0x100, 0, LM_END - 0x100);
     MacClockInit();
-    WL(LM_Lo3Bytes, 0x00FFFFFF);
+    /* the address bits of a master pointer: every one an Amiga address can have, our heap is above 16 MB. ($00FFFFFF
+     * as on a 24-bit Mac: MacinTalk wrote its phonemes into chip memory.) Positive: HyperBasic code takes it as a
+     * length that means "all of it" */
+    WL(LM_Lo3Bytes, 0x7FFFFFFF);
+    /* RndSeed, another one at every start as on a Mac: HyperCard takes its random numbers' seed from here, and from 0
+     * Random gives 0 for ever (MacGhost's ghost knew one word) */
+    WL(0x156, ((TimeBase * 69069UL + RL(LM_Ticks)) & 0x3FFFFFFF) | 1);
     WW(LM_ROM85, 0x3FFF);                   /* Color QuickDraw, 128K ROMs or later */
     WB(LM_CPUFlag, (SysBase->AttnFlags & AFF_68040) ? 4 : (SysBase->AttnFlags & AFF_68030) ? 3 : 2);
-    WW(LM_SysVersion, 0x0755);
+    WW(LM_SysVersion, 0x0755);              /* (a PowerPC program: 7.6.1, set once it is open) */
     WB(LM_MMU32Bit, 1);
     WB(LM_ResLoad, 1);
     WW(LM_MBarHeight, 20);
@@ -610,7 +623,7 @@ static int SetIcon(const char *cd, LONG *heap)
 }
 int main(void)
 {
-    static LONG args[28];
+    static LONG args[30];
     struct RDArgs *rda;
     ULONG heap = 16 * 1024, above, below, jtsize, jtoff, code0;
     MacHandle h0;
@@ -625,7 +638,7 @@ int main(void)
         static char tt[512];
         if (_WBenchMsg) {               /* Workbench: Execintosh's own tool types make the argument line */
             static const char *keys[] = { "DIR", "HEAP", "PEER", "NETPORT", "LOG", "TIME", "SCRIPT", "SHOTS", "TRACEAT", "APP", "CD", "CUE", "SIZE", "MODEID", "DEPTH", "MUSIC", "RMB", 0 };
-            static const char *sw[] = { "TRACE", "STRICT", "PROF", "WINDOW", "VRAM", "VRAMLOCK", "MEM24", 0 };
+            static const char *sw[] = { "TRACE", "STRICT", "PROF", "WINDOW", "VRAM", "VRAMLOCK", "MEM24", "PPC", 0 };
             struct Library *IconBase = OpenLibrary("icon.library", 36);
             struct WBArg *wa = _WBenchMsg->sm_ArgList;
             FromWB = 1;
@@ -659,7 +672,7 @@ int main(void)
         src->RDA_Source.CS_Buffer = line;
         src->RDA_Source.CS_Length = n;
         src->RDA_Source.CS_CurChr = 0;
-        rda = ReadArgs("DIR,HEAP/K/N,TRACE/S,TIME/K/N,STRICT/S,LOG/K,SCRIPT/K,SHOTS/K/N,TRACEAT/K/N,PROF/S,PEER/K,NETPORT/K/N,APP/K,CD/K,CUE/K,SETICON/S,DRAWERNAME/S,LAUNCHER/S,GAMENAME/S,WINDOW/S,SIZE/K,VRAM/S,MODEID/K,VRAMLOCK/S,MEM24/S,DEPTH/K/N,MUSIC/K,RMB/K", args, src);
+        rda = ReadArgs("DIR,HEAP/K/N,TRACE/S,TIME/K/N,STRICT/S,LOG/K,SCRIPT/K,SHOTS/K/N,TRACEAT/K/N,PROF/S,PEER/K,NETPORT/K/N,APP/K,CD/K,CUE/K,SETICON/S,DRAWERNAME/S,LAUNCHER/S,GAMENAME/S,WINDOW/S,SIZE/K,VRAM/S,MODEID/K,VRAMLOCK/S,MEM24/S,DEPTH/K/N,MUSIC/K,RMB/K,PPC/S,SLOWCALLS/S", args, src);
         if (!rda) {
             char m[200];
             Fault(IoErr(), (STRPTR)"Execintosh", (STRPTR)m, sizeof m);
@@ -768,6 +781,7 @@ int main(void)
             Say(m);
             FreeArgs(rda); FreeDosObject(DOS_RDARGS, rda);   /* (our own RDArgs: FreeArgs leaves it) */
             FileCleanup();                          /* (a CD= image or drive is mounted already) */
+            if (LogFH) { Close(LogFH); LogFH = 0; }
             return 20;
         }
     }
@@ -811,6 +825,8 @@ int main(void)
             WantW = w; WantH = h;
         }
     }
+    WantPpc = args[28] != 0;
+    { extern int SlowCalls; SlowCalls = args[29] != 0 ? 2 : args[2] != 0; }
     WantDepth = args[25] ? *(LONG *)args[25] : 0;
     if (args[26]) {                         /* MUSIC=OFF, LOW, HIGH (music.c) */
         extern int WantMusic;
@@ -825,8 +841,8 @@ int main(void)
     }
     FreeArgs(rda); FreeDosObject(DOS_RDARGS, rda);   /* (our own RDArgs: FreeArgs leaves it) */
 
-    if (!CheckMachine()) { FileCleanup(); return 20; }
-    if (OpenDevice("timer.device", UNIT_ECLOCK, (struct IORequest *)&TimeReq, 0)) { FileCleanup(); return 20; }
+    if (!CheckMachine()) { FileCleanup(); if (LogFH) Close(LogFH); return 20; }
+    if (OpenDevice("timer.device", UNIT_ECLOCK, (struct IORequest *)&TimeReq, 0)) { FileCleanup(); if (LogFH) Close(LogFH); return 20; }
     TimerBase = TimeReq.tr_node.io_Device;
     EFreq = ReadEClock(&Start);
     Prof[PR_START] = ProfNow();
@@ -866,9 +882,16 @@ int main(void)
 
     /* A5 world from CODE 0: [globals (below)] A5 [32 bytes application parameters][jump table] */
     h0 = ResGet(0x434F4445, 0, 1);
-    if (!h0) { char m[200]; sprintf(m, "%s's resource fork has no CODE 0: not a 68k Mac program?", AppName); Say(m); goto out_heap; }
-    code0 = RL(h0);
-    above = RL(code0); below = RL(code0 + 4); jtsize = RL(code0 + 8); jtoff = RL(code0 + 12);
+    {   /* a PowerPC program (ppcmac.c)? With both halves: PPC on the command line takes that one */
+        char dp[300]; int k = 0;
+        strcpy(dp, path); dp[strlen(dp) - 5] = 0;                       /* without .rsrc: the data fork */
+        if (!h0 || WantPpc) k = PpcOpen(dp, 1);
+        if (k < 0) { char m[300]; sprintf(m, "%s is a program for PowerPC Macs.\nIt runs on a Mac mini G4 with MiniKick 0.12\nor in WinUAE with a CyberStorm PPC.%s%s", AppName, *PpcSays ? "\nHere: " : "", PpcSays); Say(m); goto out_heap; }
+        if (k > 0) { h0 = 0; PpcInstallTraps(); WW(LM_SysVersion, 0x0761); }     /* as Gestalt says (ppcmac.c) */
+    }
+    if (!h0 && !PpcOn) { char m[200]; sprintf(m, "%s's resource fork has no CODE 0: not a 68k Mac program?", AppName); Say(m); goto out_heap; }
+    if (PpcOn) { code0 = 0; above = 64; below = 1024; jtsize = 0; jtoff = 32; }       /* (the Toolbox wants an A5 all the same) */
+    else { code0 = RL(h0); above = RL(code0); below = RL(code0 + 4); jtsize = RL(code0 + 8); jtoff = RL(code0 + 12); }
     A5Size = below + above;
     /* one block, as on the Mac: [stack] [globals] A5 [above]. CurStackBase is both the top of the
      * stack and the start of the globals: MPW's data initialisation (Civilization) unpacks DATA 0
@@ -897,17 +920,19 @@ int main(void)
     TrapsOn = 1;
     { extern volatile UWORD MacOn; MacOn = 0xFF00; }   /* (byte test in entry.s: high byte) */
     { extern unsigned long long RunT0; RunT0 = ProfNow(); }
-    rc = RunMac(MacA5 + jtoff + 2, MacA5, MacStackLo + StackSize - 64);
+    rc = RunMac(PpcOn ? PpcEntry() : MacA5 + jtoff + 2, MacA5, MacStackLo + StackSize - 64);
     QuitCheck();
     { extern volatile UWORD MacOn; MacOn = 0; }
     Me->tc_TrapCode = OldTrapCode;
     TrapsOn = 0;
     DisplayRefresh(1);
     TrapReport();
+    PpcCleanup();
     if (!FromWB) Printf("Execintosh: Mac code ended, return code %ld\n", rc);
 
 out_heap:
     TimeCleanup();
+    PpcCleanup();
     { extern void ThreadCleanup(void); ThreadCleanup(); }   /* (after TimeCleanup: no poll runs on a thread stack any more) */
     { extern void PrintCleanup(void); PrintCleanup(); }
     { extern void MusicCleanup(void); MusicCleanup(); }
