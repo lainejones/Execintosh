@@ -736,6 +736,7 @@ void SoundSpeech(UBYTE *data, ULONG len)
     WL(m + 1060, (ULONG)data); WL(m + 1064, len); WL(m + 1068, 0x56EE8BA3); WB(m + 1081, 60);
     Exec(c, bufferCmd, 0, m + 1060, 0);
     WaitIdle(c, "speech");
+    StopSound(c);                               /* (gives the sample back: a free channel is not looked at again) */
     c->chan = 0;
 }
 /* SndDoCommand(chan, cmd, noWait): OSErr - queued */

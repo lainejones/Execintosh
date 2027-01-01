@@ -329,6 +329,10 @@ static int Resize(ULONG b, ULONG size)
     }
     return 0;
 }
+/* what was copied may be code, and a 68040 or 68060 would run what its caches held for that place before. The Mac's
+ * BlockMove, which all these calls use there, clears them. HyperCard runs XCMDs from a HandToHand copy (MacGhost on the
+ * A4000: illegal instruction) */
+static void CodeCopied(ULONG p, ULONG n) { if ((LONG)n > 0) CacheClearE((APTR)p, n, CACRF_ClearI | CACRF_ClearD); }
 
 int MMSetHandleSize(MacHandle h, ULONG size)
 {
@@ -349,7 +353,7 @@ int MMSetHandleSize(MacHandle h, ULONG size)
     nb = BlockAlloc(size, TAG_REL);
     if (!nb) { SetMemErr(memFullErr); return memFullErr; }
     old = B_SIZE(b) - HDR - B_SIZEC(b);
-    memcpy((void *)(nb + HDR), (void *)(b + HDR), old);
+    memcpy((void *)(nb + HDR), (void *)(b + HDR), old); CodeCopied(nb + HDR, old);
     B_FLAGS(nb) = B_FLAGS(b);
     B_LINK(nb) = h - Zone;
     WL(h, nb + HDR);
@@ -559,7 +563,7 @@ static ULONG T_HandToHand(Regs *r, ULONG sp)
     ULONG h = r->a[0], n = MMGetHandleSize(h), nh;
     if (SW(LM_MemErr)) { RES(r, SW(LM_MemErr)); return sp; }
     nh = MMNewHandle(n, 0);
-    if (nh) memcpy((void *)RL(nh), (void *)RL(h), n);
+    if (nh) { memcpy((void *)RL(nh), (void *)RL(h), n); CodeCopied(RL(nh), n); }
     r->a[0] = nh;
     RES(r, SW(LM_MemErr));
     return sp;
@@ -567,7 +571,7 @@ static ULONG T_HandToHand(Regs *r, ULONG sp)
 static ULONG T_PtrToHand(Regs *r, ULONG sp)
 {
     ULONG nh = MMNewHandle(r->d[0], 0);
-    if (nh) memcpy((void *)RL(nh), (void *)r->a[0], r->d[0]);
+    if (nh) { memcpy((void *)RL(nh), (void *)r->a[0], r->d[0]); CodeCopied(RL(nh), r->d[0]); }
     r->a[0] = nh;
     RES(r, SW(LM_MemErr));
     return sp;
@@ -575,7 +579,7 @@ static ULONG T_PtrToHand(Regs *r, ULONG sp)
 static ULONG T_PtrToXHand(Regs *r, ULONG sp)
 {
     ULONG h = r->a[1];
-    if (MMSetHandleSize(h, r->d[0]) == noErr) memcpy((void *)RL(h), (void *)r->a[0], r->d[0]);
+    if (MMSetHandleSize(h, r->d[0]) == noErr) { memcpy((void *)RL(h), (void *)r->a[0], r->d[0]); CodeCopied(RL(h), r->d[0]); }
     r->a[0] = h;
     RES(r, SW(LM_MemErr));
     return sp;
@@ -583,7 +587,7 @@ static ULONG T_PtrToXHand(Regs *r, ULONG sp)
 static ULONG T_HandAndHand(Regs *r, ULONG sp)
 {
     ULONG s = r->a[0], d = r->a[1], ns = MMGetHandleSize(s), nd = MMGetHandleSize(d);
-    if (MMSetHandleSize(d, nd + ns) == noErr) memcpy((void *)(RL(d) + nd), (void *)RL(s), ns);
+    if (MMSetHandleSize(d, nd + ns) == noErr) { memcpy((void *)(RL(d) + nd), (void *)RL(s), ns); CodeCopied(RL(d) + nd, ns); }
     r->a[0] = d;
     RES(r, SW(LM_MemErr));
     return sp;
@@ -591,7 +595,7 @@ static ULONG T_HandAndHand(Regs *r, ULONG sp)
 static ULONG T_PtrAndHand(Regs *r, ULONG sp)
 {
     ULONG d = r->a[1], nd = MMGetHandleSize(d);
-    if (MMSetHandleSize(d, nd + r->d[0]) == noErr) memcpy((void *)(RL(d) + nd), (void *)r->a[0], r->d[0]);
+    if (MMSetHandleSize(d, nd + r->d[0]) == noErr) { memcpy((void *)(RL(d) + nd), (void *)r->a[0], r->d[0]); CodeCopied(RL(d) + nd, r->d[0]); }
     r->a[0] = d;
     RES(r, SW(LM_MemErr));
     return sp;

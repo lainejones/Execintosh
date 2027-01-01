@@ -33,7 +33,7 @@
 static int WantPpc;                     /* PPC: the PowerPC half of a program that has both */
 
 extern struct ExecBase *SysBase;
-static const char Version[] __attribute__((used)) = "$VER: Execintosh 0.11.12 (1.1.2027)";
+static const char Version[] __attribute__((used)) = "$VER: Execintosh 0.11.13 (1.1.2027)";
 
 ULONG MacA5, MacStackLo, MacStackHi;
 ULONG PollLo, PollHi;           /* the running stack, for the VBlank poll (entry.s, thread.c) */
