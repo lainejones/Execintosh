@@ -318,7 +318,7 @@ static void WatchPix(const char *when, UWORD w, ULONG pc)
 ULONG TrapDispatch(Regs *r)
 {
     UWORD w = 0;
-    unsigned long long t0;
+    unsigned long long t0, tm;
     ULONG res;
     if (WatchX >= 0) {
         ULONG pc = r->pc & ~1UL;
@@ -329,11 +329,12 @@ ULONG TrapDispatch(Regs *r)
     }
     if (DepthOn) { res = TrapDispatch2(r, &w); DepthOut(); return res; }
     if (!ProfOn) return TrapDispatch2(r, &w);
-    t0 = ProfNow();
+    t0 = ProfNow(); tm = Prof[PR_TIME];
     res = TrapDispatch2(r, &w);
     t0 = ProfNow() - t0;
-    Prof[PR_TRAPS] += t0;
-    if (w & 0x0800) TBTime[w & 0x3FF] += t0; else OSTime[w & 0xFF] += t0;
+    tm = Prof[PR_TIME] - tm;         /* Mac tasks and the screen refresh that came due in this call: not its own time */
+    Prof[PR_TRAPS] += t0 - tm;
+    if (w & 0x0800) TBTime[w & 0x3FF] += t0 - tm; else OSTime[w & 0xFF] += t0 - tm;
     if (t0 > 709379 / 8) {          /* PROF: a trap call that took over 125 ms (the screen and the pointer wait for it) */
         static int n;
         if (n++ < 80) Log("slow: %s took %lu ms\n", TrapName(w), (ULONG)(t0 * 1000 / 709379));

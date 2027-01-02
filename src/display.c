@@ -34,6 +34,11 @@ static UBYTE *Shadow;
 /* (LastSeed: below, starts unequal to CTSeed) */
 static int Frame, Top;
 static int DL, DT, DR = 640, DB = 480;   /* dirty box since the last refresh (all at first) */
+/* and how wide it is in each 8 rows of the screen (BandR 0: nothing there). Many small sprites all over
+ * the screen made one box of nearly all of it, and every refresh compared that (Time Pilot) */
+static WORD BandL[1024 / 8 + 1], BandR[1024 / 8 + 1];
+static int BandAll = 1;                  /* the box as it is, whatever the bands say (at first) */
+void ScreenDirtyOnly(int l, int t, int r, int b);
 static ULONG Pal[2 + 256 * 3];
 static int UseC2P;              /* the screen is a standard 8-plane bitmap: Execintosh's own c2p */
 
@@ -120,7 +125,7 @@ static void WinColours(int lo, int hi)
     }
     if (!changed) return;
     for (i = 0; i < SCRW * SCRH; i++) Shadow[i] = ~Screen[i];       /* all of it differs: drawn again */
-    DL = 0; DT = 0; DR = SCRW; DB = SCRH;
+    ScreenDirtyOnly(0, 0, SCRW, SCRH);
 }
 /* WINDOW: the top rows of the Mac screen (its menu bar) hidden or shown again. While the Mac menus are
  * on the Amiga menu strip the Mac's own bar only repeats them, so the window starts below it and is that
@@ -139,7 +144,7 @@ int DisplayHideBar(int rows)
         WinAgain = 2;
     }
     for (i = 0; i < SCRW * SCRH; i++) Shadow[i] = ~Screen[i];
-    DL = 0; DT = 0; DR = SCRW; DB = SCRH;
+    ScreenDirtyOnly(0, 0, SCRW, SCRH);
     return WinSkip;
 }
 static int OpenWin(void)
@@ -174,7 +179,7 @@ static int OpenWin(void)
     if (depth > 8 && (CyberGfxBase = OpenLibrary("cybergraphics.library", 40))) WDeep = 1;
     else if (depth > 8) Log("display: a %d-bit screen but no cybergraphics.library: pens\n", depth);
     Scr = WWin->WScreen;
-    DR = SCRW; DB = SCRH;
+    DR = SCRW; DB = SCRH; BandAll = 1;
     { extern int TextClipR, TextClipB; TextClipR = SCRW; TextClipB = SCRH; }
     Log("display: Mac screen %dx%d in a window on the Workbench screen (%dx%d, %d bits), %s\n", SCRW, SCRH, Scr->Width, Scr->Height, depth,
         WDeep ? "WriteLUTPixelArray" : "nearest pens");
@@ -400,6 +405,29 @@ static int Convert(int l, int t, int r, int b)
     if (ProfOn) Prof[PR_ROWDIFF] += ProfNow() - c0 - cout;
     }
     return n;
+}
+
+/* the marked changes of the box l,t,r,b: every 8 rows only as wide as something was drawn there.
+ * Neighbours go up together unless that compares much more than they need (one call to the card) */
+static void ConvertMarked(int l, int t, int r, int b)
+{
+    int i, j, e = (b + 7) >> 3;
+    if (BandAll) { BandAll = 0; memset(BandR, 0, sizeof BandR); Convert(l, t, r, b); return; }
+    for (i = t >> 3; i < e; i = j) {
+        int gl, gr, sum;
+        j = i + 1;
+        if (!BandR[i]) continue;
+        gl = BandL[i] & ~31; gr = (BandR[i] + 31) & ~31; sum = gr - gl;
+        for (; j < e && BandR[j]; j++) {
+            int nl = BandL[j] & ~31, nr = (BandR[j] + 31) & ~31, w = nr - nl;
+            if (gl < nl) nl = gl;
+            if (gr > nr) nr = gr;
+            if ((nr - nl) * (j + 1 - i) > sum + w + 64) break;
+            gl = nl; gr = nr; sum += w;
+        }
+        Convert(gl, i * 8 < t ? t : i * 8, gr, j * 8 > b ? b : j * 8);
+    }
+    memset(BandR, 0, sizeof BandR);
 }
 
 /* the sweep for direct writes: reading the whole screen and its shadow is 600 KB of memory traffic per
@@ -696,10 +724,10 @@ static void DisplayRefresh2(int force)
             Refreshes++;
             if (small) RefSmall++; else RefBig++;
             DL = SCRW; DT = SCRH; DR = 0; DB = 0;
-            if (small) Convert(l, t, r, b);
+            if (small) ConvertMarked(l, t, r, b);
             else {   /* a big change: the next one waits twice as long as this took (2 to DISP_EVERY VBlanks) */
                 unsigned long long c0 = ProfNow();
-                Convert(l, t, r, b);
+                ConvertMarked(l, t, r, b);
                 BigWait = 1 + (int)((ProfNow() - c0) * 2 / VBL_TICKS);   /* under half a VBlank: every VBlank */
                 if (BigWait > DISP_EVERY) BigWait = DISP_EVERY;
             }
@@ -713,7 +741,10 @@ static void DisplayRefresh2(int force)
         int scanned = 0, found = 0;
         static int Behind, Since;   /* a pass was cut off and the sweep has not been all round since */
         unsigned long long s0 = Direct ? ProfNow() : 0;
-        if (Direct && !Behind) {
+        WORD mx0 = SW(LM_Mouse + 2), my0 = SW(LM_Mouse);
+        /* (not where a marked change is still waiting: that was taken for the program's own writing, and the
+         * wide sweep stayed on for programs that never write the screen themselves) */
+        if (Direct && !Behind && (!dirty || mx0 + 48 <= DL || mx0 - 32 >= DR || my0 + 48 <= DT || my0 - 32 >= DB)) {
             /* the area around the mouse first, where a program-drawn cursor is: a change there (a
              * clicked or highlighted button) starts the full sweep too, so the rest of the button does
              * not wait for the band to come round. Not while the sweep is behind the program: then the
@@ -752,8 +783,11 @@ static void DisplayRefresh2(int force)
         if (found) { if (scanned < SCRH) StCuts++; else StFull++; }
         {   /* and 8 rows compared exactly, going round in 60 VBlanks: what the sampling misses */
             static int Exact;
+            if (dirty && Exact + 8 > DT && Exact < DB) ;        /* (a marked change waits there: next time) */
+            else {
             if (Convert(0, Exact, SCRW, Exact + 8)) { if (!Direct) Log("display: the program writes the screen directly\n"); Direct = DIRECT_VBL; RefDirect++; }
             Exact = Exact + 8 >= SCRH ? 0 : Exact + 8;
+            }
         }
     }
     if (ProfOn) Prof[PR_WCP] += ProfNow() - t0;
@@ -776,6 +810,14 @@ void ScreenDirtyOnly(int l, int t, int r, int b)
     if (r > SCRW) r = SCRW;
     if (b > SCRH) b = SCRH;
     if (r <= l || b <= t) return;
+    {
+        int i, e = (b - 1) >> 3;
+        for (i = t >> 3; i <= e; i++) {
+            if (!BandR[i]) { BandL[i] = l; BandR[i] = r; continue; }
+            if (l < BandL[i]) BandL[i] = l;
+            if (r > BandR[i]) BandR[i] = r;
+        }
+    }
     if (l < DL) DL = l;
     if (t < DT) DT = t;
     if (r > DR) DR = r;

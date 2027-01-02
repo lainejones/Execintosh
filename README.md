@@ -108,7 +108,7 @@ Other 68k Mac programs may run, but expect missing pieces.
 | Lode Runner: The Legend Returns (1.0, 1.1.4) | the first level plays; 1.1.4 from its own Mac installer, run in Execintosh |
 | Lode Runner (the 1984 original) | plays |
 | Oids (1.3) | plays, in 16 colours |
-| Time Pilot (2024) | plays, with sound |
+| Time Pilot (2024) | plays, with sound; slow on a 68030 |
 | MacSkate | plays, with sound |
 | Beyond Dark Castle | the Ante Room and the Computer Room play |
 | Pirates! (1988) | a new career through the story and the opening duel |

@@ -91,12 +91,30 @@ UBYTE ClutAnimated[256];
 static ULONG DevCT(void);
 /* nearest entry of colour table ct (a ColorTable, not a handle) */
 extern ULONG CTSeed;
-static struct CtC { ULONG key; UBYTE idx; } CtCache[2048];
+static struct CtC { ULONG key; UBYTE idx; UWORD gen; } CtCache[2048];
+static UWORD CtGen = 1;         /* an answer of another generation is forgotten (a game that animates one colour every frame had 16 KB cleared for it) */
 static ULONG CtCacheSeed, CtCacheGen, CtAnimGen;       /* CtAnimGen: the animated-entry flags changed */
+/* the same for other tables (an offscreen GWorld has a copy of its own; Time Pilot sets a colour 20 times
+ * a frame there, and 256 comparisons took 1 ms on a 68030). The program may change such a table without a
+ * word: an exact match is looked for again up to its old place, for any other answer the table's sum must
+ * be the same */
+static struct CtO { ULONG ct, key, sum; UWORD n; UBYTE idx, exact; } CtOther[256];
+static ULONG CtSum(ULONG ct, int n)
+{
+    const ULONG *p = (const ULONG *)(ct + 8);
+    ULONG a = n, b = 0;
+    for (; n >= 4; n -= 4, p += 8) {
+        a += p[0]; b += a; a += p[1]; b += a; a += p[2]; b += a; a += p[3]; b += a;
+        a += p[4]; b += a; a += p[5]; b += a; a += p[6]; b += a; a += p[7]; b += a;
+    }
+    for (; n > 0; n--, p += 2) { a += p[0]; b += a; a += p[1]; b += a; }
+    return b ^ (a << 7);
+}
 int CtIdx(ULONG ct, UWORD r, UWORD g, UWORD b)
 {
     int i, best = 0, n = RW(ct + 6) + 1, dev = ct == DevCT();
     struct CtC *ch = 0;
+    struct CtO *co = 0;
     LONG bd = 0x7FFFFFFF;
     if (n > 256) n = 256;
     /* like the Palette Manager: black is 255 and white is 0 when those entries still hold them */
@@ -109,20 +127,38 @@ int CtIdx(ULONG ct, UWORD r, UWORD g, UWORD b)
          * 256-entry colour table asks 256 times, and Word 5.1 draws 42 such pictures for one new
          * document - 65000 comparisons each, 0.2 s a picture on a 68060 */
         ULONG key = ((ULONG)(r >> 8) << 16) | ((ULONG)(g >> 8) << 8) | (b >> 8);
-        if (CtCacheSeed != CTSeed || CtCacheGen != CtAnimGen) { memset(CtCache, 0, sizeof CtCache); CtCacheSeed = CTSeed; CtCacheGen = CtAnimGen; }
+        if (CtCacheSeed != CTSeed || CtCacheGen != CtAnimGen) { if (!++CtGen) { memset(CtCache, 0, sizeof CtCache); CtGen = 1; } CtCacheSeed = CTSeed; CtCacheGen = CtAnimGen; }
         ch = &CtCache[(key * 2654435761UL) >> 21];
-        if (ch->key == (key | 0x80000000UL)) return ch->idx;
-        ch->key = key | 0x80000000UL;
+        if (ch->key == (key | 0x80000000UL) && ch->gen == CtGen) return ch->idx;
+        ch->key = key | 0x80000000UL; ch->gen = CtGen;
+    } else if (n > 16) {
+        ULONG key = ((ULONG)(r >> 8) << 16) | ((ULONG)(g >> 8) << 8) | (b >> 8);
+        co = &CtOther[((key ^ (ct >> 3)) * 2654435761UL) >> 24];
+        if (co->ct == ct && co->key == key && co->n == n) {
+            if (co->exact) {
+                /* the first entry that has the colour, as the search below finds it: in a fade many have the
+                 * same one, and which of them it is shows when they change again (Colonization) */
+                ULONG e = ct + 8;
+                for (i = 0; i <= co->idx; i++, e += 8)
+                    if (RB(e + 2) == r >> 8 && RB(e + 4) == g >> 8 && RB(e + 6) == b >> 8) return i;
+            } else if (CtSum(ct, n) == co->sum) return co->idx;
+        }
+        co->ct = ct; co->key = key; co->n = n;
     }
     for (i = 0; i < n; i++) {
         ULONG e = ct + 8 + i * 8;
         LONG dr, dg, db, d;
         if (dev && ClutAnimated[i]) continue;
-        dr = (RW(e + 2) >> 8) - (r >> 8); dg = (RW(e + 4) >> 8) - (g >> 8); db = (RW(e + 6) >> 8) - (b >> 8);
-        d = dr * dr * 3 + dg * dg * 4 + db * db * 2;
+        dr = (RW(e + 2) >> 8) - (r >> 8);
+        if ((d = dr * dr * 3) >= bd) continue;
+        dg = (RW(e + 4) >> 8) - (g >> 8);
+        if ((d += dg * dg * 4) >= bd) continue;
+        db = (RW(e + 6) >> 8) - (b >> 8);
+        d += db * db * 2;
         if (d < bd) { bd = d; best = i; if (!d) break; }
     }
     if (ch) ch->idx = best;
+    if (co) { co->idx = best; co->exact = !bd; if (bd) co->sum = CtSum(ct, n); }
     return best;
 }
 /* nearest index in the main device's colour table */
@@ -974,14 +1010,32 @@ static void QDCopyBits2(ULONG srcbm, ULONG dstbm, ULONG srcr, ULONG dstr, int mo
          * SimCity 2000 scrolling its map) rows go bottom-up when the copy moves down and spans use
          * memmove, or the copy reads rows it has already overwritten (smeared map) */
         int up = s.base == d.base && dr.t > sr.t;
-        if (!cl.complex && G4There()) {                 /* one rectangle: a G4 copies it at once */
+        if (!cl.complex) {                              /* one rectangle: a G4 copies it at once */
             LONG x0 = k.l, x1 = k.r, y0 = k.t, y1 = k.b, sx0 = sr.l + (x0 - dr.l);
             if (sx0 < s.left) { x0 += s.left - sx0; sx0 = s.left; }
             if (sx0 + (x1 - x0) > s.right) x1 = x0 + (s.right - sx0);
             if (sr.t + (y0 - dr.t) < s.top) y0 = s.top - sr.t + dr.t;
             if (sr.t + (y1 - dr.t) > s.bottom) y1 = s.bottom - sr.t + dr.t;
-            if (G4Copy(d.base + (y0 - d.top) * d.rb + (x0 - d.left), d.rb, s.base + (sr.t + (y0 - dr.t) - s.top) * s.rb + (sx0 - s.left), s.rb,
+            if (G4There() && G4Copy(d.base + (y0 - d.top) * d.rb + (x0 - d.left), d.rb, s.base + (sr.t + (y0 - dr.t) - s.top) * s.rb + (sx0 - s.left), s.rb,
                        x1 - x0, y1 - y0, cm, transp, bk, up)) { ClipFree(&cl); return; }
+            /* a small sprite, as it is: one loop, not a library call per row (Time Pilot copies 17 a frame) */
+            if (!cm && !transp && x1 > x0 && y1 > y0 && x1 - x0 <= 128) {
+                UBYTE *dq = d.base + (y0 - d.top) * d.rb + (x0 - d.left);
+                const UBYTE *sq = s.base + (sr.t + (y0 - dr.t) - s.top) * s.rb + (sx0 - s.left);
+                LONG w = x1 - x0, h = y1 - y0;
+                if (sq + (h - 1) * s.rb + w <= dq || dq + (h - 1) * d.rb + w <= sq) {        /* (not over itself) */
+                    for (; h > 0; h--, dq += d.rb, sq += s.rb) {
+                        UBYTE *a = dq;
+                        const UBYTE *q = sq;
+                        LONG n = w;
+                        while (n > 0 && ((ULONG)a & 3)) { *a++ = *q++; n--; }
+                        for (; n >= 4; n -= 4, a += 4, q += 4) *(ULONG *)a = *(const ULONG *)q;
+                        while (n-- > 0) *a++ = *q++;
+                    }
+                    ClipFree(&cl);
+                    return;
+                }
+            }
         }
         for (y = up ? k.b - 1 : k.t; up ? y >= k.t : y < k.b; y += up ? -1 : 1) {
             LONG syy = sr.t + (y - dr.t);
